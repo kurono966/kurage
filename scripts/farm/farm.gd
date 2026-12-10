@@ -22,6 +22,10 @@ const ZOOM_MAX := 3.0
 const ZOOM_STEP := 1.15
 const PAN_SPEED := 1100.0
 const HUD_HEIGHT := 104.0
+## かみなりが固体をえぐる半径(セル)と強さ(木は 255 で砕ける。丈夫さで割る)
+const LIGHTNING_RADIUS := 4.5
+const LIGHTNING_DEPTH := 10.0
+const LIGHTNING_DAMAGE := 600
 
 enum Tool { MATERIAL, ERASE, GRAB }
 
@@ -365,6 +369,10 @@ func _strike(x: float) -> void:
 				hit = Vector2(x, by * FallingSandSim.OCC_BLOCK)
 				break
 	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, hit, hit, 3.0, MaterialDB.id_of("spark"), FallingSandSim.STAMP_SOLID)
+	# 落ちた所の固体(屋根など)はえぐれる。当たった所(4セル単位の粗い位置)から下へ突き抜ける線にそって傷をつける。
+	# 強さは木なら 線の上で一気に砕ける くらい
+	sim.stamp(FallingSandSim.BRUSH_DAMAGE, FallingSandSim.SHAPE_ROUND, hit, hit + Vector2(0, LIGHTNING_DEPTH),
+			LIGHTNING_RADIUS, LIGHTNING_DAMAGE, 0)
 	var wave := Shockwave.new()
 	wave.radius = 40.0
 	wave.position = hit * CELL

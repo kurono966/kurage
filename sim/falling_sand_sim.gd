@@ -35,6 +35,9 @@ const PASS_BODY_CLEAR := 15
 const PASS_BODY_WRITE := 16
 const PASS_PROBE := 17
 const PASS_BODY_MARK := 18
+const PASS_SUPPORT := 19
+## 固体の支え(壊れない壁からの距離)を1フレームに何回ひろげるか
+const SUPPORT_PASSES := 24
 const MAX_CREATURES := 16
 const MAX_BODY_PIXELS := 8192
 const PROBE_FIELDS := 32
@@ -51,6 +54,8 @@ const SHAPE_RECT := 1
 const BRUSH_NONE := 0
 const BRUSH_PAINT := 1
 const BRUSH_ERASE := 2
+## 固体に傷をつける(stamp の material が強さ。かみなりなど)
+const BRUSH_DAMAGE := 3
 ## y オフセットが毎回交互になる順(落下が毎回途切れない)
 const MOVE_OFFSETS: Array[Vector2i] = [Vector2i(0, 0), Vector2i(1, 1), Vector2i(1, 0), Vector2i(0, 1)]
 const GROUP := 8
@@ -138,6 +143,7 @@ var _body_buf: RID
 var _cr_buf: RID
 var _probe_buf: RID
 var _blog_buf: RID
+var _sup_buf: RID
 var _body_mat: int = 0
 var _light_size: Vector2i
 var _cur: int = 0
@@ -164,7 +170,7 @@ func _exit_tree() -> void:
 	_gpu_ready = false
 	# このノードはすぐ消えるので、解放は静的関数に RID を渡して行う
 	var rids: Array[RID] = [_sets[0], _sets[1], _out_tex, _trail, _overlay, _light_a, _light_b, _part_buf, _part_ctl,
-			_stat_buf, _mat_buf, _occ_buf, _body_buf, _cr_buf, _probe_buf, _blog_buf, _cells[0], _cells[1], _pipeline, _shader]
+			_stat_buf, _mat_buf, _occ_buf, _body_buf, _cr_buf, _probe_buf, _blog_buf, _sup_buf, _cells[0], _cells[1], _pipeline, _shader]
 	if _rd != null:
 		RenderingServer.call_on_render_thread(FallingSandSim._rt_free.bind(_rd, rids))
 
@@ -296,6 +302,7 @@ func _rt_init() -> void:
 	_cr_buf = _zero_buffer(MAX_CREATURES * 2 * 16)
 	_probe_buf = _zero_buffer(MAX_CREATURES * PROBE_FIELDS * 4)
 	_blog_buf = _zero_buffer(16)
+	_sup_buf = _rd.storage_buffer_create(width * height * 4, _support_init())
 	_body_mat = MaterialDB.id_of("body")
 
 	# _sets[k]: binding0 = _cells[k](現在), binding1 = _cells[1-k](次)
@@ -317,6 +324,7 @@ func _rt_init() -> void:
 			_buffer_uniform(13, _cr_buf),
 			_buffer_uniform(14, _probe_buf),
 			_buffer_uniform(15, _blog_buf),
+			_buffer_uniform(16, _sup_buf),
 		], _shader, 0)
 	_gpu_ready = true
 
@@ -330,6 +338,8 @@ func _rt_frame(params: Dictionary) -> void:
 		for k in 2:
 			_rd.buffer_update(_cells[k], 0, init.size(), init)
 		_rd.buffer_clear(_part_buf, 0, particle_count * PARTICLE_STRIDE * 16)
+		var si := _support_init()
+		_rd.buffer_update(_sup_buf, 0, si.size(), si)
 		_rd.texture_clear(_trail, Color(0, 0, 0, 0), 0, 1, 0, 1)
 
 	_rd.buffer_clear(_stat_buf, 0, MaterialDB.MAX_MATERIALS * 4)
@@ -401,6 +411,10 @@ func _rt_frame(params: Dictionary) -> void:
 
 	# ここから先は最新の状態(_cells[_cur] = _sets[1 - _cur] の binding1)を読む
 	_rd.compute_list_bind_uniform_set(cl, _sets[1 - _cur], 0)
+	# 固体の支え:壊れない壁からの距離をひろげ、つながりが切れた所は崩す(最後の回だけ崩す)
+	if steps > 0:
+		for k in SUPPORT_PASSES:
+			_dispatch(cl, PASS_SUPPORT, Vector2i(1 if k == SUPPORT_PASSES - 1 else 0, 0), frame * 32 + k, params, gx, gy)
 	if bodies and body_count > 0:
 		_dispatch(cl, PASS_PROBE, Vector2i.ZERO, frame, params, ceili(body_count / 64.0), 1)
 	_dispatch(cl, PASS_PARTICLES, Vector2i.ZERO, frame, params, ceili(particle_count / 64.0), 1)
@@ -425,6 +439,14 @@ func _rt_frame(params: Dictionary) -> void:
 
 	if params["stats"]:
 		_rd.buffer_get_data_async(_stat_buf, _on_stats_read)
+
+
+## 支えの初期値:全部「支えなし」(浮いている物は崩れない)
+func _support_init() -> PackedByteArray:
+	var a := PackedInt32Array()
+	a.resize(width * height)
+	a.fill(0xFFFF)
+	return a.to_byte_array()
 
 
 func _dispatch(cl: int, pass_id: int, offset: Vector2i, frame: int, params: Dictionary, x: int, y: int) -> void:

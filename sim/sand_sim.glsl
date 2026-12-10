@@ -39,6 +39,8 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer Creatures { vec4 
 layout(set = 0, binding = 14, std430) restrict buffer Probe { uint v[]; } probe;
 // ブラシで実際に置いた / 消したセルの数(インクの計算用。毎フレーム 0 に戻す)
 layout(set = 0, binding = 15, std430) restrict buffer BrushLog { uint placed; uint erased; } blog;
+// 固体の支え:壊れない壁から何セルたどった所か(SUP_NONE = 壁につながったことがない)
+layout(set = 0, binding = 16, std430) restrict buffer Support { uint s[]; } sup;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 size;
@@ -87,6 +89,10 @@ layout(push_constant, std430) uniform Params {
 #define PASS_BODY_WRITE 16
 #define PASS_PROBE 17
 #define PASS_BODY_MARK 18
+#define PASS_SUPPORT 19
+#define SUP_NONE 65535u
+// 壁からこれより遠い固体は崩れる(つながりが切れると数がどんどん増えていき、ここを超える)
+#define SUP_LIMIT 900u
 
 #define OCC_BLOCK 4
 // occ の各 uint のビット
@@ -178,6 +184,10 @@ bool charger(uint m) { return m != BOUNDARY && mp(m, F_EXTRA).y > 0.0; }
 bool blast_resist(uint m) { return m == BOUNDARY || mp(m, F_EXTRA).w > 0.0; }
 bool indestructible(uint m) { return m == BOUNDARY || mp(m, F_MISC).w > 0.0; }
 bool edible(uint m) { return m != BOUNDARY && mp(m, F_EMIT).w > 0.0; }
+// 傷がつく固体(F_HI.w = 丈夫さ×10 ×64 + かけらの物質ID)
+bool damageable(uint m) { return m != BOUNDARY && m != 0u && mp(m, F_HI).w >= 64.0 && int(mp(m, F_PHYS).y + 0.5) == BEH_STATIC; }
+float toughness(uint m) { return floor(mp(m, F_HI).w / 64.0) / 10.0; }
+uint break_to(uint m) { return uint(mp(m, F_HI).w + 0.5) % 64u; }
 
 uint c_mat(uvec2 c) { return c.x & 0xFFu; }
 uint c_seed(uvec2 c) { return (c.x >> 8u) & 0xFFu; }
@@ -270,6 +280,34 @@ void spawn_shards(ivec2 p, vec3 col, int n, vec2 away) {
 	}
 }
 
+// ---------------- 固体の傷 ----------------
+
+uvec2 with_life(uvec2 c, uint l) { return uvec2((c.x & ~(0xFFu << 16u)) | ((l & 0xFFu) << 16u), c.y); }
+
+// 傷(寿命の欄)に raw / 丈夫さ を足した値。端数は確率で切り上げる
+uint add_damage(uint m, uint dmg, float raw, ivec2 p, uint salt) {
+	float d = raw / max(toughness(m), 0.1);
+	float n = float(dmg) + floor(d) + (rnd(p, salt) < fract(d) ? 1.0 : 0.0);
+	return uint(min(n, 255.0));
+}
+
+// 砕ける:かけら(粉)になって落ちる。ときどき破片が飛ぶ
+uvec2 break_cell(uvec2 cell, ivec2 p) {
+	uint m = c_mat(cell);
+	uint nm = break_to(m);
+	if (rnd(p, 940u) < 0.3) {
+		spawn_shards(p, mix(mp(m, F_COL_A).rgb, mp(m, F_COL_B).rgb, float(c_seed(cell)) / 255.0), 1, vec2(0.0));
+	}
+	return make_cell(nm, c_seed(cell), rand_life(nm, rnd(p, 941u)), c_dir(cell), c_temp(cell));
+}
+
+// 傷をつけた後のセル(255 に達したら砕ける)
+uvec2 damage_cell(uvec2 cell, float raw, ivec2 p, uint salt) {
+	uint m = c_mat(cell);
+	uint d = add_damage(m, c_life(cell), raw, p, salt);
+	return d >= 255u ? break_cell(cell, p) : with_life(cell, d);
+}
+
 // ---------------- BRUSH ----------------
 
 void pass_brush(ivec2 p) {
@@ -295,6 +333,13 @@ void pass_brush(ivec2 p) {
 	uvec2 cell = src.cells[i];
 	uint cm = c_mat(cell);
 
+	if (pc.brush_mode == 3) {
+		// 傷をつける(かみなりなど)。brush_mat が強さ。中心ほど強い
+		if (!damageable(cm)) return;
+		float r = pc.brush_shape == 1 ? 1.0 : 1.0 - length(c - nearest) / max(pc.brush_radius, 0.5);
+		src.cells[i] = damage_cell(cell, float(pc.brush_mat) * (0.3 + 0.7 * r), p, 16u);
+		return;
+	}
 	if (pc.brush_mode == 2) {
 		// flags bit1: 壊れない壁は消さない(くらげの体当たりなど)
 		if ((pc.brush_flags & 2) != 0 && indestructible(cm)) return;
@@ -485,6 +530,21 @@ void pass_react(ivec2 p) {
 	if (!changed && st == ST_SPARK && rnd(p, 78u) < 0.08) {
 		spawn(pc_cell, rand_dir(p, 79u) * mix(40.0, 120.0, rnd(p, 80u)), vec3(1.0, 1.9, 2.8),
 				mix(0.15, 0.4, rnd(p, 81u)), 0.4, 1.0, PK_SPARK);
+	}
+
+	// 固体の傷:電気が触れる(導体は電気を通すだけで傷つかない)、とても熱い
+	if (!changed && damageable(m)) {
+		float raw = 0.0;
+		if (near_current && !conductive(m)) raw += 30.0;
+		if (T > 400.0) raw += (T - 400.0) / 150.0;
+		if (raw > 0.0) {
+			life = add_damage(m, life, raw, p, 950u);
+			if (life >= 255u) {
+				nmat = break_to(m);
+				changed = true;
+				if (rnd(p, 951u) < 0.3) spawn_shards(p, mix(mp(m, F_COL_A).rgb, mp(m, F_COL_B).rgb, float(seed) / 255.0), 1, vec2(0.0));
+			}
+		}
 	}
 
 	if (changed && nmat != m) {
@@ -741,8 +801,11 @@ void pass_explode(ivec2 p) {
 		src.cells[i] = uvec2(cell.x, floatBitsToUint(T));
 		return;
 	}
-	// 固体(木・氷など)は火球の中だけ壊れる
-	if ((b == BEH_STATIC) && d > R) return;
+	// 固体(木・氷など)は火球の中だけ吹き飛ぶ。そのまわりは傷がつく
+	if (b == BEH_STATIC && d > R) {
+		if (damageable(m)) src.cells[i] = damage_cell(cell, 260.0 * kb, p, 511u);
+		return;
+	}
 	if (style_of(m) == ST_CRYSTAL) {
 		spawn_shards(p, mix(mp(m, F_COL_A).rgb, mp(m, F_COL_B).rgb, float(c_seed(cell)) / 255.0), 2, dir);
 		src.cells[i] = make_cell(0u, 0u, 0u, 0u, T);
@@ -1528,6 +1591,12 @@ void pass_render(ivec2 p) {
 		} else {
 			col = base * diffuse;
 		}
+		// 傷:たまるほど、ひびが入ったようにまだらに暗くなる
+		if (c_life(cell) > 0u && damageable(m)) {
+			float dm = float(c_life(cell)) / 255.0;
+			float crack = hash_static(p, 12u);
+			col *= 1.0 - dm * mix(0.1, 0.8, crack * crack);
+		}
 		col += emit;
 	}
 
@@ -1544,6 +1613,40 @@ void pass_render(ivec2 p) {
 	}
 
 	imageStore(out_img, p, vec4(col, 1.0));
+}
+
+// ---------------- SUPPORT ----------------
+// 固体の支え:壊れない壁(と、それにつながった固体)から何セルたどれるか。
+// 1フレームに何回も回して少しずつひろげる。壁につながったことのない固体は SUP_NONE のまま(浮いていても崩れない)。
+// 壁とのつながりが切れると、切れた側の数は回すたびに増えていき、SUP_LIMIT を超えた所から崩れ落ちる。
+// 最後の回(offset.x == 1)だけ崩す。崩れた所はかけら(粉)になって落ちる
+
+void pass_support(ivec2 p) {
+	uint i = idx(p);
+	uvec2 cell = dst.cells[i];
+	uint m = c_mat(cell);
+	if (!damageable(m)) {
+		sup.s[i] = SUP_NONE;
+		return;
+	}
+	uint best = SUP_NONE;
+	bool anchored = false;
+	for (int dy = -1; dy <= 1 && !anchored; dy++) {
+		for (int dx = -1; dx <= 1; dx++) {
+			if (dx == 0 && dy == 0) continue;
+			ivec2 q = p + ivec2(dx, dy);
+			if (!inb(q)) continue;
+			uint qm = c_mat(dst.cells[idx(q)]);
+			if (qm != 0u && indestructible(qm)) { anchored = true; break; }
+			if (damageable(qm)) best = min(best, sup.s[idx(q)]);
+		}
+	}
+	uint v = anchored ? 0u : (best == SUP_NONE ? SUP_NONE : min(best + 1u, SUP_NONE - 1u));
+	sup.s[i] = v;
+	if (pc.offset.x == 1 && v != SUP_NONE && v > SUP_LIMIT && rnd(p, 960u) < 0.12) {
+		dst.cells[i] = break_cell(cell, p);
+		sup.s[i] = SUP_NONE;
+	}
 }
 
 // ---------------- entry ----------------
@@ -1580,5 +1683,6 @@ void main() {
 	else if (pc.pass_id == PASS_BODY_CLEAR) pass_body_clear(g);
 	else if (pc.pass_id == PASS_REACT) pass_react(g);
 	else if (pc.pass_id == PASS_ELEC) pass_elec(g);
+	else if (pc.pass_id == PASS_SUPPORT) pass_support(g);
 	else pass_render(g);
 }

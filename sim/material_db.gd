@@ -51,6 +51,9 @@ const DEFAULTS := {
 	"blast_resist": false,    # 爆発で壊れない(熱だけ受ける)
 	"edible": false,          # いきものが食べるエサ(体に重なると食べられる)
 	"indestructible": false,  # ゲームで、くらげの体当たりでも壊れない(ステージの壁)
+	# 固体の傷:電気・高温・爆発・かみなりで傷がたまり(寿命の欄を使う)、255 で break_to に砕ける。
+	# 0 なら傷つかない。大きいほど丈夫。壊れない壁につながった固体は、つながりが切れると崩れ落ちる
+	"toughness": 0.0, "break_to": "",
 	"palette": false,         # UI に表示するか
 }
 
@@ -79,14 +82,15 @@ const DEFINITIONS: Array[Dictionary] = [
 		"density": 0.8, "dispersion": 0.8, "move_prob": 0.75, "conductivity": 0.2,
 		"ignite_temp": 180.0, "burn_prob": 0.25, "burn_residue": "smoke", "residue_prob": 0.15,
 		"spawn_prob": 0.15 },
-	{ "name": "wood", "label": "木材", "palette": true,
+	{ "name": "wood", "label": "木材", "palette": true, "toughness": 1.0, "break_to": "wood_chips",
 		"color_a": Color(0.45, 0.28, 0.14), "color_b": Color(0.36, 0.21, 0.10),
 		"conductivity": 0.08, "capacity": 2.0,
 		"ignite_temp": 260.0, "burn_prob": 0.03, "burn_residue": "ash", "residue_prob": 0.3 },
 	{ "name": "metal", "label": "金属", "palette": true, "style": "metal", "conductive": true, "blast_resist": true,
+		"toughness": 4.0, "break_to": "scrap",
 		"color_a": Color(0.55, 0.58, 0.64), "color_b": Color(0.62, 0.65, 0.70),
 		"conductivity": 0.9, "capacity": 1.5 },
-	{ "name": "ice", "label": "氷", "palette": true, "style": "glass", "opacity": 0.85,
+	{ "name": "ice", "label": "氷", "palette": true, "style": "glass", "opacity": 0.85, "toughness": 0.6, "break_to": "ice_chips",
 		"color_a": Color(0.70, 0.88, 1.00), "color_b": Color(0.80, 0.94, 1.00),
 		"conductivity": 0.35, "capacity": 2.0, "spawn_temp": -30.0,
 		"high_temp": 1.0, "high_to": "water", "high_prob": 0.02 },
@@ -116,7 +120,7 @@ const DEFINITIONS: Array[Dictionary] = [
 		"color_a": Color(0.36, 0.35, 0.34), "color_b": Color(0.50, 0.48, 0.46),
 		"density": 0.9, "dispersion": 0.95, "move_prob": 0.5, "conductivity": 0.1,
 		"spawn_prob": 0.12 },
-	{ "name": "glass", "label": "ガラス", "style": "glass", "opacity": 0.6,
+	{ "name": "glass", "label": "ガラス", "style": "glass", "opacity": 0.6, "toughness": 1.5, "break_to": "glass_shards",
 		"color_a": Color(0.55, 0.85, 0.80), "color_b": Color(0.70, 0.95, 0.92),
 		"conductivity": 0.3, "capacity": 2.0,
 		"high_temp": 1600.0, "high_to": "lava", "high_prob": 0.005 },
@@ -140,6 +144,22 @@ const DEFINITIONS: Array[Dictionary] = [
 	{ "name": "body", "label": "いきもの", "palette": false, "style": "sprite", "blast_resist": true,
 		"color_a": Color(1.0, 0.6, 0.85), "color_b": Color(1.0, 0.6, 0.85),
 		"density": 1.0, "conductivity": 0.35, "capacity": 1.5 },
+	# 固体が砕けたかけら(パレットには出さない)
+	{ "name": "wood_chips", "label": "木くず", "behavior": "powder",
+		"color_a": Color(0.55, 0.36, 0.18), "color_b": Color(0.42, 0.27, 0.13),
+		"density": 0.7, "dispersion": 0.5, "move_prob": 0.6, "conductivity": 0.08, "capacity": 2.0,
+		"ignite_temp": 220.0, "burn_prob": 0.06, "burn_residue": "ash", "residue_prob": 0.3, "spawn_prob": 0.1 },
+	{ "name": "glass_shards", "label": "ガラスのかけら", "behavior": "powder", "style": "glass", "opacity": 0.75,
+		"color_a": Color(0.55, 0.85, 0.80), "color_b": Color(0.75, 0.97, 0.94),
+		"density": 2.5, "dispersion": 0.3, "move_prob": 0.9, "conductivity": 0.3, "capacity": 2.0,
+		"high_temp": 1600.0, "high_to": "lava", "high_prob": 0.005, "spawn_prob": 0.1 },
+	{ "name": "ice_chips", "label": "氷のかけら", "behavior": "powder", "style": "glass", "opacity": 0.85,
+		"color_a": Color(0.78, 0.92, 1.00), "color_b": Color(0.90, 0.97, 1.00),
+		"density": 0.9, "dispersion": 0.4, "move_prob": 0.8, "conductivity": 0.35, "capacity": 2.0, "spawn_temp": -30.0,
+		"high_temp": 1.0, "high_to": "water", "high_prob": 0.02, "spawn_prob": 0.1 },
+	{ "name": "scrap", "label": "金属くず", "behavior": "powder", "style": "metal", "conductive": true,
+		"color_a": Color(0.45, 0.47, 0.52), "color_b": Color(0.58, 0.60, 0.66),
+		"density": 7.0, "dispersion": 0.2, "move_prob": 0.9, "conductivity": 0.9, "capacity": 1.5, "spawn_prob": 0.1 },
 ]
 
 static var _defs: Array[Dictionary] = []
@@ -180,7 +200,11 @@ static func pack_gpu() -> PackedFloat32Array:
 		out.append_array([em.r, em.g, em.b, 1.0 if d["edible"] else 0.0])                    # F_EMIT (w: エサ)
 		out.append_array([d["density"], BEHAVIORS[d["behavior"]], d["dispersion"], d["move_prob"]])  # F_PHYS
 		out.append_array([d["conductivity"], d["capacity"], d["spawn_temp"], d["self_heat"]])        # F_HEAT
-		out.append_array([d["high_temp"], _ref(d["high_to"]), d["high_prob"], 0.0])                 # F_HI
+		# F_HI.w:傷のつきやすさ(丈夫さ×10 ×64 + かけらの物質ID)。0 なら傷つかない
+		var tough := 0.0
+		if d["toughness"] > 0.0:
+			tough = roundf(d["toughness"] * 10.0) * 64.0 + _ref(d["break_to"])
+		out.append_array([d["high_temp"], _ref(d["high_to"]), d["high_prob"], tough])                 # F_HI
 		out.append_array([d["low_temp"], _ref(d["low_to"]), d["low_prob"], 1.0 if d["extinguishes"] else 0.0])  # F_LO
 		out.append_array([d["ignite_temp"], d["burn_prob"], maxf(_ref(d["burn_residue"]), 0.0), d["residue_prob"]])  # F_BURN
 		out.append_array([d["life_min"], d["life_max"], maxf(_ref(d["life_to"]), 0.0), d["life_to_prob"]])         # F_LIFE
