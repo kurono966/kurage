@@ -1,0 +1,1 @@
+- Keep line endings as LF in text files, as set by `.gitattributes`.

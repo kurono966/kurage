@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://d3qqpciwin0sn"
+path="res://.godot/imported/sand_sim.glsl-fbcdba1b3461cc563b962bbd97650303.res"
+
+[deps]
+
+source_file="res://sim/sand_sim.glsl"
+dest_files=["res://.godot/imported/sand_sim.glsl-fbcdba1b3461cc563b962bbd97650303.res"]
+
+[params]
+

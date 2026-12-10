@@ -1,0 +1,554 @@
+class_name FallingSandSim
+extends Node
+## GPU(Compute Shader)で動くセルオートマトン。
+## 物理演算は固定ステップ(steps_per_second)で進め、描画は毎フレーム行うので、
+## シミュレーション速度と描画速度は独立している。
+## 結果は texture(Texture2DRD)に直接書かれ、CPU へのコピーは発生しない。
+
+signal stats_updated(counts: PackedInt32Array)
+## occupancy_enabled のとき毎フレーム届く、OCC_BLOCK セルごとの中身の要約(sand_sim.glsl の pass_occ を参照)
+signal occupancy_updated(occ: PackedInt32Array)
+## 生き物の体のまわりの様子(sand_sim.glsl の pass_probe を参照)
+signal probe_updated(data: PackedInt32Array)
+## ブラシ(マウス・stamp)で実際に置いた / 消したセルの数。毎フレーム届く(インクの計算用)
+signal brush_counted(placed: int, erased: int)
+## inspect_cell のセルの中身(物質ID と温度)。毎フレーム届く(1フレーム遅れ)
+signal cell_inspected(material: int, temp: float)
+
+const SHADER_PATH := "res://sim/sand_sim.glsl"
+const PASS_BRUSH := 0
+const PASS_REACT := 1
+const PASS_MOVE := 2
+const PASS_RENDER := 3
+const PASS_FLOW := 4
+const PASS_ELEC := 5
+const PASS_PARTICLES := 6
+const PASS_LIGHT_SEED := 7
+const PASS_BLUR_H := 8
+const PASS_BLUR_V := 9
+const PASS_EXPLODE := 10
+const PASS_WIND := 11
+const PASS_SUCK := 12
+const PASS_OCC := 13
+const PASS_PUSH := 14
+const PASS_BODY_CLEAR := 15
+const PASS_BODY_WRITE := 16
+const PASS_PROBE := 17
+const PASS_BODY_MARK := 18
+const MAX_CREATURES := 16
+const MAX_BODY_PIXELS := 8192
+const PROBE_FIELDS := 32
+const OCC_BLOCK := 4
+## stamp の flags
+const STAMP_SOLID := 1        # 確率を無視して隙間なく塗る
+const STAMP_KEEP_WALLS := 2   # 消すとき壊れない壁は残す
+const STAMP_COUNT := 4        # brush_counted で数える(プレイヤーが置いた分だけインクを払うため)
+const FX_NONE := 0
+const FX_SUCTION := 1
+const FX_WIND := 2
+const SHAPE_ROUND := 0
+const SHAPE_RECT := 1
+const BRUSH_NONE := 0
+const BRUSH_PAINT := 1
+const BRUSH_ERASE := 2
+## y オフセットが毎回交互になる順(落下が毎回途切れない)
+const MOVE_OFFSETS: Array[Vector2i] = [Vector2i(0, 0), Vector2i(1, 1), Vector2i(1, 0), Vector2i(0, 1)]
+const GROUP := 8
+const PUSH_SIZE := 128
+## 1粒子あたりの vec4 の数(sand_sim.glsl の PSTRIDE)
+const PARTICLE_STRIDE := 4
+## ライトマップの縮小率(sand_sim.glsl の pass_light_seed と合わせる)
+const LIGHT_DOWNSCALE := 4
+
+@export var width: int = 427
+@export var height: int = 240
+## 1ステップあたりの移動パス数(多いほど速く流れる)
+@export var move_iterations: int = 8
+## 移動パス1回ごとに追加する「液体の横移動だけ」のパス数(多いほど水面が早く平らになる)
+@export var flow_passes: int = 3
+## 1ステップあたりの電気の伝播パス数(多いほど電気が速く走る)
+@export var elec_passes: int = 4
+## ライトマップのぼかし回数(多いほど光が遠くまで届く)
+@export var light_blur_rounds: int = 2
+## 同時に存在できる自由粒子の数(古いものから上書き)
+@export var particle_count: int = 32768
+@export var steps_per_second: float = 60.0
+@export var max_steps_per_frame: int = 4
+
+var ambient_temp: float = 20.0
+var paused: bool = false
+var speed: float = 1.0
+## 0:下 1:上 2:右 3:左
+var gravity: int = 0
+
+# ブラシ(セル座標)。生成はシミュレーション1ステップごとに1回なので、
+# 生成量は FPS に依存しない。前回適用した位置から線でつなぐので速いドラッグでも途切れない。
+var brush_pos: Vector2 = Vector2.ZERO
+var brush_radius: float = 5.0
+var brush_material: int = 2
+var brush_mode: int = BRUSH_NONE
+## マウスのブラシに付ける stamp の flags(ゲームでは STAMP_KEEP_WALLS で壁を消せなくする)
+var brush_flags: int = 0
+
+## 画面全体の風(x:横, y:縦。1 で最大)
+var wind: Vector2 = Vector2.ZERO
+## マウスで操作する風・吸引(FX_NONE / FX_SUCTION / FX_WIND)
+var tool_mode: int = FX_NONE
+var tool_pos: Vector2 = Vector2.ZERO
+var tool_radius: float = 30.0
+## FX_WIND では向き×強さ、FX_SUCTION では x が強さ
+var tool_dir: Vector2 = Vector2.ZERO
+## 画面の端を奈落にする:端の1セルに来た物は毎フレーム消える(壊れない壁は残す)。牧場が使う
+var void_edges: bool = false
+## 調べるセル(マウスの下の温度表示など)。(-1, -1) なら調べない
+var inspect_cell: Vector2i = Vector2i(-1, -1)
+## ゲーム用:中身の要約を毎フレーム読み出す
+var occupancy_enabled: bool = false
+## 生き物の体を書き込む(CreatureWorld が使う)
+var bodies_enabled: bool = false
+## 体のドット(x | y<<10 | 色番号<<20 | 生き物番号<<26)。格子は 1024×1024 まで
+var body_pixels: PackedInt32Array = PackedInt32Array()
+## 生き物ごとに 8 float:中心 xy, 速度 xy, 体温, 横半径, 縦半径, 0
+var creature_info: PackedFloat32Array = PackedFloat32Array()
+var occ_size: Vector2i
+
+var _stamps: Array[Dictionary] = []
+var _explosions: Array[Dictionary] = []
+var _pushes: Array[Dictionary] = []
+
+var texture: Texture2DRD = Texture2DRD.new()
+var steps_last_second: int = 0
+
+var _rd: RenderingDevice
+var _shader: RID
+var _pipeline: RID
+var _cells: Array[RID] = [RID(), RID()]
+var _sets: Array[RID] = [RID(), RID()]
+var _mat_buf: RID
+var _stat_buf: RID
+var _part_buf: RID
+var _part_ctl: RID
+var _out_tex: RID
+var _light_a: RID
+var _light_b: RID
+var _trail: RID
+var _overlay: RID
+var _occ_buf: RID
+var _body_buf: RID
+var _cr_buf: RID
+var _probe_buf: RID
+var _blog_buf: RID
+var _body_mat: int = 0
+var _light_size: Vector2i
+var _cur: int = 0
+var _gpu_ready: bool = false
+var _frame: int = 0
+var _time: float = 0.0
+var _acc: float = 0.0
+var _pending_reset: bool = false
+var _pending_steps: int = 0
+var _step_counter: int = 0
+var _step_timer: float = 0.0
+var _stroke_from: Vector2 = Vector2.ZERO
+var _stroke_active: bool = false
+
+
+func _ready() -> void:
+	_light_size = Vector2i(ceili(width / float(LIGHT_DOWNSCALE)), ceili(height / float(LIGHT_DOWNSCALE)))
+	occ_size = Vector2i(ceili(width / float(OCC_BLOCK)), ceili(height / float(OCC_BLOCK)))
+	RenderingServer.call_on_render_thread(_rt_init)
+
+
+func _exit_tree() -> void:
+	texture.texture_rd_rid = RID()
+	_gpu_ready = false
+	# このノードはすぐ消えるので、解放は静的関数に RID を渡して行う
+	var rids: Array[RID] = [_sets[0], _sets[1], _out_tex, _trail, _overlay, _light_a, _light_b, _part_buf, _part_ctl,
+			_stat_buf, _mat_buf, _occ_buf, _body_buf, _cr_buf, _probe_buf, _blog_buf, _cells[0], _cells[1], _pipeline, _shader]
+	if _rd != null:
+		RenderingServer.call_on_render_thread(FallingSandSim._rt_free.bind(_rd, rids))
+
+
+func reset() -> void:
+	_pending_reset = true
+
+
+## 直線・矩形などを一度だけ置く(確率を無視して隙間なく塗る)
+func stamp(mode: int, shape: int, from: Vector2, to: Vector2, radius: float, material: int, flags: int = STAMP_SOLID) -> void:
+	_stamps.append({ "mode": mode, "shape": shape, "pos": to, "prev": from, "radius": radius, "mat": material, "flags": flags })
+
+
+## 円の中の粉・液体を外向きに押しのける(くらげの体など。毎フレーム呼ぶ)
+## strength は飛ばす速さ(セル/秒)、rate は1フレームで動かす割合
+func push(pos: Vector2, radius: float, strength: float, rate: float = 0.5) -> void:
+	_pushes.append({ "pos": pos, "radius": radius, "strength": strength, "rate": rate })
+
+
+## 爆発を起こす(セル座標、半径はセル数、strength は飛ばす速さ セル/秒)
+func explode(pos: Vector2, radius: float, strength: float) -> void:
+	_explosions.append({ "pos": pos, "radius": radius, "strength": strength })
+
+
+## 一時停止中に1ステップだけ進める
+func step_once() -> void:
+	_pending_steps += 1
+
+
+func _process(delta: float) -> void:
+	if not _gpu_ready:
+		return
+	if not texture.texture_rd_rid.is_valid():
+		texture.texture_rd_rid = _out_tex
+
+	_time += delta
+	_frame += 1
+	var steps := _pending_steps
+	_pending_steps = 0
+	if not paused:
+		_acc += delta * speed * steps_per_second
+		var n := mini(int(_acc), max_steps_per_frame)
+		_acc = minf(_acc - n, 1.0)  # 処理落ち時に溜め込まない
+		steps += n
+
+	_step_counter += steps
+	_step_timer += delta
+	if _step_timer >= 1.0:
+		steps_last_second = _step_counter
+		_step_counter = 0
+		_step_timer -= 1.0
+
+	if brush_mode == BRUSH_NONE:
+		_stroke_active = false
+	elif not _stroke_active:
+		_stroke_active = true
+		_stroke_from = brush_pos
+	# 生成はステップがあるとき(一時停止中は毎フレーム)、消去は毎フレーム
+	var apply_brush := brush_mode == BRUSH_ERASE or (brush_mode == BRUSH_PAINT and (steps > 0 or paused))
+	if void_edges and steps > 0:
+		var w1 := float(width - 1)
+		var h1 := float(height - 1)
+		var f := STAMP_SOLID | STAMP_KEEP_WALLS
+		for e in [[Vector2(0, 0), Vector2(w1, 0)], [Vector2(0, h1), Vector2(w1, h1)],
+				[Vector2(0, 0), Vector2(0, h1)], [Vector2(w1, 0), Vector2(w1, h1)]]:
+			_stamps.append({ "mode": BRUSH_ERASE, "shape": SHAPE_RECT, "pos": e[1], "prev": e[0], "radius": 1.0, "mat": 0, "flags": f })
+	var stamps := _stamps
+	_stamps = []
+	if apply_brush:
+		stamps.push_front({ "mode": brush_mode, "shape": SHAPE_ROUND, "pos": brush_pos, "prev": _stroke_from,
+				"radius": brush_radius, "mat": brush_material, "flags": brush_flags })
+	var params := {
+		"steps": steps, "stamps": stamps, "explosions": _explosions, "pushes": _pushes if not paused else [],
+		"occ": occupancy_enabled,
+		"bodies": bodies_enabled,
+		"body_count": mini(body_pixels.size(), MAX_BODY_PIXELS) if bodies_enabled else 0,
+		"body_data": body_pixels.duplicate() if bodies_enabled else PackedInt32Array(),
+		"cr_data": creature_info.duplicate() if bodies_enabled else PackedFloat32Array(),
+		"mode": BRUSH_NONE, "mat": brush_material, "shape": SHAPE_ROUND, "flags": 0,
+		"radius": brush_radius, "pos": brush_pos, "prev": _stroke_from,
+		"fx_mode": tool_mode if not paused or tool_mode == FX_NONE else FX_NONE,
+		"fx_pos": tool_pos, "fx_radius": tool_radius, "fx_dir": tool_dir, "wind": wind,
+		"gravity": gravity, "frame": _frame, "time": _time,
+		# 粒子は一時停止中は止め、スロー再生では遅くする
+		"dt": 0.0 if paused else minf(delta, 1.0 / 30.0) * speed,
+		"stats": _frame % 20 == 0,
+		"inspect": inspect_cell if inspect_cell.x >= 0 and inspect_cell.y >= 0 \
+				and inspect_cell.x < width and inspect_cell.y < height else Vector2i(-1, -1),
+	}
+	_explosions = []
+	_pushes = []
+	if apply_brush:
+		_stroke_from = brush_pos
+	RenderingServer.call_on_render_thread(_rt_frame.bind(params))
+
+
+# ---------------- render thread ----------------
+
+func _rt_init() -> void:
+	_rd = RenderingServer.get_rendering_device()
+	if _rd == null:
+		push_error("FallingSandSim: RenderingDevice が使えません。レンダラーを Forward+ にしてください。")
+		return
+	var shader_file: RDShaderFile = load(SHADER_PATH)
+	var spirv := shader_file.get_spirv()
+	if spirv.compile_error_compute != "":
+		push_error("FallingSandSim: シェーダーのコンパイルに失敗しました\n" + spirv.compile_error_compute)
+		return
+	_shader = _rd.shader_create_from_spirv(spirv)
+	_pipeline = _rd.compute_pipeline_create(_shader)
+
+	var init := _initial_cells()
+	for k in 2:
+		_cells[k] = _rd.storage_buffer_create(init.size(), init)
+
+	var mat_bytes := MaterialDB.pack_gpu().to_byte_array()
+	_mat_buf = _rd.storage_buffer_create(mat_bytes.size(), mat_bytes)
+	_stat_buf = _zero_buffer(MaterialDB.MAX_MATERIALS * 4)
+	_part_buf = _zero_buffer(particle_count * PARTICLE_STRIDE * 16)
+	_part_ctl = _zero_buffer(16)
+
+	_out_tex = _create_image(Vector2i(width, height), true)
+	_trail = _create_image(Vector2i(width, height), false)
+	_overlay = _create_image(Vector2i(width, height), false)
+	_light_a = _create_image(_light_size, false)
+	_light_b = _create_image(_light_size, false)
+	_occ_buf = _zero_buffer(occ_size.x * occ_size.y * 4)
+	_body_buf = _zero_buffer(MAX_BODY_PIXELS * 4)
+	_cr_buf = _zero_buffer(MAX_CREATURES * 2 * 16)
+	_probe_buf = _zero_buffer(MAX_CREATURES * PROBE_FIELDS * 4)
+	_blog_buf = _zero_buffer(16)
+	_body_mat = MaterialDB.id_of("body")
+
+	# _sets[k]: binding0 = _cells[k](現在), binding1 = _cells[1-k](次)
+	for k in 2:
+		_sets[k] = _rd.uniform_set_create([
+			_buffer_uniform(0, _cells[k]),
+			_buffer_uniform(1, _cells[1 - k]),
+			_image_uniform(2, _out_tex),
+			_buffer_uniform(3, _mat_buf),
+			_buffer_uniform(4, _stat_buf),
+			_buffer_uniform(5, _part_buf),
+			_buffer_uniform(6, _part_ctl),
+			_image_uniform(7, _light_a),
+			_image_uniform(8, _light_b),
+			_image_uniform(9, _trail),
+			_image_uniform(10, _overlay),
+			_buffer_uniform(11, _occ_buf),
+			_buffer_uniform(12, _body_buf),
+			_buffer_uniform(13, _cr_buf),
+			_buffer_uniform(14, _probe_buf),
+			_buffer_uniform(15, _blog_buf),
+		], _shader, 0)
+	_gpu_ready = true
+
+
+func _rt_frame(params: Dictionary) -> void:
+	if not _gpu_ready:
+		return
+	if _pending_reset:
+		_pending_reset = false
+		var init := _initial_cells()
+		for k in 2:
+			_rd.buffer_update(_cells[k], 0, init.size(), init)
+		_rd.buffer_clear(_part_buf, 0, particle_count * PARTICLE_STRIDE * 16)
+		_rd.texture_clear(_trail, Color(0, 0, 0, 0), 0, 1, 0, 1)
+
+	_rd.buffer_clear(_stat_buf, 0, MaterialDB.MAX_MATERIALS * 4)
+	_rd.buffer_clear(_blog_buf, 0, 16)
+	var bodies: bool = params["bodies"]
+	var body_count: int = params["body_count"]
+	if bodies:
+		_rd.buffer_clear(_probe_buf, 0, MAX_CREATURES * PROBE_FIELDS * 4)
+		if body_count > 0:
+			var bd: PackedByteArray = (params["body_data"] as PackedInt32Array).to_byte_array()
+			_rd.buffer_update(_body_buf, 0, body_count * 4, bd)
+		var cd: PackedByteArray = (params["cr_data"] as PackedFloat32Array).to_byte_array()
+		if cd.size() > 0:
+			_rd.buffer_update(_cr_buf, 0, mini(cd.size(), MAX_CREATURES * 2 * 16), cd)
+
+	var gx := ceili(width / float(GROUP))
+	var gy := ceili(height / float(GROUP))
+	var bx := ceili((width / 2 + 1) / float(GROUP))
+	var by := ceili((height / 2 + 1) / float(GROUP))
+	var lx := ceili(_light_size.x / float(GROUP))
+	var ly := ceili(_light_size.y / float(GROUP))
+	var frame: int = params["frame"]
+
+	var cl := _rd.compute_list_begin()
+	_rd.compute_list_bind_compute_pipeline(cl, _pipeline)
+
+	_rd.compute_list_bind_uniform_set(cl, _sets[_cur], 0)
+	# 生き物の体:前の体を消して、新しい位置に書く(押しのけた粉・液体は後ろへ回る)
+	if bodies:
+		_dispatch(cl, PASS_BODY_CLEAR, Vector2i.ZERO, frame, params, gx, gy)
+		if body_count > 0:
+			_dispatch(cl, PASS_BODY_MARK, Vector2i.ZERO, frame, params, ceili(body_count / 64.0), 1)
+			_dispatch(cl, PASS_BODY_WRITE, Vector2i.ZERO, frame, params, ceili(body_count / 64.0), 1)
+	for st: Dictionary in params["stamps"]:
+		var bp := params.duplicate()
+		bp.merge(st, true)
+		_dispatch(cl, PASS_BRUSH, Vector2i.ZERO, frame, bp, gx, gy)
+	for ex: Dictionary in params["explosions"]:
+		var ep := params.duplicate()
+		ep["fx_pos"] = ex["pos"]
+		ep["fx_radius"] = ex["radius"]
+		ep["fx_dir"] = Vector2(ex["strength"], 0.0)
+		_dispatch(cl, PASS_EXPLODE, Vector2i.ZERO, frame, ep, gx, gy)
+	for pu: Dictionary in params["pushes"]:
+		var pp := params.duplicate()
+		pp["fx_pos"] = pu["pos"]
+		pp["fx_radius"] = pu["radius"]
+		pp["fx_dir"] = Vector2(pu["strength"], pu["rate"])
+		_dispatch(cl, PASS_PUSH, Vector2i.ZERO, frame, pp, gx, gy)
+	var wind_active: bool = params["fx_mode"] != FX_NONE or (params["wind"] as Vector2).length() > 0.01
+
+	var steps: int = params["steps"]
+	for s in steps:
+		var f: int = frame * 8 + s
+		_rd.compute_list_bind_uniform_set(cl, _sets[_cur], 0)
+		if params["fx_mode"] == FX_SUCTION:
+			_dispatch(cl, PASS_SUCK, Vector2i.ZERO, f, params, gx, gy)
+		_dispatch(cl, PASS_REACT, Vector2i.ZERO, f, params, gx, gy)
+		for it in move_iterations:
+			var off := MOVE_OFFSETS[it % 4]
+			_dispatch(cl, PASS_MOVE, off, f * 64 + it * 8, params, bx, by)
+			if wind_active:
+				_dispatch(cl, PASS_WIND, MOVE_OFFSETS[(it + 1) % 4], f * 64 + it * 8 + 7, params, bx, by)
+			for fp in flow_passes:
+				_dispatch(cl, PASS_FLOW, Vector2i((off.x + fp + 1) % 2, off.y), f * 64 + it * 8 + fp + 1, params, bx, by)
+		for e in elec_passes:
+			_dispatch(cl, PASS_ELEC, Vector2i.ZERO, f * 16 + e, params, gx, gy)
+		_cur = 1 - _cur
+
+	# ここから先は最新の状態(_cells[_cur] = _sets[1 - _cur] の binding1)を読む
+	_rd.compute_list_bind_uniform_set(cl, _sets[1 - _cur], 0)
+	if bodies and body_count > 0:
+		_dispatch(cl, PASS_PROBE, Vector2i.ZERO, frame, params, ceili(body_count / 64.0), 1)
+	_dispatch(cl, PASS_PARTICLES, Vector2i.ZERO, frame, params, ceili(particle_count / 64.0), 1)
+	_dispatch(cl, PASS_LIGHT_SEED, Vector2i.ZERO, frame, params, lx, ly)
+	for r in light_blur_rounds:
+		_dispatch(cl, PASS_BLUR_H, Vector2i.ZERO, frame, params, lx, ly)
+		_dispatch(cl, PASS_BLUR_V, Vector2i.ZERO, frame, params, lx, ly)
+	_dispatch(cl, PASS_RENDER, Vector2i.ZERO, frame, params, gx, gy)
+	if params["occ"]:
+		_dispatch(cl, PASS_OCC, Vector2i.ZERO, frame, params, ceili(occ_size.x / float(GROUP)), ceili(occ_size.y / float(GROUP)))
+	_rd.compute_list_end()
+
+	if params["occ"]:
+		_rd.buffer_get_data_async(_occ_buf, _on_occ_read)
+	_rd.buffer_get_data_async(_blog_buf, _on_blog_read)
+	if bodies:
+		_rd.buffer_get_data_async(_probe_buf, _on_probe_read)
+	var ins: Vector2i = params["inspect"]
+	if ins.x >= 0:
+		# 最新の状態は _cells[_cur]。1セル(8バイト)だけ読む
+		_rd.buffer_get_data_async(_cells[_cur], _on_inspect_read, (ins.y * width + ins.x) * 8, 8)
+
+	if params["stats"]:
+		_rd.buffer_get_data_async(_stat_buf, _on_stats_read)
+
+
+func _dispatch(cl: int, pass_id: int, offset: Vector2i, frame: int, params: Dictionary, x: int, y: int) -> void:
+	var b := PackedByteArray()
+	b.resize(PUSH_SIZE)
+	b.encode_s32(0, width)
+	b.encode_s32(4, height)
+	b.encode_s32(8, pass_id)
+	b.encode_s32(12, frame)
+	b.encode_s32(16, offset.x)
+	b.encode_s32(20, offset.y)
+	b.encode_s32(24, params["gravity"])
+	b.encode_s32(28, params["mat"])
+	var pos: Vector2 = params["pos"]
+	var prev: Vector2 = params["prev"]
+	b.encode_float(32, pos.x)
+	b.encode_float(36, pos.y)
+	b.encode_float(40, prev.x)
+	b.encode_float(44, prev.y)
+	b.encode_float(48, params["radius"])
+	b.encode_s32(52, params["mode"])
+	b.encode_float(56, params["time"])
+	b.encode_float(60, ambient_temp)
+	b.encode_float(64, params["dt"])
+	b.encode_s32(68, particle_count)
+	b.encode_s32(72, _light_size.x)
+	b.encode_s32(76, _light_size.y)
+	var fx_pos: Vector2 = params["fx_pos"]
+	var wind_v: Vector2 = params["wind"]
+	var fx_dir: Vector2 = params["fx_dir"]
+	b.encode_float(80, fx_pos.x)
+	b.encode_float(84, fx_pos.y)
+	b.encode_float(88, params["fx_radius"])
+	b.encode_s32(92, params["fx_mode"])
+	b.encode_float(96, wind_v.x)
+	b.encode_float(100, wind_v.y)
+	b.encode_float(104, fx_dir.x)
+	b.encode_float(108, fx_dir.y)
+	b.encode_s32(112, params["shape"])
+	b.encode_s32(116, params["flags"])
+	b.encode_s32(120, params.get("body_count", 0))
+	b.encode_s32(124, _body_mat)
+	_rd.compute_list_set_push_constant(cl, b, b.size())
+	_rd.compute_list_dispatch(cl, x, y, 1)
+	_rd.compute_list_add_barrier(cl)
+
+
+func _on_stats_read(data: PackedByteArray) -> void:
+	if is_inside_tree():
+		stats_updated.emit.call_deferred(data.to_int32_array())
+
+
+func _on_probe_read(data: PackedByteArray) -> void:
+	if is_inside_tree():
+		probe_updated.emit.call_deferred(data.to_int32_array())
+
+
+func _on_blog_read(data: PackedByteArray) -> void:
+	if not is_inside_tree():
+		return
+	var placed := data.decode_u32(0)
+	var erased := data.decode_u32(4)
+	if placed > 0 or erased > 0:
+		brush_counted.emit.call_deferred(placed, erased)
+
+
+func _on_inspect_read(data: PackedByteArray) -> void:
+	if is_inside_tree() and data.size() >= 8:
+		cell_inspected.emit.call_deferred(data.decode_u32(0) & 0xFF, data.decode_float(4))
+
+
+func _on_occ_read(data: PackedByteArray) -> void:
+	if is_inside_tree():
+		occupancy_updated.emit.call_deferred(data.to_int32_array())
+
+
+func _initial_cells() -> PackedByteArray:
+	var temp_bits := PackedFloat32Array([ambient_temp]).to_byte_array().decode_s32(0)
+	var arr := PackedInt32Array()
+	arr.resize(width * height * 2)
+	for i in width * height:
+		arr[i * 2 + 1] = temp_bits
+	return arr.to_byte_array()
+
+
+func _zero_buffer(bytes: int) -> RID:
+	var data := PackedByteArray()
+	data.resize(bytes)
+	return _rd.storage_buffer_create(bytes, data)
+
+
+func _create_image(size: Vector2i, sampled: bool) -> RID:
+	var fmt := RDTextureFormat.new()
+	fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+	fmt.width = size.x
+	fmt.height = size.y
+	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT \
+			| RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT \
+			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT \
+			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+	if sampled:
+		fmt.usage_bits |= RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+	var tex := _rd.texture_create(fmt, RDTextureView.new(), [])
+	_rd.texture_clear(tex, Color(0, 0, 0, 0), 0, 1, 0, 1)
+	return tex
+
+
+func _buffer_uniform(binding: int, rid: RID) -> RDUniform:
+	var u := RDUniform.new()
+	u.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+	u.binding = binding
+	u.add_id(rid)
+	return u
+
+
+func _image_uniform(binding: int, rid: RID) -> RDUniform:
+	var u := RDUniform.new()
+	u.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+	u.binding = binding
+	u.add_id(rid)
+	return u
+
+
+static func _rt_free(rd: RenderingDevice, rids: Array[RID]) -> void:
+	for rid in rids:
+		if rid.is_valid():
+			rd.free_rid(rid)

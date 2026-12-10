@@ -1,0 +1,1584 @@
+#[compute]
+#version 450
+
+// PIXEL PHYSICS LAB — セルオートマトン本体
+// 1つのシェーダーを pass_id で使い分ける:
+//   BRUSH     : マウスによる生成・消去(src をその場で書き換え)
+//   REACT     : 熱伝導・燃焼・状態変化・寿命・粒子の発生(src → dst)
+//   MOVE      : Margolus 近傍(2x2 ブロック)による移動(dst をその場で書き換え)
+//   FLOW      : 液体の横移動だけを行う追加パス(水面を素早く平らにする)
+//   ELEC      : 電気の伝播(dst をその場で書き換え)
+//   PARTICLES : 格子に乗らない自由粒子(火の粉・火花・破片・水滴)の移動と描き込み
+//   LIGHT_SEED: 発光をライトマップ(1/4 解像度)に集める
+//   BLUR_H/V  : ライトマップをぼかして周囲へ光を広げる
+//   RENDER    : セル → 色(HDR)。ライト・残像を合成して画像に書き出す
+//   EXPLODE   : 爆発。範囲内の物質を「飛ぶ物質」(自由粒子)に変えて吹き飛ばし、空気を火球にする
+//   SUCK      : 吸引。表面の物質を剥がして「飛ぶ物質」にし、カーソルへ引き寄せる
+//   WIND      : 風・吸引。2x2 ブロック単位で物質を風下へずらす(src/dst ではなく dst をその場で)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) restrict buffer SrcCells { uvec2 cells[]; } src;
+layout(set = 0, binding = 1, std430) restrict buffer DstCells { uvec2 cells[]; } dst;
+layout(set = 0, binding = 2, rgba16f) uniform restrict writeonly image2D out_img;
+layout(set = 0, binding = 3, std430) restrict readonly buffer Materials { vec4 v[]; } mats;
+layout(set = 0, binding = 4, std430) restrict buffer Stats { uint counts[]; } stats;
+layout(set = 0, binding = 5, std430) restrict buffer Particles { vec4 v[]; } parts;
+layout(set = 0, binding = 6, std430) restrict buffer ParticleCtl { uint head; } pctl;
+layout(set = 0, binding = 7, rgba16f) uniform restrict image2D light_a;
+layout(set = 0, binding = 8, rgba16f) uniform restrict image2D light_b;
+layout(set = 0, binding = 9, rgba16f) uniform restrict image2D trail;
+layout(set = 0, binding = 10, rgba16f) uniform restrict image2D overlay;  // 飛んでいる物質(不透明)
+// ゲーム用:OCC_BLOCK×OCC_BLOCK セルごとの中身の要約(CPU が読み出して、くらげの移動・経路探索に使う)
+layout(set = 0, binding = 11, std430) restrict writeonly buffer Occupancy { uint occ[]; } occ;
+// 生き物の体:CPU が毎フレーム送る「体のドット」の一覧(x 9bit / y 9bit / 色番号 6bit / 生き物番号 4bit)
+layout(set = 0, binding = 12, std430) restrict readonly buffer BodyPixels { uint pix[]; } body;
+// 生き物ごとの情報 [id*2]: 中心 xy, 速度 xy  [id*2+1]: 体温, 横半径, 縦半径, -
+layout(set = 0, binding = 13, std430) restrict readonly buffer Creatures { vec4 v[]; } crt;
+// 生き物ごとの周りの様子(PROBE_FIELDS 個ずつ。CPU が読み出して物理と行動に使う)
+layout(set = 0, binding = 14, std430) restrict buffer Probe { uint v[]; } probe;
+// ブラシで実際に置いた / 消したセルの数(インクの計算用。毎フレーム 0 に戻す)
+layout(set = 0, binding = 15, std430) restrict buffer BrushLog { uint placed; uint erased; } blog;
+
+layout(push_constant, std430) uniform Params {
+	ivec2 size;
+	int pass_id;
+	int frame;
+	ivec2 offset;
+	int gravity;      // 0:下 1:上 2:右 3:左
+	int brush_mat;
+	vec2 brush_pos;
+	vec2 brush_prev;
+	float brush_radius;
+	int brush_mode;   // 0:なし 1:生成 2:消去
+	float time;
+	float ambient;
+	float dt;         // 粒子用の経過時間(一時停止中は 0)
+	int particle_count;
+	ivec2 light_size;
+	vec2 fx_pos;      // 爆発・吸引・風ブラシの中心(セル座標)
+	float fx_radius;
+	int fx_mode;      // 0:なし 1:吸引 2:風ブラシ
+	vec2 wind;        // 画面全体の風
+	vec2 fx_dir;      // 風ブラシの向き×強さ / 爆発・吸引では x が強さ
+	int brush_shape;  // 0:円(線分) 1:矩形
+	int brush_flags;  // bit0: 確率を無視して隙間なく置く
+	int body_count;   // 体のドットの数
+	int body_mat;     // 体の物質ID
+} pc;
+
+#define PASS_BRUSH 0
+#define PASS_REACT 1
+#define PASS_MOVE 2
+#define PASS_RENDER 3
+#define PASS_FLOW 4
+#define PASS_ELEC 5
+#define PASS_PARTICLES 6
+#define PASS_LIGHT_SEED 7
+#define PASS_BLUR_H 8
+#define PASS_BLUR_V 9
+#define PASS_EXPLODE 10
+#define PASS_WIND 11
+#define PASS_SUCK 12
+#define PASS_OCC 13
+#define PASS_PUSH 14
+
+#define PASS_BODY_CLEAR 15
+#define PASS_BODY_WRITE 16
+#define PASS_PROBE 17
+#define PASS_BODY_MARK 18
+
+#define OCC_BLOCK 4
+// occ の各 uint のビット
+//   0-4  : 固体(置いた物質。体当たりで壊せる)の数
+//   5-9  : 壊れない壁の数
+//   10-14: 粉・重い粒の数
+//   15-19: 液体の数
+//   20   : 熱い(150度以上)
+//   21   : 電気が流れている
+
+#define FX_NONE 0
+#define FX_SUCTION 1
+#define FX_WIND 2
+
+// material_db.gd の pack_gpu() と並びを合わせる
+#define STRIDE 11u
+#define F_COL_A 0u
+#define F_COL_B 1u
+#define F_EMIT 2u
+#define F_PHYS 3u
+#define F_HEAT 4u
+#define F_HI 5u
+#define F_LO 6u
+#define F_BURN 7u
+#define F_LIFE 8u
+#define F_MISC 9u
+#define F_EXTRA 10u
+
+#define BEH_EMPTY 0
+#define BEH_STATIC 1
+#define BEH_POWDER 2
+#define BEH_LIQUID 3
+#define BEH_GAS 4
+#define BEH_HEAVY 5
+
+#define ST_FLAT 0
+#define ST_BEVEL 1
+#define ST_LIQUID 2
+#define ST_METAL 3
+#define ST_FIRE 4
+#define ST_LAVA 5
+#define ST_GAS 6
+#define ST_GLASS 7
+#define ST_CRYSTAL 8
+#define ST_SPARK 9
+#define ST_SPRITE 10   // 生き物の体:色は seed 番目のパレット色
+
+// 生き物の色パレット(物質データの後ろに 64 色。rgb + 発光の強さ)
+#define PAL_BASE (64u * STRIDE)
+#define PROBE_FIELDS 32u
+
+// 自由粒子の種類
+#define PK_EMBER 0    // 火の粉:ふわっと昇って消える
+#define PK_SPARK 1    // 火花:跳ねる
+#define PK_SHARD 2    // 破片:落ちて跳ねる
+#define PK_MIST 3     // 湯気:昇って消える
+#define PK_DROP 4     // 水滴:落ちて当たると消える
+#define PK_MOTE 5     // 光の粒:漂って消える(衝突なし)
+#define PK_MATTER 6   // 飛ぶ物質:着地すると格子に戻る
+
+// 1粒子あたりの vec4 の数
+//   0: 位置, 速度
+//   1: 色, 残り寿命
+//   2: 重力倍率, 空気抵抗, 種類, 最大寿命
+//   3: (PK_MATTER のみ)物質ID, 温度, seed, -
+#define PSTRIDE 4u
+
+// 電気:charge がこの値以上の間は「通電中」、それ未満は不応期
+#define CHARGE_MAX 15u
+#define CHARGE_ACTIVE 12u
+#define ELEC_FATIGUE_STEP 64u   // 1回電気が流れると溜まる疲れ(1ステップに1ずつ抜ける)
+#define ELEC_FATIGUE_MAX 192u   // これ以上疲れた液体は電気を通さない(4回目で止まる)
+
+#define LIGHT_GAIN 10.0
+
+// 画面外を表す仮想物質(動かない・熱を通さない)
+#define BOUNDARY 255u
+
+// ---------------- 共通 ----------------
+
+vec4 mp(uint m, uint f) { return mats.v[m * STRIDE + f]; }
+
+int beh(uint m) { return m == BOUNDARY ? BEH_STATIC : int(mp(m, F_PHYS).y + 0.5); }
+float dens(uint m) { return m == BOUNDARY ? 1e9 : mp(m, F_PHYS).x; }
+float cond(uint m) { return m == BOUNDARY ? 0.0 : mp(m, F_HEAT).x; }
+int style_of(uint m) { return int(mp(m, F_MISC).y + 0.5); }
+bool conductive(uint m) { return m != BOUNDARY && mp(m, F_EXTRA).x > 0.0; }
+bool charger(uint m) { return m != BOUNDARY && mp(m, F_EXTRA).y > 0.0; }
+bool blast_resist(uint m) { return m == BOUNDARY || mp(m, F_EXTRA).w > 0.0; }
+bool indestructible(uint m) { return m == BOUNDARY || mp(m, F_MISC).w > 0.0; }
+bool edible(uint m) { return m != BOUNDARY && mp(m, F_EMIT).w > 0.0; }
+
+uint c_mat(uvec2 c) { return c.x & 0xFFu; }
+uint c_seed(uvec2 c) { return (c.x >> 8u) & 0xFFu; }
+uint c_life(uvec2 c) { return (c.x >> 16u) & 0xFFu; }
+uint c_dir(uvec2 c) { return (c.x >> 24u) & 1u; }
+uint c_charge(uvec2 c) { return (c.x >> 25u) & 0xFu; }
+float c_temp(uvec2 c) { return uintBitsToFloat(c.y); }
+
+uvec2 make_cell(uint m, uint seed, uint life, uint dir, float t) {
+	return uvec2((m & 0xFFu) | ((seed & 0xFFu) << 8u) | ((life & 0xFFu) << 16u) | ((dir & 1u) << 24u),
+			floatBitsToUint(t));
+}
+
+uvec2 with_charge(uvec2 c, uint ch) { return uvec2((c.x & ~(0xFu << 25u)) | ((ch & 0xFu) << 25u), c.y); }
+uvec2 flip_dir(uvec2 c) { return uvec2(c.x ^ (1u << 24u), c.y); }
+
+uint pcg(uint v) {
+	uint state = v * 747796405u + 2891336453u;
+	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return (word >> 22u) ^ word;
+}
+
+float rnd(ivec2 p, uint salt) {
+	uint h = pcg(uint(p.x) * 1973u ^ pcg(uint(p.y) * 9277u ^ pcg(uint(pc.frame) * 26699u ^ salt)));
+	return float(h) * (1.0 / 4294967296.0);
+}
+
+float hash_static(ivec2 p, uint salt) {
+	return float(pcg(uint(p.x) * 7919u ^ pcg(uint(p.y) * 104729u ^ salt))) * (1.0 / 4294967296.0);
+}
+
+bool inb(ivec2 p) { return p.x >= 0 && p.y >= 0 && p.x < pc.size.x && p.y < pc.size.y; }
+uint idx(ivec2 p) { return uint(p.y * pc.size.x + p.x); }
+
+ivec2 gravity_vec() {
+	if (pc.gravity == 1) return ivec2(0, -1);
+	if (pc.gravity == 2) return ivec2(1, 0);
+	if (pc.gravity == 3) return ivec2(-1, 0);
+	return ivec2(0, 1);
+}
+
+uint rand_life(uint m, float r) {
+	vec4 L = mp(m, F_LIFE);
+	if (L.y <= 0.0) return 0u;
+	return uint(clamp(mix(L.x, L.y, r), 2.0, 255.0));
+}
+
+// ---------------- 自由粒子の発生 ----------------
+
+void spawn(vec2 pos, vec2 vel, vec3 col, float life, float grav, float drag, int kind) {
+	if (pc.particle_count <= 0) return;
+	uint slot = (atomicAdd(pctl.head, 1u) % uint(pc.particle_count)) * PSTRIDE;
+	parts.v[slot] = vec4(pos, vel);
+	parts.v[slot + 1u] = vec4(col, life);
+	parts.v[slot + 2u] = vec4(grav, drag, float(kind), life);
+	parts.v[slot + 3u] = vec4(0.0);
+}
+
+// 格子の物質を「飛ぶ物質」にする。着地すると同じ物質・温度で格子に戻る
+void spawn_matter(vec2 pos, vec2 vel, uvec2 cell) {
+	if (pc.particle_count <= 0) return;
+	uint m = c_mat(cell);
+	vec3 col = mix(mp(m, F_COL_A).rgb, mp(m, F_COL_B).rgb, float(c_seed(cell)) / 255.0);
+	uint slot = (atomicAdd(pctl.head, 1u) % uint(pc.particle_count)) * PSTRIDE;
+	parts.v[slot] = vec4(pos, vel);
+	parts.v[slot + 1u] = vec4(col, 4.0);
+	parts.v[slot + 2u] = vec4(1.0, 0.25, float(PK_MATTER), 4.0);
+	parts.v[slot + 3u] = vec4(float(m), c_temp(cell), float(c_seed(cell)), 0.0);
+}
+
+// 重力に対する「上」と「横」
+vec2 up_dir() { return -vec2(gravity_vec()); }
+vec2 side_dir() { vec2 g = vec2(gravity_vec()); return vec2(g.y, g.x); }
+
+vec2 rand_dir(ivec2 p, uint salt) {
+	float a = rnd(p, salt) * 6.2831853;
+	return vec2(cos(a), sin(a));
+}
+
+void spawn_shards(ivec2 p, vec3 col, int n, vec2 away) {
+	vec2 c = vec2(p) + 0.5;
+	for (int k = 0; k < n; k++) {
+		vec2 d = normalize(rand_dir(p, 300u + uint(k)) + away * 0.8 + up_dir() * 0.6);
+		float sp = mix(50.0, 150.0, rnd(p, 310u + uint(k)));
+		spawn(c, d * sp, col * 1.6, mix(0.6, 1.4, rnd(p, 320u + uint(k))), 1.0, 0.4, PK_SHARD);
+	}
+	if (rnd(p, 330u) < 0.6) {
+		spawn(c, up_dir() * mix(10.0, 30.0, rnd(p, 331u)) + rand_dir(p, 332u) * 15.0,
+				col * 2.2, mix(1.2, 2.5, rnd(p, 333u)), -0.05, 1.2, PK_MOTE);
+	}
+}
+
+// ---------------- BRUSH ----------------
+
+void pass_brush(ivec2 p) {
+	if (pc.brush_mode == 0) return;
+	vec2 c = vec2(p) + 0.5;
+	vec2 a = pc.brush_prev;
+	vec2 nearest;
+	if (pc.brush_shape == 1) {
+		// 矩形:2つの角の間を塗る
+		vec2 lo = min(a, pc.brush_pos) - 0.5;
+		vec2 hi = max(a, pc.brush_pos) + 0.5;
+		if (any(lessThan(c, lo)) || any(greaterThan(c, hi))) return;
+		nearest = clamp(c, lo, hi);
+	} else {
+		vec2 ab = pc.brush_pos - a;
+		float len2 = dot(ab, ab);
+		float t = len2 > 0.0001 ? clamp(dot(c - a, ab) / len2, 0.0, 1.0) : 0.0;
+		nearest = a + ab * t;
+		if (length(c - nearest) > pc.brush_radius) return;
+	}
+
+	uint i = idx(p);
+	uvec2 cell = src.cells[i];
+	uint cm = c_mat(cell);
+
+	if (pc.brush_mode == 2) {
+		// flags bit1: 壊れない壁は消さない(くらげの体当たりなど)
+		if ((pc.brush_flags & 2) != 0 && indestructible(cm)) return;
+		if (cm != 0u && (pc.brush_flags & 4) != 0) atomicAdd(blog.erased, 1u);
+		// 結晶は壊すと破片が飛び散る
+		if (cm != 0u && style_of(cm) == ST_CRYSTAL && rnd(p, 15u) < 0.35) {
+			vec2 away = c - nearest;
+			away = length(away) > 0.01 ? normalize(away) : vec2(0.0);
+			spawn_shards(p, mix(mp(cm, F_COL_A).rgb, mp(cm, F_COL_B).rgb, float(c_seed(cell)) / 255.0), 1, away);
+		}
+		src.cells[i] = make_cell(0u, 0u, 0u, 0u, pc.ambient);
+		return;
+	}
+	uint m = uint(pc.brush_mat);
+	// 電気ブラシは導体に直接電気を流す
+	if (charger(m) && conductive(cm)) {
+		if (c_charge(cell) < CHARGE_ACTIVE && (pc.brush_flags & 4) != 0) atomicAdd(blog.placed, 1u);
+		src.cells[i] = with_charge(cell, CHARGE_MAX);
+		return;
+	}
+	// 気体の上には何でも、液体の上には液体以外を置ける(水の中にエサや砂を置けるように)
+	bool can_place = cm == 0u || (beh(cm) == BEH_GAS && beh(m) != BEH_GAS)
+			|| (beh(cm) == BEH_LIQUID && beh(m) != BEH_LIQUID && beh(m) != BEH_GAS);
+	if (!can_place) return;
+	if ((pc.brush_flags & 1) == 0 && rnd(p, 11u) > mp(m, F_MISC).x) return;
+	uint seed = uint(rnd(p, 12u) * 255.0);
+	uint dir = rnd(p, 14u) < 0.5 ? 0u : 1u;
+	if ((pc.brush_flags & 4) != 0) atomicAdd(blog.placed, 1u);
+	src.cells[i] = make_cell(m, seed, rand_life(m, rnd(p, 13u)), dir, mp(m, F_HEAT).z);
+}
+
+// ---------------- REACT ----------------
+
+void pass_react(ivec2 p) {
+	uint i = idx(p);
+	uvec2 cell = src.cells[i];
+	uint m = c_mat(cell);
+	uint seed = c_seed(cell);
+	uint life = c_life(cell);
+	uint dir = c_dir(cell);
+	uint charge = c_charge(cell);
+	float T = c_temp(cell);
+	vec2 pc_cell = vec2(p) + 0.5;
+
+	const ivec2 OFFS[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+	uint nm[4];
+	float nt[4];
+	bool n_active[4];
+	float k_self = cond(m);
+	float flux = 0.0;
+	bool any_open = false;
+	bool near_current = false;
+	for (int k = 0; k < 4; k++) {
+		ivec2 q = p + OFFS[k];
+		if (inb(q)) {
+			uvec2 nc = src.cells[idx(q)];
+			nm[k] = c_mat(nc);
+			nt[k] = c_temp(nc);
+			n_active[k] = conductive(nm[k]) && c_charge(nc) >= CHARGE_ACTIVE;
+		} else {
+			nm[k] = BOUNDARY;
+			nt[k] = T;
+			n_active[k] = false;
+		}
+		flux += min(k_self, cond(nm[k])) * (nt[k] - T);
+		if (nm[k] == 0u) any_open = true;
+		if (n_active[k] || charger(nm[k])) near_current = true;
+	}
+
+	vec4 H = mp(m, F_HEAT);
+	T += flux * 0.25 / max(H.y, 0.1);
+	if (m == 0u) T = mix(T, pc.ambient, 0.02);
+	else if (H.w <= 0.0 && style_of(m) != ST_LAVA && style_of(m) != ST_FIRE && m != uint(pc.body_mat)) {
+		// 気温:空気に触れている物は気温に近づく。液体は日ざしや水そうの壁からも少しずつ(深い所まで)。
+		// いきものの体は除く(体の温度は まわりの水から伝わってくる)
+		if (any_open) T = mix(T, pc.ambient, 0.0005 / max(H.y, 0.1));
+		else if (beh(m) == BEH_LIQUID) T = mix(T, pc.ambient, 0.0008 / max(H.y, 0.1));
+	}
+
+	// 電気:通電中の導体は発熱し、ときどき火花を散らす
+	bool is_active = conductive(m) && charge >= CHARGE_ACTIVE;
+	if (is_active) {
+		T += 3.0;
+		if (any_open && rnd(p, 60u) < 0.012) {
+			spawn(pc_cell, rand_dir(p, 61u) * mix(40.0, 110.0, rnd(p, 62u)), vec3(1.0, 1.9, 2.8),
+					mix(0.2, 0.5, rnd(p, 63u)), 0.6, 1.0, PK_SPARK);
+		}
+	}
+	// 電気の隣の可燃物は一気に熱くなる
+	if (near_current && mp(m, F_BURN).y > 0.0) T += 40.0;
+
+	uint nmat = m;
+	bool changed = false;
+	int b = beh(m);
+	int st = style_of(m);
+
+	// 寿命
+	vec4 L = mp(m, F_LIFE);
+	if (L.y > 0.0) {
+		if (life <= 1u) {
+			nmat = rnd(p, 21u) < L.w ? uint(L.z) : 0u;
+			changed = true;
+		} else {
+			life -= 1u;
+		}
+	}
+
+	// 自己発熱(火)と消火
+	if (!changed && H.w > 0.0) {
+		T = max(T, H.w);
+		for (int k = 0; k < 4; k++) {
+			if (nm[k] != BOUNDARY && mp(nm[k], F_LO).w > 0.0 && rnd(p, 30u + uint(k)) < 0.5) {
+				nmat = uint(L.z);
+				T = 120.0;
+				changed = true;
+				spawn(pc_cell, up_dir() * mix(15.0, 35.0, rnd(p, 34u)) + side_dir() * (rnd(p, 35u) - 0.5) * 20.0,
+						vec3(0.22, 0.24, 0.27), mix(0.5, 1.0, rnd(p, 36u)), -0.3, 2.5, PK_MIST);
+				break;
+			}
+		}
+	}
+
+	// 燃焼
+	vec4 B = mp(m, F_BURN);
+	if (!changed && B.y > 0.0 && T > B.x && rnd(p, 22u) < B.y) {
+		nmat = rnd(p, 23u) < B.w ? uint(B.z) : uint(mp(m, F_MISC).z);
+		changed = true;
+		if (rnd(p, 37u) < 0.15) {
+			spawn(pc_cell, (up_dir() + rand_dir(p, 38u) * 0.7) * mix(40.0, 90.0, rnd(p, 39u)),
+					vec3(2.4, 1.0, 0.3), mix(0.3, 0.8, rnd(p, 40u)), 0.7, 0.8, PK_SPARK);
+		}
+	}
+
+	// 結晶は高温で砕ける
+	float shatter = mp(m, F_EXTRA).z;
+	if (!changed && shatter > 0.0 && T > shatter && rnd(p, 41u) < 0.05) {
+		nmat = 0u;
+		changed = true;
+		spawn_shards(p, mix(mp(m, F_COL_A).rgb, mp(m, F_COL_B).rgb, float(seed) / 255.0), 2, vec2(0.0));
+	}
+
+	// 高温・低温による状態変化
+	vec4 HI = mp(m, F_HI);
+	if (!changed && HI.y >= 0.0 && T > HI.x && rnd(p, 24u) < HI.z) {
+		nmat = uint(HI.y);
+		changed = true;
+		// 蒸発:湯気と、激しい場合は火花
+		if (b == BEH_LIQUID && beh(nmat) == BEH_GAS) {
+			if (rnd(p, 42u) < 0.3) {
+				spawn(pc_cell, up_dir() * mix(15.0, 40.0, rnd(p, 43u)) + side_dir() * (rnd(p, 44u) - 0.5) * 25.0,
+						vec3(0.28, 0.30, 0.34), mix(0.6, 1.2, rnd(p, 45u)), -0.25, 2.5, PK_MIST);
+			}
+			if (T > 400.0 && rnd(p, 46u) < 0.12) {
+				spawn(pc_cell, (up_dir() + rand_dir(p, 47u) * 0.8) * mix(50.0, 110.0, rnd(p, 48u)),
+						vec3(2.2, 1.4, 0.7), mix(0.2, 0.5, rnd(p, 49u)), 0.8, 0.6, PK_SPARK);
+			}
+		}
+	}
+	vec4 LO = mp(m, F_LO);
+	if (!changed && LO.y >= 0.0 && T < LO.x && rnd(p, 25u) < LO.z) {
+		nmat = uint(LO.y);
+		changed = true;
+	}
+
+	// 燃えている物の隣の空気から炎が立ちのぼる
+	if (!changed && m == 0u) {
+		for (int k = 0; k < 4; k++) {
+			if (nm[k] == BOUNDARY) continue;
+			vec4 nb = mp(nm[k], F_BURN);
+			if (nb.y > 0.0 && nt[k] > nb.x && rnd(p, 50u + uint(k)) < 0.2) {
+				nmat = uint(mp(nm[k], F_MISC).z);
+				changed = true;
+				break;
+			}
+		}
+	}
+
+	// 火の粉:炎と、溶岩の表面から
+	if (!changed && st == ST_FIRE && rnd(p, 70u) < 0.006) {
+		spawn(pc_cell, up_dir() * mix(30.0, 75.0, rnd(p, 71u)) + side_dir() * (rnd(p, 72u) - 0.5) * 40.0,
+				vec3(2.4, 0.9, 0.22), mix(0.6, 1.6, rnd(p, 73u)), 0.05, 0.8, PK_EMBER);
+	}
+	if (!changed && st == ST_LAVA && any_open && rnd(p, 74u) < 0.002) {
+		spawn(pc_cell, up_dir() * mix(25.0, 60.0, rnd(p, 75u)) + side_dir() * (rnd(p, 76u) - 0.5) * 30.0,
+				vec3(2.2, 0.6, 0.1), mix(0.4, 1.0, rnd(p, 77u)), 0.5, 0.6, PK_EMBER);
+	}
+	// 電気そのもの
+	if (!changed && st == ST_SPARK && rnd(p, 78u) < 0.08) {
+		spawn(pc_cell, rand_dir(p, 79u) * mix(40.0, 120.0, rnd(p, 80u)), vec3(1.0, 1.9, 2.8),
+				mix(0.15, 0.4, rnd(p, 81u)), 0.4, 1.0, PK_SPARK);
+	}
+
+	if (changed && nmat != m) {
+		life = rand_life(nmat, rnd(p, 26u));
+		T = max(T, mp(nmat, F_HEAT).w);
+		charge = 0u;
+	}
+	dst.cells[i] = with_charge(make_cell(nmat, seed, life, dir, T), charge);
+}
+
+// ---------------- ELEC ----------------
+// 導体の中を電気が波のように伝わる(通電 → 不応期 → 待機)。
+// その場で書き換えるので、同じパス内で先に進んだ隣を読むことがあり、伝播はむしろ速くなる。
+
+void pass_elec(ivec2 p) {
+	uint i = idx(p);
+	uvec2 cell = dst.cells[i];
+	uint m = c_mat(cell);
+	if (!conductive(m)) {
+		if (m == 0u && c_charge(cell) != 0u) dst.cells[i] = with_charge(cell, 0u);
+		return;
+	}
+	uint ch = c_charge(cell);
+	uint nch = ch;
+	// 液体の「疲れ」(寿命の欄を使う):電気が流れるたびに溜まり、ゆっくり抜ける。
+	// 疲れた水は電気を通さない。水は流れたり体が動いたりして形が変わるので、
+	// 電気の波が渦を巻いて回り続けることがある。疲れでその渦を必ず止める
+	bool liquid = beh(m) == BEH_LIQUID;
+	uint fat = liquid ? c_life(cell) : 0u;
+	uint nfat = fat;
+	if (liquid && fat > 0u && (pc.frame & 15) == 0) nfat = fat - 1u;
+	if (ch > 0u) {
+		nch = ch - 1u;
+	} else if (fat < ELEC_FATIGUE_MAX) {
+		const ivec2 OFFS[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+		for (int k = 0; k < 4; k++) {
+			ivec2 q = p + OFFS[k];
+			if (!inb(q)) continue;
+			uvec2 nc = dst.cells[idx(q)];
+			uint qm = c_mat(nc);
+			if (charger(qm) || (conductive(qm) && c_charge(nc) >= CHARGE_ACTIVE)) {
+				nch = CHARGE_MAX;
+				if (liquid) nfat = min(fat + ELEC_FATIGUE_STEP, 255u);
+				break;
+			}
+		}
+	}
+	if (nch != ch || nfat != fat) {
+		uvec2 o = with_charge(cell, nch);
+		if (liquid) o.x = (o.x & ~(0xFFu << 16u)) | (nfat << 16u);
+		dst.cells[i] = o;
+	}
+}
+
+// ---------------- MOVE (Margolus) ----------------
+// 2x2 ブロックを「重力方向を下とした論理座標」で扱う。
+//   0:上左 1:上右
+//   2:下左 3:下右
+// ブロックごとに左右をランダムに反転して偏りを消す。
+
+ivec2 local_to_world(ivec2 o, int lx, int ly, bool mirror) {
+	if (mirror) lx = 1 - lx;
+	if (pc.gravity == 1) return o + ivec2(lx, 1 - ly);
+	if (pc.gravity == 2) return o + ivec2(ly, lx);
+	if (pc.gravity == 3) return o + ivec2(1 - ly, lx);
+	return o + ivec2(lx, ly);
+}
+
+#define CM(k) c_mat(c[k])
+#define CB(k) beh(CM(k))
+#define CD(k) dens(CM(k))
+#define SWAP(a, b) { uvec2 tmp_ = c[a]; c[a] = c[b]; c[b] = tmp_; mv[a] = true; mv[b] = true; dirty = true; }
+
+// a が b を押しのけて入れ替われるか(b は空気・液体・気体のみ押しのけられる)
+bool can_displace(int ba, float da, int bb, float db) {
+	if (ba == BEH_STATIC || ba == BEH_EMPTY) return false;
+	if (!(bb == BEH_EMPTY || bb == BEH_LIQUID || bb == BEH_GAS)) return false;
+	return da > db;
+}
+
+uint world_mat(ivec2 q) { return inb(q) ? c_mat(dst.cells[idx(q)]) : BOUNDARY; }
+
+void pass_move(ivec2 bid, bool flow_only) {
+	ivec2 o = bid * 2 - pc.offset;
+	uint salt = uint(pc.offset.x * 2 + pc.offset.y) * 100u;
+	bool mirror = rnd(bid, 50u + salt) < 0.5;
+
+	ivec2 pos[4];
+	bool ok[4];
+	uvec2 c[4];
+	bool mv[4];
+	bool any_mobile = false;
+	for (int k = 0; k < 4; k++) {
+		pos[k] = local_to_world(o, k & 1, k >> 1, mirror);
+		ok[k] = inb(pos[k]);
+		c[k] = ok[k] ? dst.cells[idx(pos[k])] : uvec2(BOUNDARY, 0u);
+		mv[k] = false;
+		int b = CB(k);
+		if (b != BEH_STATIC && b != BEH_EMPTY) any_mobile = true;
+	}
+	if (!any_mobile) return;
+	bool dirty = false;
+	// 論理 x+ が世界の接線方向でどちら向きか
+	int s = mirror ? -1 : 1;
+	if (flow_only) salt += 1000u;
+	ivec2 gv = gravity_vec();
+
+	if (!flow_only) {
+		// 1) 縦方向:重いものが下へ(気体は上へ)
+		for (int col = 0; col < 2; col++) {
+			int t = col, u = col + 2;
+			int bt = CB(t), bu = CB(u);
+			if (bt == BEH_STATIC || bu == BEH_STATIC) continue;
+			if (!(CD(t) > CD(u))) continue;
+			float prob;
+			if (bu == BEH_EMPTY) {
+				if (bt == BEH_GAS) continue;
+				prob = mp(CM(t), F_PHYS).w;           // 空気中を落下
+			} else if (bt == BEH_EMPTY) {
+				if (bu != BEH_GAS) continue;
+				prob = mp(CM(u), F_PHYS).w;           // 気体が上昇
+			} else {
+				if (!can_displace(bt, CD(t), bu, CD(u))) continue;
+				prob = bu == BEH_GAS ? 0.8 : 0.3;     // 流体の中を沈む
+			}
+			if (rnd(bid, 60u + salt + uint(col)) < prob) {
+				SWAP(t, u);
+				// 着地の演出:水は水面でしぶき、重い固体は硬い物に当たって火花
+				if (bu == BEH_EMPTY && ok[u]) {
+					ivec2 below = pos[u] + gv;
+					uint bm = world_mat(below);
+					if (bt == BEH_LIQUID && bm != BOUNDARY && beh(bm) == BEH_LIQUID && rnd(bid, 64u + salt) < 0.02) {
+						vec3 wc = mp(CM(u), F_COL_A).rgb * 0.9;
+						spawn(vec2(pos[u]) + 0.5, up_dir() * mix(30.0, 70.0, rnd(bid, 65u)) + side_dir() * (rnd(bid, 66u) - 0.5) * 70.0,
+								wc, mix(0.3, 0.6, rnd(bid, 67u)), 1.0, 0.3, PK_DROP);
+					}
+					if (bt == BEH_HEAVY && (bm == BOUNDARY || beh(bm) == BEH_STATIC || beh(bm) == BEH_HEAVY) && rnd(bid, 68u + salt) < 0.06) {
+						spawn(vec2(pos[u]) + 0.5, (up_dir() + side_dir() * (rnd(bid, 69u) - 0.5) * 2.0) * mix(40.0, 90.0, rnd(bid, 70u)),
+								vec3(2.4, 1.6, 0.8), mix(0.15, 0.35, rnd(bid, 71u)), 1.0, 0.5, PK_SPARK);
+					}
+				}
+			}
+		}
+
+		// 2) 斜め:下が詰まった粉体・液体は斜め下へ、上が詰まった気体は斜め上へ
+		int c0 = rnd(bid, 72u + salt) < 0.5 ? 0 : 1;
+		for (int n = 0; n < 2; n++) {
+			int col = (c0 + n) & 1;
+			int t = col, u = col + 2, ob = (1 - col) + 2;
+			if (!mv[t] && !mv[ob]) {
+				int bt = CB(t);
+				if (bt == BEH_POWDER || bt == BEH_LIQUID) {
+					bool blocked = mv[u] || !can_displace(bt, CD(t), CB(u), CD(u));
+					if (blocked && can_displace(bt, CD(t), CB(ob), CD(ob))) {
+						float prob = bt == BEH_LIQUID ? 1.0 : mp(CM(t), F_PHYS).z;
+						if (CB(ob) != BEH_EMPTY) prob *= 0.3;
+						if (rnd(bid, 80u + salt + uint(col)) < prob) SWAP(t, ob);
+					}
+				}
+			}
+			int g = col + 2, a = col, ot = 1 - col;
+			if (!mv[g] && !mv[ot] && CB(g) == BEH_GAS) {
+				int ba = CB(a), bo = CB(ot);
+				bool open_a = !mv[a] && (ba == BEH_EMPTY || ba == BEH_GAS || ba == BEH_LIQUID) && CD(a) > CD(g);
+				bool open_o = (bo == BEH_EMPTY || bo == BEH_GAS || bo == BEH_LIQUID) && CD(ot) > CD(g);
+				if (!open_a && open_o && rnd(bid, 90u + salt + uint(col)) < 0.5 * mp(CM(g), F_PHYS).w) SWAP(g, ot);
+			}
+		}
+	}
+
+	// 3) 横方向:液体・気体は進行方向(dir ビット)を覚えて流れ続ける
+	for (int row = 0; row < 4; row += 2) {
+		int k0 = row, k1 = row + 1;
+		if (mv[k0] || mv[k1]) continue;
+		for (int side = 0; side < 2; side++) {
+			int a = side == 0 ? k0 : k1;
+			int tgt = side == 0 ? k1 : k0;
+			int want = side == 0 ? s : -s;
+			int ba = CB(a);
+			if (ba != BEH_LIQUID && (flow_only || ba != BEH_GAS)) continue;
+			int cd = c_dir(c[a]) == 1u ? 1 : -1;
+			if (cd != want) continue;
+			int bt = CB(tgt);
+			bool free_ = ba == BEH_LIQUID ? (bt == BEH_EMPTY || bt == BEH_GAS) : (bt == BEH_EMPTY);
+			if (free_) {
+				if (rnd(bid, 100u + salt + uint(row + side)) < mp(CM(a), F_PHYS).z) {
+					SWAP(a, tgt);
+					break;
+				}
+			} else {
+				c[a] = flip_dir(c[a]);
+				dirty = true;
+			}
+		}
+	}
+
+	// 気体はときどき向きを変えてゆらゆら漂う
+	if (!flow_only) {
+		for (int k = 0; k < 4; k++) {
+			if (CB(k) == BEH_GAS && rnd(bid, 120u + salt + uint(k)) < 0.08) {
+				c[k] = flip_dir(c[k]);
+				dirty = true;
+			}
+		}
+	}
+
+	if (!dirty) return;
+	for (int k = 0; k < 4; k++) {
+		// 動いた物は電気の波を運ばない。流れる水は電気より速く動くので、
+		// 流れた先で休んでいる水に火をつけ直し、波が永久に回り続けてしまう
+		if (mv[k] && c_charge(c[k]) >= CHARGE_ACTIVE) c[k] = with_charge(c[k], CHARGE_ACTIVE - 1u);
+		if (ok[k]) dst.cells[idx(pos[k])] = c[k];
+	}
+}
+
+// ---------------- EXPLODE ----------------
+
+void pass_explode(ivec2 p) {
+	vec2 c = vec2(p) + 0.5;
+	vec2 dv = c - pc.fx_pos;
+	float d = length(dv);
+	float R = pc.fx_radius;
+	// 火球は半径 R、物質を吹き飛ばすのはその 1.6 倍まで
+	float R_blast = R * 1.6;
+	if (d > R_blast) return;
+	float k = max(1.0 - d / R, 0.0);
+	float kb = 1.0 - d / R_blast;
+	float strength = pc.fx_dir.x;
+	uint i = idx(p);
+	uvec2 cell = src.cells[i];
+	uint m = c_mat(cell);
+	float T = c_temp(cell) + 700.0 * k;
+	vec2 dir = d > 0.01 ? dv / d : rand_dir(p, 500u);
+	int b = beh(m);
+
+	if ((m == 0u || b == BEH_GAS) && d > R) return;
+	if (m == 0u || b == BEH_GAS) {
+		// 空気は火球に、外側は煙に
+		uint fire = uint(mp(0u, F_MISC).z);
+		uint smoke = uint(mp(fire, F_LIFE).z);
+		uint nm = 0u;
+		float r = rnd(p, 501u);
+		if (r < k * 1.3 - 0.15) nm = fire;
+		else if (r < k * 1.3 + 0.15) nm = smoke;
+		uint seed = uint(rnd(p, 502u) * 255.0);
+		src.cells[i] = make_cell(nm, seed, rand_life(nm, rnd(p, 503u)), seed & 1u, max(T, mp(nm, F_HEAT).w));
+		if (rnd(p, 504u) < 0.05 * k) {
+			spawn(c, (dir + rand_dir(p, 505u) * 0.4) * strength * mix(0.6, 1.4, rnd(p, 506u)),
+					vec3(2.6, 1.5, 0.6), mix(0.3, 0.9, rnd(p, 507u)), 0.6, 0.8, PK_SPARK);
+		}
+		return;
+	}
+	if (blast_resist(m)) {
+		src.cells[i] = uvec2(cell.x, floatBitsToUint(T));
+		return;
+	}
+	// 固体(木・氷など)は火球の中だけ壊れる
+	if ((b == BEH_STATIC) && d > R) return;
+	if (style_of(m) == ST_CRYSTAL) {
+		spawn_shards(p, mix(mp(m, F_COL_A).rgb, mp(m, F_COL_B).rgb, float(c_seed(cell)) / 255.0), 2, dir);
+		src.cells[i] = make_cell(0u, 0u, 0u, 0u, T);
+		return;
+	}
+	// 吹き飛ばす:中心に近いほど速く、少し上向きに
+	if (rnd(p, 508u) < mix(0.25, 1.0, sqrt(kb))) {
+		float sp = strength * (0.25 + 0.75 * sqrt(kb)) * mix(0.6, 1.2, rnd(p, 509u));
+		vec2 v = normalize(dir + up_dir() * 0.9 + rand_dir(p, 510u) * 0.3) * sp;
+		spawn_matter(c, v, uvec2(cell.x, floatBitsToUint(T)));
+		src.cells[i] = make_cell(0u, 0u, 0u, 0u, T);
+	} else {
+		src.cells[i] = uvec2(cell.x, floatBitsToUint(T));
+	}
+}
+
+// ---------------- SUCK ----------------
+
+void pass_suck(ivec2 p) {
+	vec2 c = vec2(p) + 0.5;
+	vec2 dv = pc.fx_pos - c;
+	float d = length(dv);
+	if (d > pc.fx_radius || d < 2.0) return;
+	uint i = idx(p);
+	uvec2 cell = src.cells[i];
+	uint m = c_mat(cell);
+	int b = beh(m);
+	if (!(b == BEH_POWDER || b == BEH_LIQUID || b == BEH_HEAVY)) return;
+	// 空気に触れている表面からだけ剥がす
+	bool exposed = false;
+	const ivec2 OFFS[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+	for (int k = 0; k < 4; k++) {
+		ivec2 q = p + OFFS[k];
+		if (inb(q) && c_mat(src.cells[idx(q)]) == 0u) exposed = true;
+	}
+	if (!exposed) return;
+	float k = 1.0 - d / pc.fx_radius;
+	if (rnd(p, 520u) > pc.fx_dir.x * 0.14 * (0.2 + k)) return;
+	spawn_matter(c, dv / d * 40.0, cell);
+	src.cells[i] = make_cell(0u, 0u, 0u, 0u, c_temp(cell));
+}
+
+// ---------------- PUSH(くらげが物質をかき分ける) ----------------
+
+// fx_pos を中心に fx_radius 以内の粉・液体を、外向きに飛ぶ物質にする。
+// fx_dir.x: 飛ばす速さ(セル/秒), fx_dir.y: 1回あたりに動かす確率
+void pass_push(ivec2 p) {
+	vec2 c = vec2(p) + 0.5;
+	vec2 dv = c - pc.fx_pos;
+	float d = length(dv);
+	if (d > pc.fx_radius) return;
+	uint i = idx(p);
+	uvec2 cell = src.cells[i];
+	uint m = c_mat(cell);
+	int b = beh(m);
+	if (!(b == BEH_POWDER || b == BEH_LIQUID || b == BEH_HEAVY)) return;
+	if (rnd(p, 530u) > pc.fx_dir.y) return;
+	vec2 dir = d > 0.01 ? dv / d : rand_dir(p, 531u);
+	vec2 v = normalize(dir + rand_dir(p, 532u) * 0.35) * pc.fx_dir.x * mix(0.7, 1.2, rnd(p, 533u));
+	spawn_matter(c + dir * 0.5, v, cell);
+	src.cells[i] = make_cell(0u, 0u, 0u, 0u, c_temp(cell));
+}
+
+// ---------------- 生き物の体 ----------------
+// 毎フレーム、前の体を消して(BODY_CLEAR)新しい位置に書く(BODY_WRITE)。
+// 体は「動かない固体」としてシミュレーションに参加するので、砂が積もり、水が避けて流れ、
+// 熱が伝わり、電気が流れる。ステップの後に周りの様子を数えて(PROBE)CPU に返す。
+
+void decode_pix(uint d, out ivec2 p, out uint pal, out uint id) {
+	p = ivec2(int(d & 1023u), int((d >> 10u) & 1023u));
+	pal = (d >> 20u) & 63u;
+	id = (d >> 26u) & 15u;
+}
+
+// 触手など「やわらかい」ドット(色番号の下 4bit が 8 以上):物を押しのけず、空いている所にだけ描く
+bool soft_pal(uint pal) { return (pal & 15u) >= 8u; }
+
+bool is_open_cell(uint m) { return m == 0u || (m != BOUNDARY && beh(m) == BEH_GAS); }
+
+void pass_body_clear(ivec2 p) {
+	uint i = idx(p);
+	uvec2 c = src.cells[i];
+	if (c_mat(c) == uint(pc.body_mat)) src.cells[i] = make_cell(0u, 0u, 0u, 0u, c_temp(c));
+}
+
+// 体が入る場所の粉・液体を、いちばん近い空き場所(たいていは体が抜けたすき間)へ移す。
+// 先に BODY_MARK で空いている所は体で埋めてあるので、体の中には置かれない。
+// 同じ距離なら体の後ろ(進んできた方向)を優先する
+// 液体・粉・体の中を重力と反対へたどり、最初の空き(たいていは水面)に置く。
+// 体が入った分だけ水面が上がる(押しのけた物を消さないため)。固い物にぶつかったら諦める
+bool push_up_src(ivec2 p, uvec2 cell) {
+	ivec2 up = -gravity_vec();
+	for (int k = 1; k <= 280; k++) {
+		ivec2 q = p + up * k;
+		if (!inb(q)) return false;
+		uint j = idx(q);
+		uint x0 = src.cells[j].x;
+		uint qm = x0 & 0xFFu;
+		if (is_open_cell(qm)) {
+			if (atomicCompSwap(src.cells[j].x, x0, cell.x) == x0) {
+				src.cells[j].y = cell.y;
+				return true;
+			}
+			continue;
+		}
+		if (beh(qm) == BEH_STATIC && qm != uint(pc.body_mat)) return false;
+	}
+	return false;
+}
+
+// p から q までまっすぐ、固い物(壁など。体は除く)にさえぎられていないか。
+// 押しのけた水が壁の向こう側(水そうの外)へ抜けないようにする
+bool clear_path(ivec2 p, ivec2 q) {
+	ivec2 d = q - p;
+	int n = max(abs(d.x), abs(d.y));
+	for (int s = 1; s < n; s++) {
+		ivec2 r = p + ivec2(round(vec2(d) * float(s) / float(n)));
+		uint rm = c_mat(src.cells[idx(r)]);
+		if (rm != uint(pc.body_mat) && beh(rm) == BEH_STATIC) return false;
+	}
+	return true;
+}
+
+bool relocate(ivec2 p, uvec2 cell, uint id) {
+	vec2 v = crt.v[id * 2u].zw;
+	ivec2 bk = ivec2(length(v) > 2.0 ? -sign(v) * vec2(greaterThan(abs(v), vec2(length(v) * 0.38))) : vec2(0.0));
+	for (int r = 1; r <= 8; r++) {
+		for (int dy = -r; dy <= r; dy++) {
+			for (int dx = -r; dx <= r; dx++) {
+				if (max(abs(dx), abs(dy)) != r) continue;
+				// 後ろ側を先に調べる(前側は2周目で)
+				ivec2 d = ivec2(dx, dy);
+				bool behind = bk == ivec2(0) || dot(vec2(d), vec2(bk)) > 0.0;
+				for (int pass = 0; pass < 2; pass++) {
+					if ((pass == 0) != behind) continue;
+					ivec2 q = p + d;
+					if (!inb(q)) continue;
+					uint j = idx(q);
+					uint x0 = src.cells[j].x;
+					if (!is_open_cell(x0 & 0xFFu)) continue;
+					if (!clear_path(p, q)) continue;
+					if (atomicCompSwap(src.cells[j].x, x0, cell.x) == x0) {
+						src.cells[j].y = cell.y;
+						return true;
+					}
+				}
+			}
+		}
+	}
+	return false;
+}
+
+void count_blocked(uint id, ivec2 p) {
+	uint base = id * PROBE_FIELDS;
+	atomicAdd(probe.v[base + 22u], 1u);
+	atomicAdd(probe.v[base + 23u], uint(p.x));
+	atomicAdd(probe.v[base + 24u], uint(p.y));
+}
+
+// mark = true :空いている所だけ体で埋める
+// mark = false:残りのドット。粉・液体はどかして体を書き、壁や他の生き物なら「めり込み」として数える
+void pass_body_write(uint i, bool mark) {
+	if (i >= uint(pc.body_count)) return;
+	ivec2 p;
+	uint pal, id;
+	decode_pix(body.pix[i], p, pal, id);
+	if (!inb(p)) return;
+	uint ci = idx(p);
+	uint bm = uint(pc.body_mat);
+	uvec2 nc = make_cell(bm, pal, id + 1u, 0u, crt.v[id * 2u + 1u].x);
+	uvec2 cell = src.cells[ci];
+	uint m = c_mat(cell);
+	// 体は電気を通さない(しびれは まわりの電気から感じる)。体が電気を持つと、
+	// しびれて震えるたびに体の中の電気の模様がずれて、電気の渦が止まらなくなるため。
+	// 体のまわりを回る波は、液体の「疲れ」で止まる
+	if (mark) {
+		if (is_open_cell(m) && atomicCompSwap(src.cells[ci].x, cell.x, nc.x) == cell.x) src.cells[ci].y = nc.y;
+		return;
+	}
+	if (m == bm) {
+		if (c_life(cell) != id + 1u && !soft_pal(pal)) count_blocked(id, p);
+		return;
+	}
+	if (is_open_cell(m)) {
+		src.cells[ci] = nc;
+		return;
+	}
+	if (!conductive(m)) nc = with_charge(nc, 0u);
+	int b = beh(m);
+	bool movable = b == BEH_LIQUID || (!soft_pal(pal) && (b == BEH_POWDER || b == BEH_HEAVY));
+	if (!movable && !edible(m)) {
+		// 触手は固いものや粉の中には描かない。体なら押し戻してもらう
+		if (!soft_pal(pal)) count_blocked(id, p);
+		return;
+	}
+	// 同じセルに体のドットが2つ重なることがある(触手と体など)。先に取った方だけが中身を動かす。
+	// 両方が動かすと、押しのけた水やエサが2倍に増えてしまう
+	if (atomicCompSwap(src.cells[ci].x, cell.x, nc.x) != cell.x) return;
+	src.cells[ci].y = nc.y;
+	if (edible(m)) {
+		atomicAdd(probe.v[id * PROBE_FIELDS + 25u], 1u);
+		return;
+	}
+	// 運んだ物は「電気が流れた直後(しばらく流れない)」にする。
+	// 動く体が電気の波を切ると、波の切れ端が渦を巻いて止まらなくなる(興奮性媒質のスパイラル波)ので、
+	// 運んだ所から新しい波が始まらないようにする
+	if (conductive(m)) cell = with_charge(cell, CHARGE_ACTIVE - 1u);
+	// 近くに空きがなければ(深い水の中など)、上へたどって水面に置く。それも無理なら飛ばす
+	if (!relocate(p, cell, id) && !push_up_src(p, cell)) {
+		vec4 cv = crt.v[id * 2u];
+		vec2 c = vec2(p) + 0.5;
+		vec2 od = length(c - cv.xy) > 0.01 ? normalize(c - cv.xy) : vec2(0.0, -1.0);
+		// 飛び出した直後の粒は少しの間なんでもすり抜けるので、ゆっくり出す(速いと壁を抜けてしまう)
+		spawn_matter(c + od * 0.6, od * 8.0, cell);
+	}
+}
+
+// 体のまわりを数える。並び(生き物ごとに PROBE_FIELDS 個):
+//   0 体のドット数  1 体温の合計((温度+1000)×64)  2 電気の流れている物と接している面の数  3 外側に接している面の数
+//   4-7 固体  8-11 粉  12-15 液体  (それぞれ 右 左 下 上 の面)
+//   16 接している液体の密度の合計(x10)  17 熱い物の数  18,19 熱い物の位置の合計  20 冷たい物の数
+//   21 上(重力と反対)に積もった粉の量  22 めり込んだドット数  23,24 めり込んだ位置の合計
+//   25 食べたエサのセル数(BODY_WRITE で数える)
+void pass_probe(uint i) {
+	if (i >= uint(pc.body_count)) return;
+	ivec2 p;
+	uint pal, id;
+	decode_pix(body.pix[i], p, pal, id);
+	if (!inb(p) || soft_pal(pal)) return;
+	uint bm = uint(pc.body_mat);
+	uvec2 cell = dst.cells[idx(p)];
+	if (c_mat(cell) != bm || c_life(cell) != id + 1u) return;
+	uint base = id * PROBE_FIELDS;
+	atomicAdd(probe.v[base + 0u], 1u);
+	if (c_charge(cell) >= CHARGE_ACTIVE) atomicAdd(probe.v[base + 2u], 2u);
+	// 1/64 度きざみ(整数に切り捨てると、1フレームに1度未満の温まり方が毎回消えてしまう)
+	atomicAdd(probe.v[base + 1u], uint((clamp(c_temp(cell), -999.0, 20000.0) + 1000.0) * 64.0));
+
+	const ivec2 D[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+	ivec2 gv = gravity_vec();
+	for (int k = 0; k < 4; k++) {
+		ivec2 q = p + D[k];
+		bool in_q = inb(q);
+		uvec2 qc = in_q ? dst.cells[idx(q)] : uvec2(BOUNDARY, 0u);
+		uint qm = c_mat(qc);
+		if (qm == bm && c_life(qc) == id + 1u) continue;
+		atomicAdd(probe.v[base + 3u], 1u);
+		if (!is_open_cell(qm)) {
+			int b = beh(qm);
+			if (b == BEH_STATIC) atomicAdd(probe.v[base + 4u + uint(k)], 1u);
+			else if (b == BEH_POWDER || b == BEH_HEAVY) atomicAdd(probe.v[base + 8u + uint(k)], 1u);
+			else if (b == BEH_LIQUID) {
+				atomicAdd(probe.v[base + 12u + uint(k)], 1u);
+				atomicAdd(probe.v[base + 16u], uint(max(dens(qm), 0.0) * 10.0 + 0.5));
+			}
+		}
+		if (in_q) {
+			// 電気の流れている物に触れたら感電
+			if (conductive(qm) && c_charge(qc) >= CHARGE_ACTIVE) atomicAdd(probe.v[base + 2u], 1u);
+			float qt = c_temp(qc);
+			int qs = qm == 0u ? -1 : style_of(qm);
+			if (qt > 120.0 || qs == ST_FIRE || qs == ST_LAVA) {
+				atomicAdd(probe.v[base + 17u], 1u);
+				atomicAdd(probe.v[base + 18u], uint(q.x));
+				atomicAdd(probe.v[base + 19u], uint(q.y));
+			}
+			if (qt < -5.0) atomicAdd(probe.v[base + 20u], 1u);
+		}
+		// 上に積もった粉の重さ
+		if (D[k] == -gv && in_q) {
+			uint load = 0u;
+			for (int s = 0; s < 16; s++) {
+				ivec2 r = q - gv * s;
+				if (!inb(r)) break;
+				uint rm = c_mat(dst.cells[idx(r)]);
+				if (is_open_cell(rm) || rm == bm) break;
+				int rb = beh(rm);
+				if (rb == BEH_POWDER || rb == BEH_HEAVY) load++;
+				else if (rb != BEH_LIQUID) break;
+			}
+			if (load > 0u) atomicAdd(probe.v[base + 21u], load);
+		}
+	}
+}
+
+// ---------------- OCCUPANCY ----------------
+
+void pass_occ(ivec2 b) {
+	ivec2 osz = (pc.size + OCC_BLOCK - 1) / OCC_BLOCK;
+	if (b.x >= osz.x || b.y >= osz.y) return;
+	uint solid = 0u, hard = 0u, powder = 0u, liquid = 0u;
+	bool hot = false, elec = false, food = false;
+	for (int y = 0; y < OCC_BLOCK; y++) {
+		for (int x = 0; x < OCC_BLOCK; x++) {
+			ivec2 q = b * OCC_BLOCK + ivec2(x, y);
+			if (!inb(q)) { hard++; continue; }
+			uvec2 cell = dst.cells[idx(q)];
+			uint m = c_mat(cell);
+			if (c_temp(cell) > 150.0) hot = true;
+			if (c_charge(cell) >= CHARGE_ACTIVE || (m != 0u && charger(m))) elec = true;
+			if (m == 0u) continue;
+			if (edible(m)) food = true;
+			int bh = beh(m);
+			if (indestructible(m)) hard++;
+			else if (bh == BEH_STATIC) solid++;
+			else if (bh == BEH_POWDER || bh == BEH_HEAVY) powder++;
+			else if (bh == BEH_LIQUID) liquid++;
+		}
+	}
+	occ.occ[b.y * osz.x + b.x] = solid | (hard << 5u) | (powder << 10u) | (liquid << 15u)
+			| (hot ? (1u << 20u) : 0u) | (elec ? (1u << 21u) : 0u) | (food ? (1u << 22u) : 0u);
+}
+
+// ---------------- WIND / SUCTION ----------------
+
+// 風に流されやすさ
+float wind_mobility(uint m) {
+	if (m == 0u || m == BOUNDARY) return 0.0;
+	int b = beh(m);
+	if (b == BEH_GAS) return 1.0;
+	if (b == BEH_LIQUID) return 0.45;
+	if (b == BEH_POWDER) return 0.35;
+	if (b == BEH_HEAVY) return 0.08;
+	return 0.0;
+}
+
+bool wind_target_free(uint mover, uint target) {
+	if (target == 0u) return true;
+	if (target == BOUNDARY) return false;
+	return beh(target) == BEH_GAS && beh(mover) != BEH_GAS;
+}
+
+void pass_wind(ivec2 bid) {
+	ivec2 o = bid * 2 - pc.offset;
+	vec2 bc = vec2(o) + 1.0;
+	vec2 w = pc.wind;
+	if (pc.fx_mode == FX_WIND) {
+		float d = length(bc - pc.fx_pos);
+		if (d < pc.fx_radius) w += pc.fx_dir * (1.0 - d / pc.fx_radius);
+	} else if (pc.fx_mode == FX_SUCTION) {
+		vec2 dv = pc.fx_pos - bc;
+		float d = length(dv);
+		if (d < pc.fx_radius && d > 1.0) w += dv / d * pc.fx_dir.x * sqrt(1.0 - d / pc.fx_radius);
+	}
+	if (abs(w.x) < 0.01 && abs(w.y) < 0.01) return;
+
+	ivec2 pos[4];
+	bool ok[4];
+	uvec2 c[4];
+	bool mv[4];
+	for (int k = 0; k < 4; k++) {
+		pos[k] = o + ivec2(k & 1, k >> 1);
+		ok[k] = inb(pos[k]);
+		c[k] = ok[k] ? dst.cells[idx(pos[k])] : uvec2(BOUNDARY, 0u);
+		mv[k] = false;
+	}
+	bool dirty = false;
+	uint salt = uint(pc.offset.x * 2 + pc.offset.y) * 100u + 700u;
+	// 横方向(0-1, 2-3)
+	if (abs(w.x) >= 0.01) {
+		for (int row = 0; row < 4; row += 2) {
+			int fa = w.x > 0.0 ? row : row + 1;
+			int ta = w.x > 0.0 ? row + 1 : row;
+			uint fm = c_mat(c[fa]);
+			if (wind_target_free(fm, c_mat(c[ta])) && rnd(bid, salt + uint(row)) < min(abs(w.x), 1.0) * wind_mobility(fm)) {
+				SWAP(fa, ta);
+			}
+		}
+	}
+	// 縦方向(0-2, 1-3)
+	if (abs(w.y) >= 0.01) {
+		for (int col = 0; col < 2; col++) {
+			int fa = w.y > 0.0 ? col : col + 2;
+			int ta = w.y > 0.0 ? col + 2 : col;
+			if (mv[fa] || mv[ta]) continue;
+			uint fm = c_mat(c[fa]);
+			if (wind_target_free(fm, c_mat(c[ta])) && rnd(bid, salt + 10u + uint(col)) < min(abs(w.y), 1.0) * wind_mobility(fm)) {
+				SWAP(fa, ta);
+			}
+		}
+	}
+	if (!dirty) return;
+	for (int k = 0; k < 4; k++) {
+		// 動いた物は電気の波を運ばない。流れる水は電気より速く動くので、
+		// 流れた先で休んでいる水に火をつけ直し、波が永久に回り続けてしまう
+		if (mv[k] && c_charge(c[k]) >= CHARGE_ACTIVE) c[k] = with_charge(c[k], CHARGE_ACTIVE - 1u);
+		if (ok[k]) dst.cells[idx(pos[k])] = c[k];
+	}
+}
+
+// ---------------- PARTICLES ----------------
+
+// 飛ぶ物質を格子に戻す。そこが埋まっていたら重力と逆向きに空きを探す
+// 飛ぶ物質を格子に戻す。着地点から上へ空きを探す。
+// 液体・粉・体の中に着地したら(水中で生まれた粒など)、その中を上へたどって表面に置く。
+// 固い物にぶつかって置けないときだけ消える
+void deposit_matter(ivec2 p0, vec4 d3) {
+	uint m = uint(d3.x + 0.5);
+	ivec2 gv = gravity_vec();
+	uint seed = uint(d3.z + 0.5);
+	for (int k = 0; k < 280; k++) {
+		ivec2 q = p0 - gv * k;
+		if (!inb(q)) {
+			if (k < 6) continue;
+			return;
+		}
+		uint i = idx(q);
+		uint x0 = dst.cells[i].x;
+		uint qm = x0 & 0xFFu;
+		if (qm == 0u || (beh(qm) == BEH_GAS && beh(m) != BEH_GAS)) {
+			uvec2 nc = make_cell(m, seed, rand_life(m, rnd(q, 600u)), seed & 1u, d3.y);
+			// ほかの粒と同じ所に置いて片方が消えないよう、取り合いは atomic で
+			if (atomicCompSwap(dst.cells[i].x, x0, nc.x) == x0) {
+				dst.cells[i].y = nc.y;
+				return;
+			}
+			continue;
+		}
+		// 最初の 6 セルは今までどおり何でも越えて探す。その先は液体・粉・体の中だけ
+		if (k >= 6 && beh(qm) == BEH_STATIC && qm != uint(pc.body_mat)) return;
+	}
+}
+
+bool blocks_matter(uint m) {
+	if (m == BOUNDARY) return true;
+	if (m == 0u) return false;
+	return beh(m) != BEH_GAS;
+}
+
+void pass_matter(uint base, vec2 pos, vec2 vel, vec4 b, float dt) {
+	vec4 d3 = parts.v[base + 3u];
+	// 飛び出した直後は周りの物質をすり抜ける(爆心の塊から抜け出すため)
+	bool grace = parts.v[base + 2u].w - b.w < 0.06;
+	if (dt > 0.0) {
+		vel += vec2(gravity_vec()) * 300.0 * dt;
+		vel *= max(1.0 - 0.25 * dt, 0.0);
+		// 吸引:カーソルへ引き寄せ、渦を巻かせる(重力は打ち消す)
+		if (pc.fx_mode == FX_SUCTION) {
+			vec2 dv = pc.fx_pos - pos;
+			float d = length(dv);
+			float range = pc.fx_radius * 1.3;
+			if (d < range) {
+				float k = 1.0 - d / range;
+				vec2 n = dv / max(d, 0.5);
+				vel -= vec2(gravity_vec()) * 300.0 * dt;
+				vel += (n * 900.0 * (0.3 + k) + vec2(-n.y, n.x) * 300.0 * k) * pc.fx_dir.x * dt;
+				vel *= max(1.0 - 3.0 * dt, 0.0);
+				b.w = max(b.w, 1.0);
+			}
+		}
+		vec2 np = pos + vel * dt;
+		// すり抜け防止に1セルずつたどる
+		int n = clamp(int(ceil(length(np - pos))), 1, 12);
+		bool landed = false;
+		vec2 last = pos;
+		for (int s = 1; s <= n; s++) {
+			vec2 q = mix(pos, np, float(s) / float(n));
+			ivec2 qi = ivec2(floor(q));
+			if (!inb(qi)) {
+				// 画面の外へ飛んだら壁で跳ね返す
+				if (qi.x < 0 || qi.x >= pc.size.x) vel.x = -vel.x * 0.3;
+				if (qi.y < 0 || qi.y >= pc.size.y) vel.y = -vel.y * 0.3;
+				np = last;
+				break;
+			}
+			if (!grace && blocks_matter(c_mat(dst.cells[idx(qi)]))) {
+				landed = true;
+				break;
+			}
+			last = q;
+		}
+		b.w -= dt;
+		if (landed || b.w <= 0.0) {
+			deposit_matter(ivec2(floor(last)), d3);
+			b.w = 0.0;
+			parts.v[base + 1u] = b;
+			return;
+		}
+		pos = np;
+	}
+	parts.v[base] = vec4(pos, vel);
+	parts.v[base + 1u] = b;
+	ivec2 ip = ivec2(floor(pos));
+	if (inb(ip)) imageStore(overlay, ip, vec4(b.rgb, 1.0));
+}
+
+bool blocks_particle(uint m, int kind) {
+	if (m == 0u) return false;
+	if (m == BOUNDARY) return true;
+	int b = beh(m);
+	if (b == BEH_STATIC || b == BEH_POWDER || b == BEH_HEAVY) return true;
+	if (b == BEH_LIQUID) return kind != PK_MIST;
+	return false;
+}
+
+void pass_particles(uint i) {
+	if (i >= uint(pc.particle_count)) return;
+	uint base = i * PSTRIDE;
+	vec4 a = parts.v[base];
+	vec4 b = parts.v[base + 1u];
+	vec4 c = parts.v[base + 2u];
+	if (b.w <= 0.0) return;
+	int kind = int(c.z + 0.5);
+	vec2 pos = a.xy;
+	vec2 vel = a.zw;
+	float dt = pc.dt;
+
+	if (kind == PK_MATTER) {
+		pass_matter(base, pos, vel, b, dt);
+		return;
+	}
+
+	if (dt > 0.0) {
+		vel += vec2(gravity_vec()) * 300.0 * c.x * dt;
+		vel *= max(1.0 - c.y * dt, 0.0);
+		if (kind == PK_EMBER || kind == PK_MOTE || kind == PK_MIST) {
+			// ゆらぎ
+			ivec2 key = ivec2(int(i), pc.frame);
+			vel += (vec2(rnd(key, 1u), rnd(key, 2u)) - 0.5) * 120.0 * dt;
+		}
+		vec2 np = pos + vel * dt;
+		ivec2 cp = ivec2(floor(np));
+		if (!inb(cp)) {
+			b.w = 0.0;
+		} else if (kind != PK_MOTE && blocks_particle(c_mat(dst.cells[idx(cp)]), kind)) {
+			if (kind == PK_SPARK || kind == PK_SHARD) {
+				bool hx = blocks_particle(world_mat(ivec2(floor(vec2(np.x, pos.y)))), kind);
+				bool hy = blocks_particle(world_mat(ivec2(floor(vec2(pos.x, np.y)))), kind);
+				if (hx) vel.x = -vel.x * 0.45;
+				if (hy) vel.y = -vel.y * 0.45;
+				if (!hx && !hy) vel = -vel * 0.45;
+				b.w -= 0.15;
+			} else {
+				b.w = 0.0;
+			}
+		} else {
+			pos = np;
+		}
+		b.w -= dt;
+	}
+
+	parts.v[base] = vec4(pos, vel);
+	parts.v[base + 1u] = b;
+	if (b.w <= 0.0) return;
+
+	// 残像バッファへ描き込む(明るい方を残す)
+	ivec2 ip = ivec2(floor(pos));
+	if (!inb(ip)) return;
+	float k = clamp(b.w / max(c.w, 0.001), 0.0, 1.0);
+	float fade = kind == PK_MIST ? k * k : sqrt(k);
+	vec3 col = b.rgb * fade;
+	vec4 t = imageLoad(trail, ip);
+	imageStore(trail, ip, vec4(max(t.rgb, col), 1.0));
+}
+
+// ---------------- 発光とライト ----------------
+
+float lava_noise(ivec2 p, float sv) {
+	return 0.5 + 0.5 * sin(pc.time * 1.1 + sv * 12.0 + float(p.x) * 0.17 + float(p.y) * 0.11);
+}
+
+vec3 heat_color(float t) {
+	float x = clamp((t - 450.0) / 1200.0, 0.0, 1.0);
+	vec3 c = mix(vec3(0.55, 0.04, 0.0), vec3(1.0, 0.42, 0.05), smoothstep(0.0, 0.5, x));
+	return mix(c, vec3(1.0, 0.88, 0.6), smoothstep(0.5, 1.0, x));
+}
+
+vec3 fire_color(float f) {
+	return f > 0.5 ? mix(vec3(1.0, 0.42, 0.05), vec3(1.0, 0.92, 0.65), (f - 0.5) * 2.0)
+			: mix(vec3(0.45, 0.04, 0.02), vec3(1.0, 0.42, 0.05), f * 2.0);
+}
+
+// セル自身が放つ光(HDR)。描画とライトマップの両方で使う
+vec3 cell_emission(uvec2 cell, uint m, ivec2 p) {
+	vec3 e = vec3(0.0);
+	int st = style_of(m);
+	vec3 E = mp(m, F_EMIT).rgb;
+	float sv = float(c_seed(cell)) / 255.0;
+	vec4 L = mp(m, F_LIFE);
+	float lr = L.y > 0.0 ? clamp(float(c_life(cell)) / L.y, 0.0, 1.0) : 1.0;
+	if (st == ST_SPRITE) {
+		vec4 pal = mats.v[PAL_BASE + c_seed(cell)];
+		e = pal.rgb * pal.a;
+	} else if (st == ST_FIRE) {
+		e = fire_color(lr) * (0.8 + 0.4 * rnd(p, 200u)) + E * lr;
+	} else if (st == ST_LAVA) {
+		e = E * (0.4 + 0.6 * lava_noise(p, sv));
+	} else if (st == ST_CRYSTAL) {
+		vec3 base = mix(mp(m, F_COL_A).rgb, mp(m, F_COL_B).rgb, sv);
+		float pulse = 0.5 + 0.5 * sin(pc.time * 1.4 + float(p.x - p.y) * 0.12);
+		e = base * E * mix(0.25, 0.6, pulse);
+	} else if (st == ST_SPARK) {
+		e = E * (0.6 + 0.6 * rnd(p, 201u));
+	} else {
+		e = E;
+	}
+	float T = c_temp(cell);
+	if (st != ST_FIRE && st != ST_LAVA && beh(m) != BEH_GAS && T > 450.0) {
+		e += heat_color(T) * clamp((T - 450.0) / 700.0, 0.0, 1.0) * 1.3;
+	}
+	uint ch = c_charge(cell);
+	if (conductive(m) && ch >= CHARGE_ACTIVE) {
+		e += vec3(0.5, 1.2, 2.4) * (float(ch - CHARGE_ACTIVE + 1u) / float(CHARGE_MAX - CHARGE_ACTIVE + 1u));
+	} else if (conductive(m) && ch > 0u) {
+		e += vec3(0.05, 0.15, 0.3) * (float(ch) / float(CHARGE_ACTIVE));
+	}
+	return e;
+}
+
+void pass_light_seed(ivec2 lp) {
+	if (lp.x >= pc.light_size.x || lp.y >= pc.light_size.y) return;
+	vec3 sum = vec3(0.0);
+	for (int dy = 0; dy < 4; dy++) {
+		for (int dx = 0; dx < 4; dx++) {
+			ivec2 p = lp * 4 + ivec2(dx, dy);
+			if (!inb(p)) continue;
+			uvec2 cell = dst.cells[idx(p)];
+			uint m = c_mat(cell);
+			if (m != 0u) sum += cell_emission(cell, m, p);
+			sum += imageLoad(trail, p).rgb * 0.5;
+		}
+	}
+	imageStore(light_a, lp, vec4(sum / 16.0, 1.0));
+}
+
+void pass_blur(ivec2 lp, bool horizontal) {
+	if (lp.x >= pc.light_size.x || lp.y >= pc.light_size.y) return;
+	ivec2 d = horizontal ? ivec2(1, 0) : ivec2(0, 1);
+	vec3 acc = vec3(0.0);
+	float wsum = 0.0;
+	for (int k = -8; k <= 8; k++) {
+		ivec2 q = clamp(lp + d * k, ivec2(0), pc.light_size - 1);
+		float w = exp(-float(k * k) / 18.0);
+		acc += (horizontal ? imageLoad(light_a, q) : imageLoad(light_b, q)).rgb * w;
+		wsum += w;
+	}
+	if (horizontal) imageStore(light_b, lp, vec4(acc / wsum, 1.0));
+	else imageStore(light_a, lp, vec4(acc / wsum, 1.0));
+}
+
+vec3 sample_light(vec2 cellpos) {
+	vec2 f = cellpos / 4.0 - 0.5;
+	ivec2 i0 = ivec2(floor(f));
+	vec2 t = fract(f);
+	ivec2 mx = pc.light_size - 1;
+	vec3 a = imageLoad(light_a, clamp(i0, ivec2(0), mx)).rgb;
+	vec3 b = imageLoad(light_a, clamp(i0 + ivec2(1, 0), ivec2(0), mx)).rgb;
+	vec3 c = imageLoad(light_a, clamp(i0 + ivec2(0, 1), ivec2(0), mx)).rgb;
+	vec3 d = imageLoad(light_a, clamp(i0 + ivec2(1, 1), ivec2(0), mx)).rgb;
+	return mix(mix(a, b, t.x), mix(c, d, t.x), t.y);
+}
+
+// ---------------- RENDER ----------------
+
+uint mat_at(ivec2 q) { return inb(q) ? c_mat(dst.cells[idx(q)]) : BOUNDARY; }
+
+bool is_open(uint m) { return m == 0u || (m != BOUNDARY && beh(m) == BEH_GAS); }
+
+// 気体の見た目上の濃さ(寿命が尽きるほど薄くなる)
+float gas_alpha(uvec2 cell, uint m) {
+	vec4 L = mp(m, F_LIFE);
+	float lr = L.y > 0.0 ? clamp(float(c_life(cell)) / L.y, 0.0, 1.0) : 1.0;
+	float sv = float(c_seed(cell)) / 255.0;
+	return mp(m, F_COL_A).a * (L.y > 0.0 ? smoothstep(0.0, 0.6, lr) : 1.0) * (0.75 + 0.25 * sv);
+}
+
+// 周囲 3x3 の気体をぼかして、煙や蒸気を粒ではなく「もや」として描く
+vec4 gas_haze(ivec2 p) {
+	vec3 acc = vec3(0.0);
+	float a = 0.0;
+	for (int dy = -1; dy <= 1; dy++) {
+		for (int dx = -1; dx <= 1; dx++) {
+			ivec2 q = p + ivec2(dx, dy);
+			if (!inb(q)) continue;
+			uvec2 qc = dst.cells[idx(q)];
+			uint qm = c_mat(qc);
+			if (qm == 0u || style_of(qm) != ST_GAS) continue;
+			float w = (dx == 0 && dy == 0) ? 0.36 : ((dx == 0 || dy == 0) ? 0.11 : 0.05);
+			float qa = gas_alpha(qc, qm) * w;
+			acc += mix(mp(qm, F_COL_A).rgb, mp(qm, F_COL_B).rgb, float(c_seed(qc)) / 255.0) * qa;
+			a += qa;
+		}
+	}
+	return a > 0.0 ? vec4(acc / a, a) : vec4(0.0);
+}
+
+void pass_render(ivec2 p) {
+	uvec2 cell = dst.cells[idx(p)];
+	uint m = c_mat(cell);
+	float T = c_temp(cell);
+	vec3 light = sample_light(vec2(p) + 0.5) * LIGHT_GAIN;
+
+	// 背景:暗い縦グラデーション+周辺減光+ごく弱いディザ
+	vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
+	vec3 bg = mix(vec3(0.030, 0.036, 0.070), vec3(0.010, 0.010, 0.022), uv.y);
+	float vig = 1.0 - smoothstep(0.35, 0.95, length((uv - 0.5) * vec2(1.3, 1.0)));
+	bg *= mix(0.55, 1.0, vig);
+	bg += (hash_static(p, 1u) - 0.5) * 0.006;
+	// 空気中に漂う光(暗闇の中で光源のまわりがぼんやり明るい)
+	vec3 bg_lit = bg + light * 0.12;
+
+	vec3 col;
+
+	if (m == 0u) {
+		col = bg_lit;
+		// 熱い空気はうっすら赤く
+		if (T > 45.0) col += vec3(0.9, 0.32, 0.06) * clamp((T - 45.0) / 1400.0, 0.0, 0.3);
+		vec4 hz = gas_haze(p);
+		col = mix(col, hz.rgb * (0.85 + light * 0.7), min(hz.a, 0.9));
+	} else {
+		atomicAdd(stats.counts[m], 1u);
+
+		ivec2 gv = gravity_vec();
+		uint up = mat_at(p - gv);
+		uint dn = mat_at(p + gv);
+		bool up_open = is_open(up);
+		bool dn_open = is_open(dn);
+
+		vec4 A = mp(m, F_COL_A);
+		vec4 Bc = mp(m, F_COL_B);
+		int style = style_of(m);
+		float sv = float(c_seed(cell)) / 255.0;
+		vec3 base = mix(A.rgb, Bc.rgb, sv);
+		vec3 emit = cell_emission(cell, m, p);
+		// 拡散光:環境光+周囲からの光(光源の色が物質に映る)
+		vec3 diffuse = vec3(0.95) + light * 1.4;
+
+		if (style == ST_BEVEL || style == ST_METAL) {
+			if (up_open) base *= 1.22;
+			else if (dn_open) base *= 0.78;
+			col = base * diffuse;
+			if (style == ST_METAL) {
+				// 光沢:流れる帯+周囲の光の照り返し
+				float band = sin(float(p.x + p.y) * 0.09 - pc.time * 0.7);
+				col += smoothstep(0.86, 1.0, band) * 0.28;
+				col += light * (0.35 + 0.5 * smoothstep(0.3, 1.0, band)) * (up_open ? 1.6 : 1.0);
+				if (hash_static(p, 7u) > 0.985) col += 0.12;
+			}
+		} else if (style == ST_LIQUID) {
+			// 深さ:上方向に同じ液体が何セル続くかで暗く・濃くする
+			int depth = 0;
+			for (int k = 1; k <= 10; k++) {
+				uint q = mat_at(p - gv * k);
+				if (q == BOUNDARY || beh(q) != BEH_LIQUID) break;
+				depth++;
+			}
+			float dk = float(depth) / 10.0;
+			float w = sin(pc.time * 2.3 + float(p.x) * 0.45 + float(p.y) * 0.3 + sv * 6.283);
+			base *= (1.0 + 0.07 * w) * mix(1.1, 0.55, dk);
+			col = mix(bg_lit, base * diffuse, mix(0.82, 0.97, dk));
+			// 揺らめく照り返し(コースティクス風)
+			float caustic = pow(max(sin(float(p.x) * 0.31 + pc.time * 1.9 + sin(float(p.y) * 0.23 + pc.time)), 0.0), 6.0);
+			col += light * caustic * 0.5 * (1.0 - dk);
+			if (up_open) col = mix(col, vec3(0.85, 0.95, 1.0), 0.3) + light * 0.6;
+			if (hash_static(p + ivec2(int(pc.time * 7.0), 0), 3u) > 0.996) col += 0.35;
+		} else if (style == ST_SPRITE) {
+			// 生き物はドット絵の色そのまま。周りの光で照らす
+			col = mats.v[PAL_BASE + c_seed(cell)].rgb * diffuse;
+		} else if (style == ST_FIRE || style == ST_SPARK) {
+			col = vec3(0.0);
+		} else if (style == ST_LAVA) {
+			float n = lava_noise(p, sv);
+			col = mix(A.rgb, Bc.rgb, n * n);
+			if (up_open) col *= 0.75;    // 表面は冷えて少し暗い
+		} else if (style == ST_GAS) {
+			vec4 hz = gas_haze(p);
+			col = mix(bg_lit, hz.rgb * (0.85 + light * 0.7), min(hz.a, 0.9));
+		} else if (style == ST_GLASS) {
+			if (up_open) base *= 1.18;
+			col = mix(bg_lit, base * diffuse, A.a);
+			col += light * 0.3;
+			if (hash_static(p, 5u) > 0.97) col += 0.18;
+		} else if (style == ST_CRYSTAL) {
+			// 結晶:3x3 の面ごとに明るさを変え、ときどききらめく
+			// 面(4x4)ごとに色相と明るさを少し変え、縁を明るく、ときどききらめかせる
+			ivec2 fp = (p + ivec2(p.y / 3, 0)) / 4;
+			float facet = hash_static(fp, 9u);
+			vec3 fcol = mix(A.rgb, Bc.rgb, hash_static(fp, 10u));
+			col = fcol * mix(0.35, 0.75, facet) * (0.7 + light * 0.5);
+			if (up_open || dn_open) col = mix(col, fcol * 1.6, 0.5);
+			if (rnd(p, 210u) > 0.9993) col += vec3(1.8);
+			emit *= mix(0.7, 1.2, facet);
+		} else {
+			col = base * diffuse;
+		}
+		col += emit;
+	}
+
+	// 自由粒子の残像を足し、次のフレームに向けて減衰させる
+	vec3 tr = imageLoad(trail, p).rgb;
+	col += tr;
+	imageStore(trail, p, vec4(tr * 0.82, 1.0));
+
+	// 飛んでいる物質を重ねて、次のフレームのために消す
+	vec4 ov = imageLoad(overlay, p);
+	if (ov.a > 0.0) {
+		col = mix(col, ov.rgb * (0.95 + light * 1.4), ov.a);
+		imageStore(overlay, p, vec4(0.0));
+	}
+
+	imageStore(out_img, p, vec4(col, 1.0));
+}
+
+// ---------------- entry ----------------
+
+void main() {
+	ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+	if (pc.pass_id == PASS_MOVE || pc.pass_id == PASS_FLOW) {
+		pass_move(g, pc.pass_id == PASS_FLOW);
+		return;
+	}
+	if (pc.pass_id == PASS_BODY_WRITE || pc.pass_id == PASS_PROBE || pc.pass_id == PASS_BODY_MARK) {
+		uint brow = uint((pc.body_count + 63) / 64) * 8u;
+		uint bi = gl_GlobalInvocationID.y * brow + gl_GlobalInvocationID.x;
+		if (pc.pass_id == PASS_PROBE) pass_probe(bi);
+		else pass_body_write(bi, pc.pass_id == PASS_BODY_MARK);
+		return;
+	}
+	if (pc.pass_id == PASS_PARTICLES) {
+		// グループ数は CPU 側で ceil(particle_count / 64) x 1(D3D12 では gl_NumWorkGroups が使えない)
+		uint row = uint((pc.particle_count + 63) / 64) * 8u;
+		pass_particles(gl_GlobalInvocationID.y * row + gl_GlobalInvocationID.x);
+		return;
+	}
+	if (pc.pass_id == PASS_WIND) { pass_wind(g); return; }
+	if (pc.pass_id == PASS_OCC) { pass_occ(g); return; }
+	if (pc.pass_id == PASS_LIGHT_SEED) { pass_light_seed(g); return; }
+	if (pc.pass_id == PASS_BLUR_H) { pass_blur(g, true); return; }
+	if (pc.pass_id == PASS_BLUR_V) { pass_blur(g, false); return; }
+	if (!inb(g)) return;
+	if (pc.pass_id == PASS_BRUSH) pass_brush(g);
+	else if (pc.pass_id == PASS_EXPLODE) pass_explode(g);
+	else if (pc.pass_id == PASS_SUCK) pass_suck(g);
+	else if (pc.pass_id == PASS_PUSH) pass_push(g);
+	else if (pc.pass_id == PASS_BODY_CLEAR) pass_body_clear(g);
+	else if (pc.pass_id == PASS_REACT) pass_react(g);
+	else if (pc.pass_id == PASS_ELEC) pass_elec(g);
+	else pass_render(g);
+}
