@@ -2,6 +2,7 @@ extends Control
 ## 選んだ生き物(くらげ・サメ)のステータス。FarmHud の子として置き、KurageFarm が毎フレーム show_creature / show_shark で中身を渡す。
 ##   カード(左下):名前・性別・性格・大きさ、いまの様子、元気・おなかのバー、繁殖のようす。「くわしく」「追いかける」「とじる」
 ##   くわしく(右):体の調子の数字、遺伝子の表(父から・母から・出ている性質)、家系(何代目・パパ・ママ・子どもの数)
+##   くわしくの項目の左のチェックを入れると、その項目がカードにも出る(どの生き物を選んでも出る。チェックは覚えておく)
 
 signal closed
 signal follow_toggled(on: bool)
@@ -29,6 +30,13 @@ var _detail_body: VBoxContainer
 var _detail_title: Label
 var _detail_open: bool = false
 var _detail_t: float = 0.0
+## カードにも出す項目(くわしく でチェックした項目のキー)。user://panel.cfg に覚えておく
+var _pins: Array[String] = []
+var _pins_label: Label
+const PINS_PATH := "user://panel.cfg"
+const CARD_BOTTOM := 1020.0
+## 遺伝子の行のキーと名前(_gene_rows と同じ並び)
+const GENE_KEYS := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing"]
 
 
 func _ready() -> void:
@@ -48,6 +56,11 @@ func _ready() -> void:
 	vb.add_child(_sub)
 	_state = _label("", 17, TEXT)
 	vb.add_child(_state)
+	_pins_label = _label("", 16, Color(0.85, 0.92, 1.0))
+	_pins_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_pins_label.custom_minimum_size = Vector2(400, 0)
+	vb.add_child(_pins_label)
+	_load_pins()
 	_hp_bar = _add_bar_row(vb, "元気", Color(0.55, 0.95, 0.6))
 	_food_bar = _add_bar_row(vb, "おなか", Color(1.0, 0.8, 0.4))
 	_breed = _label("", 16, ACCENT)
@@ -98,7 +111,7 @@ func show_creature(c: Creature, day: int) -> void:
 	card.visible = true
 	_title.text = "%s  %s" % [c.nickname, Creature.SEX_MARKS[c.sex]]
 	_title.add_theme_color_override("font_color", Color(0.6, 0.8, 1.0) if c.sex == Creature.Sex.MALE else Color(1.0, 0.65, 0.85))
-	var kind: String = "赤ちゃん(育ち %d%%)" % roundi(c.grow * 100.0) if c.baby else Creature.SIZE_NAMES[c.size_class]
+	var kind: String = "赤ちゃん(育ち %d%%)" % roundi(c.grow * 100.0) if c.baby else c.size_name()
 	_sub.text = "%s・%s   たくましさ %s" % [Creature.TRAIT_NAMES[c.personality], kind, _stars(c.toughness_stars())]
 	var look := "傘:%s" % CreatureArt.BELL_NAMES[c.bell]
 	if c.pattern != 0:
@@ -111,6 +124,7 @@ func show_creature(c: Creature, day: int) -> void:
 	_hp_bar.value = c.hp
 	_food_bar.value = c.food * 100.0
 	_breed.text = _breed_text(c)
+	_show_pins(func(key: String) -> String: return _creature_pin(c, key))
 	detail.visible = _detail_open
 	if _detail_open and _refresh_due():
 		_fill_creature_detail(c, day)
@@ -134,47 +148,200 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	_detail_title.text = "%s  %s  のくわしいようす" % [c.nickname, Creature.SEX_MARKS[c.sex]]
 	_clear_detail()
 	_section("体の調子")
-	_line("元気 %d / 100    おなか %d%%    体温 %d℃" % [roundi(c.hp), roundi(c.food * 100.0), roundi(c.temp)])
-	_line("うるおい %d%%    水の中 %d%%    たくましさ %.2f(ダメージ ×%.2f)" % [roundi(c.hydration * 100.0), roundi(c.submerged * 100.0), c.toughness, 1.0 / c.toughness])
+	_pin_line("body", "元気 %d / 100    おなか %d%%    体温 %d℃" % [roundi(c.hp), roundi(c.food * 100.0), roundi(c.temp)])
+	_pin_line("water", "うるおい %d%%    水の中 %d%%    たくましさ %.2f(ダメージ ×%.2f)" % [roundi(c.hydration * 100.0), roundi(c.submerged * 100.0), c.toughness, 1.0 / c.toughness])
 	if c.state == Creature.State.FAINT:
 		_line("つらさ %d%%(100%% で おほしさまになる)" % roundi(c.doom_ratio() * 100.0), Color(1.0, 0.6, 0.5))
 	_section("遺伝子(父から / 母から → 出ている性質)")
 	var grid := GridContainer.new()
-	grid.columns = 4
+	grid.columns = 5
 	grid.add_theme_constant_override("h_separation", 18)
 	grid.add_theme_constant_override("v_separation", 4)
 	_detail_body.add_child(grid)
-	for h in ["性質", "父から", "母から", "出ている"]:
+	for h in ["", "性質", "父から", "母から", "出ている"]:
 		grid.add_child(_label(h, 15, DIM))
-	var g := c.genes
-	_gene_row(grid, "大きさ", Creature.SIZE_NAMES[int(g["size"][0])], Creature.SIZE_NAMES[int(g["size"][1])], Creature.SIZE_NAMES[c.size_class])
-	_gene_row(grid, "色", _hue_name(float(g["hue"][0])), _hue_name(float(g["hue"][1])), _hue_name(c.hue))
-	_gene_row(grid, "あざやかさ", "%d%%" % roundi(float(g["sat"][0]) * 100.0), "%d%%" % roundi(float(g["sat"][1]) * 100.0), "%d%%" % roundi(c.sat * 100.0))
-	var t0 := int(g["trait"][0])
-	var t1 := int(g["trait"][1])
-	_gene_row(grid, "性格", _trait_text(t0), _trait_text(t1), Creature.TRAIT_NAMES[c.personality])
-	_gene_row(grid, "たくましさ", "%.2f" % float(g["tough"][0]), "%.2f" % float(g["tough"][1]), "%.2f" % c.toughness)
-	_gene_row(grid, "傘の形", _named(CreatureArt.BELL_NAMES, g["bell"][0], Creature.BELL_DOMINANCE), _named(CreatureArt.BELL_NAMES, g["bell"][1], Creature.BELL_DOMINANCE), CreatureArt.BELL_NAMES[c.bell])
-	_gene_row(grid, "模様", _named(CreatureArt.PATTERN_NAMES, g["pattern"][0], Creature.PATTERN_DOMINANCE), _named(CreatureArt.PATTERN_NAMES, g["pattern"][1], Creature.PATTERN_DOMINANCE), CreatureArt.PATTERN_NAMES[c.pattern])
-	_gene_row(grid, "触手の長さ", "×%.2f" % float(g["tent"][0]), "×%.2f" % float(g["tent"][1]), "×%.2f" % c.tent_len)
-	_gene_row(grid, "角", CreatureArt.HORN_NAMES[int(g["horn"][0])], CreatureArt.HORN_NAMES[int(g["horn"][1])], CreatureArt.HORN_NAMES[c.horn])
-	_gene_row(grid, "羽", CreatureArt.WING_NAMES[int(g["wing"][0])], CreatureArt.WING_NAMES[int(g["wing"][1])], CreatureArt.WING_NAMES[c.wing])
+	for r in _gene_rows(c):
+		_gene_row(grid, "gene_" + str(r[0]), r[1], r[2], r[3], r[4])
 	_line("大きさ・色・たくましさ・触手は2つの まん中、性格・形・模様は強いほう(強)が出る。角と羽は片方でも持っていれば生える。赤ちゃんには それぞれ どちらか1つが渡る", DIM, 14)
 	if c.horn > 0:
 		_line("角:サメに かまれても つついて身を守り、食べられにくい", Color(1.0, 0.9, 0.6), 15)
+	var fp := c.fight_power()
+	if c.baby:
+		_pin_line("fight", "反撃の強さ %.2f(赤ちゃんは まだ戦えない)" % fp, DIM, 15)
+	elif fp >= c.fight_need():
+		_pin_line("fight", "反撃の強さ %.2f:サメから逃げずに触手で はたく(届く距離 %d セル)" % [fp, roundi(c.whip_reach())], Color(1.0, 0.75, 0.6), 15)
+	else:
+		_pin_line("fight", "反撃の強さ %.2f(%.2f 以上で 触手で反撃する。大きさ・たくましさ・触手の長さで強くなる)" % [fp, c.fight_need()], DIM, 15)
 	if c.wing > 0:
 		_line("羽:水の外では羽ばたいて ふわりと落ちる", Color(0.85, 0.9, 1.0), 15)
 	_section("家系")
 	if c.father_name == "" and c.mother_name == "":
-		_line("はじめから水そうにいた くらげ(1代目)")
+		_pin_line("family", "はじめから水そうにいた くらげ(1代目)")
 	else:
-		_line("%d代目    パパ %s    ママ %s" % [c.generation, c.father_name, c.mother_name])
-	_line("生まれた日 %s    子ども %d匹" % ["はじめから" if c.born_day <= 0 else "%d日目" % c.born_day, c.children])
+		_pin_line("family", "%d代目    パパ %s    ママ %s" % [c.generation, c.father_name, c.mother_name])
+	_pin_line("children", "生まれた日 %s    子ども %d匹" % ["はじめから" if c.born_day <= 0 else "%d日目" % c.born_day, c.children])
 	_section("性格のとくちょう")
 	_line(_trait_help(c.personality), DIM, 15)
 
 
-func _gene_row(grid: GridContainer, name: String, a: String, b: String, shown: String) -> void:
+## 遺伝子の表の行:[キー, 名前, 父から, 母から, 出ている]
+func _gene_rows(c: Creature) -> Array:
+	var g := c.genes
+	return [
+		["size", "大きさ", str(int(g["size"][0])), str(int(g["size"][1])), c.size_name()],
+		["hue", "色", _hue_name(float(g["hue"][0])), _hue_name(float(g["hue"][1])), _hue_name(c.hue)],
+		["sat", "あざやかさ", "%d%%" % roundi(float(g["sat"][0]) * 100.0), "%d%%" % roundi(float(g["sat"][1]) * 100.0), "%d%%" % roundi(c.sat * 100.0)],
+		["trait", "性格", _trait_text(int(g["trait"][0])), _trait_text(int(g["trait"][1])), Creature.TRAIT_NAMES[c.personality]],
+		["tough", "たくましさ", "%.2f" % float(g["tough"][0]), "%.2f" % float(g["tough"][1]), "%.2f" % c.toughness],
+		["bell", "傘の形", _named(CreatureArt.BELL_NAMES, g["bell"][0], Creature.BELL_DOMINANCE), _named(CreatureArt.BELL_NAMES, g["bell"][1], Creature.BELL_DOMINANCE), CreatureArt.BELL_NAMES[c.bell]],
+		["pattern", "模様", _named(CreatureArt.PATTERN_NAMES, g["pattern"][0], Creature.PATTERN_DOMINANCE), _named(CreatureArt.PATTERN_NAMES, g["pattern"][1], Creature.PATTERN_DOMINANCE), CreatureArt.PATTERN_NAMES[c.pattern]],
+		["tent", "触手の長さ", "×%.2f" % float(g["tent"][0]), "×%.2f" % float(g["tent"][1]), "×%.2f" % c.tent_len],
+		["horn", "角", CreatureArt.HORN_NAMES[int(g["horn"][0])], CreatureArt.HORN_NAMES[int(g["horn"][1])], CreatureArt.HORN_NAMES[c.horn]],
+		["wing", "羽", CreatureArt.WING_NAMES[int(g["wing"][0])], CreatureArt.WING_NAMES[int(g["wing"][1])], CreatureArt.WING_NAMES[c.wing]],
+	]
+
+
+## カードに出す1行(キーごと)。出すものがなければ ""
+func _creature_pin(c: Creature, key: String) -> String:
+	if key.begins_with("gene_"):
+		for r in _gene_rows(c):
+			if "gene_" + str(r[0]) == key:
+				return "%s %s(父 %s / 母 %s)" % [r[1], r[4], r[2], r[3]]
+		return ""
+	match key:
+		"body":
+			return "体温 %d℃" % roundi(c.temp)
+		"water":
+			return "うるおい %d%%  水の中 %d%%  ダメージ ×%.2f" % [roundi(c.hydration * 100.0), roundi(c.submerged * 100.0), 1.0 / c.toughness]
+		"fight":
+			var fp := c.fight_power()
+			if not c.baby and fp >= c.fight_need():
+				return "反撃 %.2f(触手で はたく・届く %d セル)" % [fp, roundi(c.whip_reach())]
+			return "反撃 %.2f(%.2f 以上で 反撃)" % [fp, c.fight_need()]
+		"family":
+			return "1代目(はじめから)" if c.father_name == "" and c.mother_name == "" else "%d代目  パパ %s  ママ %s" % [c.generation, c.father_name, c.mother_name]
+		"children":
+			return "子ども %d匹" % c.children
+	return ""
+
+
+func _shark_pin(s: Dictionary, key: String) -> String:
+	match key:
+		"shark_hp":
+			return "体力 %d / 100%s" % [roundi(s.get("hp", 100.0)), "  (しびれている)" if s.get("stun_t", 0.0) > 0.0 else ""]
+		"shark_full":
+			return "満腹 あと %d秒" % ceili(s["full_t"]) if s["full_t"] > 0.0 else "おなかが すいている"
+	return ""
+
+
+## マウスを乗せた くらげ の上に出す行(チェックした項目)
+func creature_pin_lines(c: Creature) -> PackedStringArray:
+	var out: PackedStringArray = []
+	for k in _pins:
+		var v := _creature_pin(c, k)
+		if v != "":
+			out.append(v)
+	return out
+
+
+func shark_pin_lines(s: Dictionary) -> PackedStringArray:
+	var out: PackedStringArray = []
+	for k in _pins:
+		var v := _shark_pin(s, k)
+		if v != "":
+			out.append(v)
+	return out
+
+
+## チェックした項目を カードに並べる(この生き物に出せる項目だけ)
+func _show_pins(value_of: Callable) -> void:
+	var lines: PackedStringArray = []
+	for k in _pins:
+		var v: String = value_of.call(k)
+		if v != "":
+			lines.append("・" + v)
+	var text := "\n".join(lines)
+	if text != _pins_label.text or _pins_label.visible == lines.is_empty():
+		_pins_label.text = text
+		_pins_label.visible = not lines.is_empty()
+		card.reset_size()
+	# カードは下の端(y = CARD_BOTTOM)に そろえて、項目が増えると上へ のびる
+	card.position.y = CARD_BOTTOM - card.get_combined_minimum_size().y
+
+
+## チェックの小さなボックス。押した瞬間に切りかわる(くわしい表示は 0.25 秒ごとに作り直すので、離した時だと取りこぼす)
+func _pin_check(key: String) -> CheckBox:
+	var cb := CheckBox.new()
+	cb.focus_mode = Control.FOCUS_NONE
+	cb.action_mode = BaseButton.ACTION_MODE_BUTTON_PRESS
+	cb.button_pressed = _pins.has(key)
+	cb.tooltip_text = "チェックすると カードにも出る"
+	cb.add_theme_icon_override("unchecked", _check_icon(false))
+	cb.add_theme_icon_override("checked", _check_icon(true))
+	cb.add_theme_icon_override("unchecked_disabled", _check_icon(false))
+	cb.add_theme_icon_override("checked_disabled", _check_icon(true))
+	cb.toggled.connect(func(on: bool) -> void:
+		if on and not _pins.has(key):
+			_pins.append(key)
+		elif not on:
+			_pins.erase(key)
+		_save_pins())
+	return cb
+
+
+## チェックの絵(暗い背景でも見えるように自分で描く):外わく、チェックありは桃色で中にレ点
+static var _icons: Dictionary = {}
+static func _check_icon(on: bool) -> Texture2D:
+	if _icons.has(on):
+		return _icons[on]
+	var n := 18
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	img.fill(Color(0, 0, 0, 0))
+	var edge := ACCENT if on else Color(0.75, 0.8, 0.9, 0.85)
+	for i in range(1, n - 1):
+		for t in 2:
+			img.set_pixel(i, 1 + t, edge)
+			img.set_pixel(i, n - 2 - t, edge)
+			img.set_pixel(1 + t, i, edge)
+			img.set_pixel(n - 2 - t, i, edge)
+	if on:
+		for y in range(3, n - 3):
+			for x in range(3, n - 3):
+				img.set_pixel(x, y, Color(ACCENT, 0.35))
+		# レ点
+		var pts := [Vector2(4.5, 9.0), Vector2(7.5, 12.5), Vector2(13.5, 5.0)]
+		for k in 2:
+			var a: Vector2 = pts[k]
+			var b: Vector2 = pts[k + 1]
+			for j in 24:
+				var q := a.lerp(b, j / 23.0)
+				for d: Vector2 in [Vector2.ZERO, Vector2(0, 1), Vector2(1, 0)]:
+					var pp: Vector2 = (q + d).floor()
+					if pp.x >= 0 and pp.y >= 0 and pp.x < n and pp.y < n:
+						img.set_pixelv(Vector2i(pp), Color.WHITE)
+	var tex := ImageTexture.create_from_image(img)
+	_icons[on] = tex
+	return tex
+
+
+func _load_pins() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(PINS_PATH) == OK:
+		var a: Array = cfg.get_value("card", "pins", [])
+		_pins.clear()
+		for k in a:
+			_pins.append(str(k))
+
+
+func _save_pins() -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(PINS_PATH)
+	cfg.set_value("card", "pins", Array(_pins))
+	cfg.save(PINS_PATH)
+
+
+func _gene_row(grid: GridContainer, key: String, name: String, a: String, b: String, shown: String) -> void:
+	grid.add_child(_pin_check(key))
 	grid.add_child(_label(name, 16, DIM))
 	grid.add_child(_label(a, 16, Color(0.7, 0.85, 1.0)))
 	grid.add_child(_label(b, 16, Color(1.0, 0.75, 0.9)))
@@ -224,13 +391,23 @@ func show_shark(s: Dictionary) -> void:
 	_sub.text = "にわかサメで空から降ってきた。くらげを食べる"
 	_state.text = "つかまれている" if s["grabbed"] else SHARK_STATES.get(s["state"], "")
 	var land_left: float = maxf(6.0 - float(s["out_t"]), 0.0)
-	_hp_bar.value = 100.0 if s["state"] == "swim" else land_left / 6.0 * 100.0
+	var shp: float = s.get("hp", 100.0)
+	_hp_bar.value = shp if s["state"] == "swim" else minf(land_left / 6.0 * 100.0, shp)
+	if s.get("dead", false):
+		_state.text = "死骸(あと %d秒で 分解されて エサになる)" % ceili(maxf(float(s.get("dead_t", 0.0)), 0.0))
+	elif s.get("leaving", false):
+		_state.text = "空へ帰っていく"
+	elif s.get("routed", false):
+		_state.text = "撃退された(逃げていく)"
+	elif s.get("stun_t", 0.0) > 0.0:
+		_state.text += "  (しびれている)"
 	_food_bar.value = minf(float(s["full_t"]) / 14.0, 1.0) * 100.0
 	var sd: float = s.get("drunk", 0.0)
 	if sd >= 1.0:
 		_state.text += "  (よっぱらって ねている)"
 	elif sd >= 0.5:
 		_state.text += "  (よっぱらい)"
+	_show_pins(func(key: String) -> String: return _shark_pin(s, key))
 	if s["life"] >= 0.0:
 		_breed.text = "もうすぐ 空へ帰る"
 	elif sd >= 0.5:
@@ -246,8 +423,11 @@ func show_shark(s: Dictionary) -> void:
 		_section("とくちょう")
 		_line("水の中で近くの くらげを追いかけて食べる。追いついても食べそこねることがあり、5秒追って食べられないと あきらめて休む", DIM, 15)
 		_line("水の外では 6秒ほどで 空へ帰る。溶岩などの熱い所や、電気の流れる水では やっつけられる", DIM, 15)
+		_line("強い くらげ は触手で はたいて反撃する。当たると体力が減って しびれ、体力がなくなると逃げていく(撃退)。体力は少しずつ戻る", DIM, 15)
 		_section("いまのようす")
-		_line("%s    満腹 %d秒" % [_state.text, ceili(s["full_t"])])
+		_line(_state.text)
+		_pin_line("shark_hp", "体力 %d / 100" % roundi(s.get("hp", 100.0)))
+		_pin_line("shark_full", "満腹 %d秒" % ceili(s["full_t"]))
 		if s["state"] == "land":
 			_line("陸にいる時間 %.1f秒 / 6秒" % float(s["out_t"]))
 
@@ -270,6 +450,19 @@ func _clear_detail() -> void:
 
 func _section(text: String) -> void:
 	_detail_body.add_child(_label(text, 18, ACCENT))
+
+
+## チェックつきの行(チェックすると カードにも出る)
+func _pin_line(key: String, text: String, col: Color = TEXT, size: int = 16) -> void:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 4)
+	row.add_child(_pin_check(key))
+	var l := _label(text, size, col)
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l.custom_minimum_size = Vector2(490, 0)
+	l.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(l)
+	_detail_body.add_child(row)
 
 
 func _line(text: String, col: Color = TEXT, size: int = 16) -> void:

@@ -40,12 +40,21 @@ const PASS_BODY_WRITE := 16
 const PASS_PROBE := 17
 const PASS_BODY_MARK := 18
 const PASS_SUPPORT := 19
+const PASS_SUN := 20
 ## 固体の支え(壊れない壁からの距離)を1フレームに何回ひろげるか
 const SUPPORT_PASSES := 24
-const MAX_CREATURES := 16
-## 格子に体を書きこめる数(くらげ 16 + サメなど)。体のドットの生き物番号は 5bit。16 番からは くらげ以外(色を染めない)
-const MAX_BODY_SLOTS := 32
-const MAX_BODY_PIXELS := 8192
+## 体のドットを body_pixels に積む:位置(x 12bit | y 9bit)と、色番号(6bit)| 生き物番号(6bit)の2つ
+static func encode_pix(out: PackedInt32Array, p: Vector2i, col: int, slot: int) -> void:
+	out.append(p.x | (p.y << 12))
+	out.append(col | (slot << 6))
+
+
+## くらげ の数の上限(sand_sim.glsl の CREATURE_SLOTS と同じにする)
+const MAX_CREATURES := 30
+## 格子に体を書きこめる数(くらげ 30 + サメ 8 + カニ 10)。MAX_CREATURES 番からは くらげ以外(色を染めない)
+const MAX_BODY_SLOTS := 48
+## 体のドットの数の上限。1ドット = 2つの整数(位置 / 色と生き物番号。encode_pix)
+const MAX_BODY_PIXELS := 16384
 const PROBE_FIELDS := 32
 const OCC_BLOCK := 4
 ## stamp の flags
@@ -102,6 +111,13 @@ var brush_material: int = 2
 var brush_mode: int = BRUSH_NONE
 ## マウスのブラシに付ける stamp の flags(ゲームでは STAMP_KEEP_WALLS で壁を消せなくする)
 var brush_flags: int = 0
+## 床さがし(セル単位):request_floor でたのんだ四角の中で、いちばん高い「床になるセル」の行。1フレーム遅れで届く
+var _floor_reqs: Dictionary = {}    # key → Rect2i(このフレームに読む)
+var _floor_res: Dictionary = {}     # key → 行(なければ -1)
+## 世界全体のフラグ(ブラシ以外のパスの brush_flags に入る)。WORLD_* の組み合わせ
+var world_flags: int = 0
+## 水草のそばの水が ときどきプランクトンになる(牧場が数の上限を見て切りかえる)
+const WORLD_PLANT_PLANKTON := 32
 
 ## 画面全体の風(x:横, y:縦。1 で最大)
 var wind: Vector2 = Vector2.ZERO
@@ -129,6 +145,11 @@ var current: PackedFloat32Array = PackedFloat32Array()
 var current_active: bool = false
 var _current_was_on: bool = false
 var _cur_buf: RID
+## 日ざし(sand_sim.glsl の Sun):先頭 16 バイトに強さ、そのあと列ごとの光の届き方
+var _sun_buf: RID
+var _sun_sent: float = -1.0
+## 日ざしの強さ:水面が1ステップに温まる度数(0 = なし。あつい日に 0.05〜0.1 くらい)
+var sun_power: float = 0.0
 ## 生き物ごとに 8 float:中心 xy, 速度 xy, 体温, 横半径, 縦半径, 0
 var creature_info: PackedFloat32Array = PackedFloat32Array()
 var occ_size: Vector2i
@@ -186,7 +207,7 @@ func _exit_tree() -> void:
 	_gpu_ready = false
 	# このノードはすぐ消えるので、解放は静的関数に RID を渡して行う
 	var rids: Array[RID] = [_sets[0], _sets[1], _out_tex, _trail, _overlay, _light_a, _light_b, _part_buf, _part_ctl,
-			_stat_buf, _mat_buf, _occ_buf, _body_buf, _cr_buf, _probe_buf, _blog_buf, _sup_buf, _cur_buf, _cells[0], _cells[1], _pipeline, _shader]
+			_stat_buf, _mat_buf, _occ_buf, _body_buf, _cr_buf, _probe_buf, _blog_buf, _sup_buf, _cur_buf, _sun_buf, _cells[0], _cells[1], _pipeline, _shader]
 	if _rd != null:
 		RenderingServer.call_on_render_thread(FallingSandSim._rt_free.bind(_rd, rids))
 
@@ -262,14 +283,15 @@ func _process(delta: float) -> void:
 		"steps": steps, "stamps": stamps, "explosions": _explosions, "pushes": _pushes if not paused else [],
 		"occ": occupancy_enabled,
 		"bodies": bodies_enabled,
-		"body_count": mini(body_pixels.size(), MAX_BODY_PIXELS) if bodies_enabled else 0,
+		"body_count": mini(body_pixels.size() / 2, MAX_BODY_PIXELS) if bodies_enabled else 0,
 		"body_data": body_pixels.duplicate() if bodies_enabled else PackedInt32Array(),
 		"cr_data": creature_info.duplicate() if bodies_enabled else PackedFloat32Array(),
 		# 水流:動いている間は毎フレーム送る。止まったら一度だけ 0 を送る
 		"current": current.duplicate() if current_active and current.size() == _current_size() * 2 else PackedFloat32Array(),
 		"current_on": current_active,
 		"current_clear": _current_was_on and not current_active,
-		"mode": BRUSH_NONE, "mat": brush_material, "shape": SHAPE_ROUND, "flags": 0,
+		"sun": sun_power,
+		"mode": BRUSH_NONE, "mat": brush_material, "shape": SHAPE_ROUND, "flags": world_flags,
 		"radius": brush_radius, "pos": brush_pos, "prev": _stroke_from,
 		"fx_mode": tool_mode if not paused or tool_mode == FX_NONE else FX_NONE,
 		"fx_pos": tool_pos, "fx_radius": tool_radius, "fx_dir": tool_dir, "wind": wind,
@@ -326,12 +348,13 @@ func _rt_init() -> void:
 	_light_a = _create_image(_light_size, false)
 	_light_b = _create_image(_light_size, false)
 	_occ_buf = _zero_buffer(occ_size.x * occ_size.y * 4)
-	_body_buf = _zero_buffer(MAX_BODY_PIXELS * 4)
+	_body_buf = _zero_buffer(MAX_BODY_PIXELS * 8)
 	_cr_buf = _zero_buffer(MAX_BODY_SLOTS * 2 * 16)
 	_probe_buf = _zero_buffer(MAX_BODY_SLOTS * PROBE_FIELDS * 4)
 	_blog_buf = _zero_buffer(16)
 	_sup_buf = _rd.storage_buffer_create(width * height * 4, _support_init())
 	_cur_buf = _zero_buffer(_current_size() * 8)
+	_sun_buf = _zero_buffer(16 + width * 4)
 	_body_mat = MaterialDB.id_of("body")
 
 	# _sets[k]: binding0 = _cells[k](現在), binding1 = _cells[1-k](次)
@@ -355,6 +378,7 @@ func _rt_init() -> void:
 			_buffer_uniform(15, _blog_buf),
 			_buffer_uniform(16, _sup_buf),
 			_buffer_uniform(17, _cur_buf),
+			_buffer_uniform(18, _sun_buf),
 		], _shader, 0)
 	_gpu_ready = true
 
@@ -378,6 +402,11 @@ func _rt_frame(params: Dictionary) -> void:
 		_rd.buffer_update(_cur_buf, 0, cb.size(), cb)
 	elif params["current_clear"]:
 		_rd.buffer_clear(_cur_buf, 0, _current_size() * 8)
+	var sun: float = params["sun"]
+	if sun != _sun_sent:
+		_sun_sent = sun
+		var sb := PackedFloat32Array([sun, 0.0, 0.0, 0.0]).to_byte_array()
+		_rd.buffer_update(_sun_buf, 0, sb.size(), sb)
 	_rd.buffer_clear(_stat_buf, 0, MaterialDB.MAX_MATERIALS * 4)
 	_rd.buffer_clear(_blog_buf, 0, 16)
 	var bodies: bool = params["bodies"]
@@ -386,7 +415,7 @@ func _rt_frame(params: Dictionary) -> void:
 		_rd.buffer_clear(_probe_buf, 0, MAX_BODY_SLOTS * PROBE_FIELDS * 4)
 		if body_count > 0:
 			var bd: PackedByteArray = (params["body_data"] as PackedInt32Array).to_byte_array()
-			_rd.buffer_update(_body_buf, 0, body_count * 4, bd)
+			_rd.buffer_update(_body_buf, 0, body_count * 8, bd)
 		var cd: PackedByteArray = (params["cr_data"] as PackedFloat32Array).to_byte_array()
 		if cd.size() > 0:
 			_rd.buffer_update(_cr_buf, 0, mini(cd.size(), MAX_BODY_SLOTS * 2 * 16), cd)
@@ -429,6 +458,9 @@ func _rt_frame(params: Dictionary) -> void:
 			or params["current_on"]
 
 	var steps: int = params["steps"]
+	# 日ざし:列ごとに光の届き方を調べる(1フレームに1回)
+	if sun > 0.0:
+		_dispatch(cl, PASS_SUN, Vector2i.ZERO, frame, params, ceili(width / float(GROUP)), 1)
 	for s in steps:
 		var f: int = frame * 8 + s
 		_rd.compute_list_bind_uniform_set(cl, _sets[_cur], 0)
@@ -476,6 +508,55 @@ func _rt_frame(params: Dictionary) -> void:
 
 	if params["stats"]:
 		_rd.buffer_get_data_async(_stat_buf, _on_stats_read)
+
+	# 床さがし:四角の行ごとに、その幅だけ読む
+	for key in _floor_reqs:
+		var r: Rect2i = (_floor_reqs[key] as Rect2i).intersection(Rect2i(0, 0, width, height))
+		if r.size.x <= 0 or r.size.y <= 0:
+			_floor_res[key] = -1
+			continue
+		var acc := { "rows": {}, "left": r.size.y, "rect": r, "key": key }
+		for y in range(r.position.y, r.end.y):
+			# ラムダではなく このノードのメソッドを bind して渡す(ノードが消えた後に届いても呼ばれない)
+			_rd.buffer_get_data_async(_cells[_cur], _on_floor_row.bind(acc, y),
+					(y * width + r.position.x) * 8, r.size.x * 8)
+	_floor_reqs.clear()
+
+
+## 床さがしをたのむ(key ごとに1つ。毎フレームたのみ直す)。結果は次のフレームから floor_of(key)
+func request_floor(key: int, r: Rect2i) -> void:
+	_floor_reqs[key] = r
+
+
+## たのんだ四角の中で いちばん高い「床になるセル」の行(セル座標)。床がなければ -1、まだ届いていなければ -2
+func floor_of(key: int) -> int:
+	return _floor_res.get(key, -2)
+
+
+func forget_floor(key: int) -> void:
+	_floor_reqs.erase(key)
+	_floor_res.erase(key)
+
+
+func _on_floor_row(data: PackedByteArray, acc: Dictionary, y: int) -> void:
+	if not is_inside_tree():
+		return
+	(acc["rows"] as Dictionary)[y] = data
+	acc["left"] = int(acc["left"]) - 1
+	if acc["left"] > 0:
+		return
+	var r: Rect2i = acc["rect"]
+	var lut := MaterialDB.floor_lut()
+	var best := -1
+	for yy in range(r.position.y, r.end.y):
+		var d: PackedByteArray = acc["rows"][yy]
+		for x in r.size.x:
+			if x * 8 + 4 <= d.size() and lut[d.decode_u32(x * 8) & 0xFF] == 1:
+				best = yy
+				break
+		if best >= 0:
+			break
+	_floor_res[acc["key"]] = best
 
 
 ## 支えの初期値:全部「支えなし」(浮いている物は崩れない)

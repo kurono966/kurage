@@ -6,7 +6,9 @@ extends RefCounted
 ##             → 非圧縮(水は縮まないので、ぶつかった流れは横へ回りこむ。ヤコビ法で圧力を解く)→ 壁に向かう流れを止める
 ##   速さの単位は セル/秒。シミュレーター(sand_sim.glsl の pass_wind)は この場で水の中の粒・泡・水面を流し、
 ##   くらげ(Creature.current)は水に対して抵抗を受けるので、流れに乗って運ばれる。
-##   流れを起こすもの:くらげの ひと漕ぎ(水を後ろへ押し出す)・泳ぐサメ・水流ツール
+##   流れを起こすもの:くらげの ひと漕ぎ(水を後ろへ押し出す)・泳ぐサメ・水流ツール・水温の差(下の水が上より温かいと上がる=対流)
+##   水温もマスごとに持つ(OccMap の液体の平均温度)。温かい水が上にある並び(日ざしで水面が温まった時)は安定で動かない。
+##   流れで水が入れかわると(sand_sim.glsl の pass_wind)熱も運ばれるので、かき混ぜると水温がそろう
 
 const CELL := 8                # 1マスのセル数(OccMap の OCC_BLOCK の2倍)
 const DAMP_TIME := 6.0         # 流れが 1/e に おさまるまでの時間(秒)
@@ -15,6 +17,7 @@ const MAX_SPEED := 70.0
 const JACOBI := 6              # 圧力を解く くり返しの回数
 const STEP := 1.0 / 30.0       # 計算の間隔(秒)
 const MASK_ROWS := 1           # 1フレームに調べ直す行の数(ひと回り 54 フレーム)
+const BUOY := 1.2              # 下の水が上より 1℃ 温かい時に、1秒で上向きに つく速さ(セル/秒)
 
 enum Kind { AIR, WATER, SOLID }
 
@@ -27,6 +30,8 @@ var kind: PackedByteArray
 var water: PackedInt32Array = PackedInt32Array()
 ## いちばん速い流れ(セル/秒)。小さいときは計算もシミュレーターへの送信も休む
 var max_speed: float = 0.0
+## マスごとの水温(℃。水でないマスは古い値のまま)
+var temp: PackedFloat32Array
 
 var _next_kind: PackedByteArray
 var _mask_row: int = 0
@@ -46,6 +51,8 @@ func _init(world: Vector2i) -> void:
 	v.resize(gw * gh * 2)
 	kind.resize(gw * gh)
 	_next_kind.resize(gw * gh)
+	temp.resize(gw * gh)
+	temp.fill(20.0)
 
 
 func clear() -> void:
@@ -73,6 +80,7 @@ func update_mask(occ: OccMap) -> void:
 		for x in gw:
 			var liq := 0
 			var hard := 0
+			var tsum := 0.0
 			for by in step:
 				var oy := y * step + by
 				if oy >= oh:
@@ -85,7 +93,11 @@ func update_mask(occ: OccMap) -> void:
 						hard += 16
 						continue
 					var o := data[row + ox]
-					liq += (o >> 15) & 31
+					var lq := (o >> 15) & 31
+					liq += lq
+					var t8 := (o >> 24) & 255
+					if lq > 0 and t8 > 0:
+						tsum += (t8 / 255.0 * 140.0 - 20.0) * lq
 					hard += (o & 31) + ((o >> 5) & 31) + ((o >> 10) & 31)
 			var k := Kind.AIR
 			if liq * 8 >= cells * 3:
@@ -93,6 +105,8 @@ func update_mask(occ: OccMap) -> void:
 			elif hard * 2 >= cells:
 				k = Kind.SOLID
 			_next_kind[y * gw + x] = k
+			if liq > 0 and tsum != 0.0:
+				temp[y * gw + x] = tsum / liq
 		_mask_row += 1
 		if _mask_row >= gh:
 			_mask_row = 0
@@ -144,6 +158,19 @@ func _nb_code(j: int, inside: bool) -> int:
 
 
 # ---------------- 流れを起こす・読む ----------------
+
+## 位置 p(セル)の水温。水のマスでなければ NAN
+func temp_at(p: Vector2) -> float:
+	var x := clampi(int(p.x / CELL), 0, gw - 1)
+	var y := clampi(int(p.y / CELL), 0, gh - 1)
+	var i := y * gw + x
+	if kind[i] == Kind.WATER:
+		return temp[i]
+	# 水面にまたがるマスは空気あつかいなので、すぐ下が水ならその水温
+	if y + 1 < gh and kind[i + gw] == Kind.WATER:
+		return temp[i + gw]
+	return NAN
+
 
 ## 位置 p(セル)の流れ(なめらかに補間)
 func sample(p: Vector2) -> Vector2:
@@ -204,7 +231,21 @@ func step(dt: float) -> void:
 		return
 	var h := minf(_acc, STEP * 3.0)
 	_acc = 0.0
-	if not is_active() or water.is_empty():
+	if water.is_empty():
+		return
+	# 対流:下の水が上の水より温かいと、下は上がり上は下がる
+	for wi in water.size():
+		var u := _nb[wi * 4 + 3]
+		if u < 0:
+			continue
+		var i := water[wi]
+		var d := temp[i] - temp[u]
+		if d > 0.5:
+			var f := BUOY * minf(d, 40.0) * h
+			v[i * 2 + 1] -= f
+			v[u * 2 + 1] += f * 0.5
+			_poked = true
+	if not is_active():
 		return
 	_poked = false
 	var src := v.duplicate()

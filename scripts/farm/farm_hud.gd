@@ -15,6 +15,7 @@ signal new_tank_requested(seed: int)
 const TankGen := preload("res://scripts/farm/tank_gen.gd")
 const CreaturePanel := preload("res://scripts/farm/creature_panel.gd")
 const DevPanel := preload("res://scripts/farm/dev_panel.gd")
+const JellyList := preload("res://scripts/farm/jelly_list.gd")
 const PANEL_BG := Color(0.04, 0.05, 0.08, 0.82)
 const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
@@ -30,7 +31,12 @@ var _event_bar: ProgressBar
 var _ink_bar: ProgressBar
 var _ink_label: Label
 var _ink_rate: Label
-var _mat_buttons: Dictionary = {}
+var _mat_info: Dictionary = {}          # 物質の名前 → {name, label, cost, color}
+var _mat_cat: Dictionary = {}           # 物質の名前 → 分類の番号
+var _cat_buttons: Array[Button] = []
+var _cat_drops: Array[PanelContainer] = []
+var _cat_choice: Array[String] = []     # 分類ごとの、いま えらんでいる物質
+var _cat_labels: Array[String] = []
 var _tool_buttons: Array[Button] = []
 var _banner: Label
 var _banner_sub: Label
@@ -47,6 +53,8 @@ var sfx: Sfx
 var creature_panel: Control
 ## 開発者モード(dev_panel.gd。F1)
 var dev_panel: PanelContainer
+## くらげ一覧(jelly_list.gd。L キー / 「くらげ ○匹」をクリック)
+var jelly_list: PanelContainer
 
 
 func _ready() -> void:
@@ -58,8 +66,8 @@ func _ready() -> void:
 	add_child(_overlay)
 
 
-## materials: [{name, label, cost, color}]
-func build(materials: Array) -> void:
+## materials: [{name, label, cost, color}]、categories: [{label, items: [物質の名前]}]
+func build(materials: Array, categories: Array) -> void:
 	panel = PanelContainer.new()
 	panel.add_theme_stylebox_override("panel", _box(PANEL_BG, 0, 12))
 	panel.position = Vector2.ZERO
@@ -72,7 +80,8 @@ func build(materials: Array) -> void:
 
 	# 左:日・数・天気
 	var left := VBoxContainer.new()
-	left.custom_minimum_size = Vector2(350, 0)
+	# 区画の幅は固定(いちばん長い文字「123日目 くらげ 30匹(♂15 ♀15) しあわせ 30」が入る幅)
+	left.custom_minimum_size = Vector2(445, 0)
 	left.add_theme_constant_override("separation", 2)
 	bar.add_child(left)
 	var row := HBoxContainer.new()
@@ -82,8 +91,19 @@ func build(materials: Array) -> void:
 	row.add_child(_day_label)
 	_pop_label = _label("", 20, ACCENT)
 	_pop_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	# 文字が長くなっても帯の区切りが動かないよう、はみ出す分は切る(左の区画は 445 で固定)
+	_pop_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_pop_label.clip_text = true
+	# クリックで くらげ一覧を開く
+	_pop_label.mouse_filter = Control.MOUSE_FILTER_STOP
+	_pop_label.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	_pop_label.tooltip_text = "クリック(L キー)で くらげ一覧"
+	_pop_label.gui_input.connect(func(e: InputEvent) -> void:
+		if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT and jelly_list != null:
+			jelly_list.toggle())
 	row.add_child(_pop_label)
 	_event_label = _label("", 18, TEXT_DIM)
+	_event_label.clip_text = true
 	left.add_child(_event_label)
 	_event_bar = _bar(Color(0.55, 0.85, 1.0), Vector2(340, 8))
 	left.add_child(_event_bar)
@@ -92,21 +112,61 @@ func build(materials: Array) -> void:
 
 	# 中:物質と道具
 	var mats := HBoxContainer.new()
-	mats.add_theme_constant_override("separation", 6)
+	mats.add_theme_constant_override("separation", 4)
 	mats.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	mats.alignment = BoxContainer.ALIGNMENT_CENTER
 	bar.add_child(mats)
-	for i in materials.size():
-		var m: Dictionary = materials[i]
-		var b := _swatch_button("%s\n%s/1" % [m["label"], _cost_text(m["cost"])], m["color"])
-		b.tooltip_text = "%s  [%d]" % [m["label"], i + 1]
-		var n: String = m["name"]
-		b.pressed.connect(func() -> void: material_selected.emit(n))
+	for m in materials:
+		_mat_info[m["name"]] = m
+	# 分類(親)ごとに1つのボタン。押すと 下に中の物質の枝が開く
+	for ci in categories.size():
+		var cat: Dictionary = categories[ci]
+		var items: Array = cat["items"]
+		var b := _swatch_button("", Color.WHITE)
+		b.custom_minimum_size = Vector2(122, 64)
+		b.tooltip_text = "%s  [%d]" % [cat["label"], ci + 1]
 		mats.add_child(b)
-		_mat_buttons[n] = b
+		_cat_buttons.append(b)
+		_cat_choice.append(items[0])
+		_cat_labels.append(cat["label"])
+		var idx := ci
+		b.pressed.connect(func() -> void: _on_category_pressed(idx))
+		for n in items:
+			_mat_cat[n] = ci
+		_refresh_category(ci)
+		# 枝(ドロップダウン)
+		var drop := PanelContainer.new()
+		drop.add_theme_stylebox_override("panel", _box(Color(0.05, 0.06, 0.1, 0.95), 8, 8))
+		drop.visible = false
+		drop.z_index = 10
+		add_child(drop)
+		var vb := VBoxContainer.new()
+		vb.add_theme_constant_override("separation", 3)
+		drop.add_child(vb)
+		for k in items.size():
+			var n: String = items[k]
+			var m: Dictionary = _mat_info[n]
+			var branch := "└" if k == items.size() - 1 else "├"
+			var row_b := Button.new()
+			row_b.text = "%s %s   %s/1" % [branch, m["label"], _cost_text(m["cost"])]
+			row_b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+			row_b.focus_mode = Control.FOCUS_NONE
+			row_b.custom_minimum_size = Vector2(190, 40)
+			row_b.add_theme_font_size_override("font_size", 17)
+			row_b.add_theme_stylebox_override("normal", _swatch(m["color"], Color(1, 1, 1, 0.03)))
+			row_b.add_theme_stylebox_override("hover", _swatch(m["color"], Color(1, 1, 1, 0.14)))
+			row_b.add_theme_stylebox_override("pressed", _swatch(m["color"], Color(m["color"], 0.3)))
+			row_b.add_theme_color_override("font_color", TEXT_DIM)
+			row_b.add_theme_color_override("font_hover_color", TEXT)
+			row_b.pressed.connect(func() -> void:
+				_close_drops()
+				material_selected.emit(n))
+			vb.add_child(row_b)
+		_cat_drops.append(drop)
 	mats.add_child(VSeparator.new())
 	for i in TOOLS.size():
 		var b := _swatch_button("%s\n%s" % [TOOLS[i][0], TOOLS[i][1]], Color(0.8, 0.8, 0.9))
+		b.custom_minimum_size = Vector2(78, 64)
 		var id := i + 1
 		b.pressed.connect(func() -> void: tool_selected.emit(id))
 		mats.add_child(b)
@@ -126,10 +186,14 @@ func build(materials: Array) -> void:
 	t.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_child(t)
 	_ink_label = _label("", 20, TEXT)
+	_ink_label.custom_minimum_size = Vector2(150, 0)
+	_ink_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_ink_label.clip_text = true
 	head.add_child(_ink_label)
 	_ink_bar = _bar(Color(0.95, 0.55, 0.85), Vector2(280, 16))
 	right.add_child(_ink_bar)
 	_ink_rate = _label("", 15, TEXT_DIM)
+	_ink_rate.clip_text = true
 	right.add_child(_ink_rate)
 
 	# 予報バナー
@@ -150,7 +214,7 @@ func build(materials: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:消す(インクが戻る。消すツールなら その物質だけ)  ホイール:拡大縮小  中ドラッグ/WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜9,0:物質  R:しらべる(生き物を選ぶ)  C:水流(左ドラッグで流す・右で しずめる)  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜5:物質  R:しらべる  L:くらげ一覧  C:水流(左ドラッグで流す・右で しずめる)  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	_hint.position = Vector2(24, 1050)
 	add_child(_hint)
 	# 風の向きと強さ(右下)
@@ -172,6 +236,8 @@ func build(materials: Array) -> void:
 	add_child(creature_panel)
 	dev_panel = DevPanel.new()
 	add_child(dev_panel)
+	jelly_list = JellyList.new()
+	add_child(jelly_list)
 	move_child(_overlay, get_child_count() - 1)
 
 
@@ -205,12 +271,66 @@ func set_status(s: Dictionary) -> void:
 	_ink_rate.text = "+%.0f / 秒(しあわせなくらげが増やす)" % s["ink_rate"]
 	_wind_label.text = s.get("wind", "")
 	_seed = s.get("seed", 0)
-	_seed_label.text = "水そうのシード  %d" % _seed
+	var th: String = s.get("theme", "")
+	_seed_label.text = ("%s ・ 水そうのシード  %d" % [th, _seed]) if th != "" else "水そうのシード  %d" % _seed
 
 
 func select_material(n: String) -> void:
-	if _mat_buttons.has(n):
-		(_mat_buttons[n] as Button).button_pressed = true
+	if not _mat_cat.has(n):
+		return
+	var ci: int = _mat_cat[n]
+	_cat_choice[ci] = n
+	_refresh_category(ci)
+	_cat_buttons[ci].button_pressed = true
+
+
+## 分類 ci で いま えらんでいる物質(数字キー用)
+func category_choice(ci: int) -> String:
+	return _cat_choice[ci]
+
+
+## 分類のボタン:分類名と、えらんでいる物質(色は その物質)
+func _refresh_category(ci: int) -> void:
+	var b := _cat_buttons[ci]
+	var m: Dictionary = _mat_info[_cat_choice[ci]]
+	var more := " ▾" if _mat_cat.values().count(ci) > 1 else ""
+	b.text = "%s%s\n%s %s/1" % [_cat_labels[ci], more, m["label"], _cost_text(m["cost"])]
+	var col: Color = m["color"]
+	b.add_theme_stylebox_override("normal", _swatch(col, Color(1, 1, 1, 0.05)))
+	b.add_theme_stylebox_override("hover", _swatch(col, Color(1, 1, 1, 0.12)))
+	b.add_theme_stylebox_override("pressed", _swatch(col, Color(col, 0.35)))
+	b.add_theme_font_size_override("font_size", 14 if (m["label"] as String).length() >= 6 else 15)
+
+
+## 分類のボタンを押した:その分類の物質を使い、中が2つ以上なら枝を開く(もう一度押すと閉じる)
+func _on_category_pressed(ci: int) -> void:
+	var was_open := _cat_drops[ci].visible
+	_close_drops()
+	material_selected.emit(_cat_choice[ci])
+	if _mat_cat.values().count(ci) > 1 and not was_open:
+		var b := _cat_buttons[ci]
+		var d := _cat_drops[ci]
+		d.visible = true
+		# いちばん手前に(予報のバナーなどより上)
+		move_child(d, get_child_count() - 1)
+		d.reset_size()
+		d.position = b.get_global_rect().position + Vector2(0, b.size.y + 6)
+
+
+func _close_drops() -> void:
+	for d in _cat_drops:
+		d.visible = false
+
+
+## 枝の外をクリックしたら閉じる
+func _input(event: InputEvent) -> void:
+	if not (event is InputEventMouseButton and (event as InputEventMouseButton).pressed):
+		return
+	var p: Vector2 = (event as InputEventMouseButton).position
+	for i in _cat_drops.size():
+		if _cat_drops[i].visible and not _cat_drops[i].get_global_rect().has_point(p) \
+				and not _cat_buttons[i].get_global_rect().has_point(p):
+			_cat_drops[i].visible = false
 
 
 func select_tool(id: int) -> void:
@@ -250,6 +370,11 @@ func is_point_over_ui(p: Vector2) -> bool:
 		return true
 	if dev_panel != null and dev_panel.is_point_over(p):
 		return true
+	if jelly_list != null and jelly_list.is_point_over(p):
+		return true
+	for d in _cat_drops:
+		if d.visible and d.get_global_rect().has_point(p):
+			return true
 	return panel != null and panel.get_global_rect().has_point(p)
 
 
@@ -367,8 +492,10 @@ func _swatch_button(text: String, col: Color) -> Button:
 	b.toggle_mode = true
 	b.button_group = _group
 	b.focus_mode = Control.FOCUS_NONE
-	b.custom_minimum_size = Vector2(74, 64)
-	b.add_theme_font_size_override("font_size", 17)
+	b.custom_minimum_size = Vector2(64, 64)
+	# 文字の長さでボタンの幅が変わらないように(はみ出す分は切る)
+	b.clip_text = true
+	b.add_theme_font_size_override("font_size", 15)
 	b.add_theme_stylebox_override("normal", _swatch(col, Color(1, 1, 1, 0.05)))
 	b.add_theme_stylebox_override("hover", _swatch(col, Color(1, 1, 1, 0.12)))
 	b.add_theme_stylebox_override("pressed", _swatch(col, Color(col, 0.35)))

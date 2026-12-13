@@ -11,14 +11,16 @@ extends RefCounted
 ##   "gas"    … 気体。上昇して漂う(煙・蒸気・火)
 ##   "heavy"  … 重い固体。まっすぐ落ちて積み重なる(石)
 ##
-## style(描画の質感): flat / bevel / liquid / metal / fire / lava / gas / glass / crystal / spark
+## style(描画の質感): flat / bevel / liquid / metal / fire / lava / gas / glass / crystal / spark / plant
+##   plant(水草)は描き方のほかに ふるまいも特別(sand_sim.glsl):水の中で上へ育つ・葉を出す・泡を出す・
+##   水から出ると枯れて life_to の物質になる・いきものの体は通りぬける(体は水草の後ろに隠れる)
 
 const MAX_MATERIALS := 64
 ## GPU 上の1物質あたりの vec4 の数(sand_sim.glsl の STRIDE と一致させる)
 const STRIDE := 11
 
 const BEHAVIORS := { "empty": 0, "static": 1, "powder": 2, "liquid": 3, "gas": 4, "heavy": 5 }
-const STYLES := { "flat": 0, "bevel": 1, "liquid": 2, "metal": 3, "fire": 4, "lava": 5, "gas": 6, "glass": 7, "crystal": 8, "spark": 9, "sprite": 10 }
+const STYLES := { "flat": 0, "bevel": 1, "liquid": 2, "metal": 3, "fire": 4, "lava": 5, "gas": 6, "glass": 7, "crystal": 8, "spark": 9, "sprite": 10, "plant": 11, "airstone": 12, "rock": 13, "plankton": 14, "daphnia": 15 }
 
 ## 省略したキーはこの値になる
 const DEFAULTS := {
@@ -172,11 +174,76 @@ const DEFINITIONS: Array[Dictionary] = [
 		"emission": Color(0.12, 0.35, 0.1),
 		"density": 1.05, "dispersion": 0.6, "move_prob": 0.12, "conductivity": 0.2, "capacity": 1.0,
 		"ignite_temp": 200.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.5, "spawn_prob": 0.08 },
+	# 生きたプランクトン:水の中をふわふわ ただよう小さなつぶ(sand_sim.glsl の ST_PLANKTON)。くらげが食べる。
+	# 水から出ると しばらくして死んで エサ(food)になる。熱いと煮えて エサになる。ほのかに光る
+	{ "name": "plankton", "label": "プランクトン", "palette": true, "behavior": "powder", "style": "plankton", "edible": true,
+		"color_a": Color(0.45, 1.0, 0.8), "color_b": Color(0.75, 1.0, 0.55),
+		"emission": Color(0.15, 0.45, 0.35),
+		"density": 1.0, "dispersion": 0.3, "move_prob": 0.03, "conductivity": 0.2, "capacity": 1.0,
+		"high_temp": 42.0, "high_to": "food", "high_prob": 0.01,
+		"ignite_temp": 200.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.5,
+		"life_to": "food", "spawn_prob": 0.25 },
+	# ミジンコ:プランクトンより大きく、ぴょんぴょん はねるように泳ぐ(ST_DAPHNIA)。くらげが食べる
+	{ "name": "daphnia", "label": "ミジンコ", "behavior": "powder", "style": "daphnia", "edible": true,
+		"color_a": Color(1.0, 0.55, 0.35), "color_b": Color(1.0, 0.75, 0.45),
+		"emission": Color(0.25, 0.1, 0.05),
+		"density": 1.0, "dispersion": 0.3, "move_prob": 0.03, "conductivity": 0.2, "capacity": 1.0,
+		"high_temp": 42.0, "high_to": "food", "high_prob": 0.01,
+		"ignite_temp": 200.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.5,
+		"life_to": "food", "spawn_prob": 0.35 },
 	# 水っぽい体なので電気を通し、熱は水と同じくらい伝わる。爆発では壊れず熱だけ受ける
 	{ "name": "body", "label": "いきもの", "palette": false, "style": "sprite", "blast_resist": true,
 		"color_a": Color(1.0, 0.6, 0.85), "color_b": Color(1.0, 0.6, 0.85),
 		"density": 1.0, "conductivity": 0.35, "capacity": 1.5 },
 	# 固体が砕けたかけら(パレットには出さない)
+	# 落ち葉:とても軽い粉。水に浮かび、風でよく飛ぶ。よく燃える(灰が残る)。
+	# 水を吸うと「ぬれた落ち葉」になって沈み、やがて分解されて エサ(水の中)や 泥(底の砂の上)になる
+	{ "name": "leaf", "label": "落ち葉", "palette": true, "behavior": "powder",
+		"color_a": Color(0.86, 0.42, 0.14), "color_b": Color(0.95, 0.72, 0.22),
+		"density": 0.45, "dispersion": 0.7, "move_prob": 0.4, "conductivity": 0.06, "capacity": 0.8,
+		"ignite_temp": 210.0, "burn_prob": 0.3, "burn_residue": "ash", "residue_prob": 0.35, "spawn_prob": 0.1 },
+	# ぬれた落ち葉:水より少し重いので ゆっくり沈む。燃えにくいが、100℃ を超えると乾いて落ち葉にもどる
+	{ "name": "wet_leaf", "label": "ぬれた落ち葉", "behavior": "powder",
+		"color_a": Color(0.42, 0.26, 0.11), "color_b": Color(0.55, 0.36, 0.14),
+		"density": 1.15, "dispersion": 0.4, "move_prob": 0.25, "conductivity": 0.3, "capacity": 1.4,
+		"high_temp": 100.0, "high_to": "leaf", "high_prob": 0.02, "spawn_prob": 0.1 },
+	# 水草:水の中で上へ育つ(寿命の欄に くきの高さ、種の欄で その株の高さの上限と色が決まる)。ときどき横に葉を出し、
+	# 先から酸素の泡を出す。日ざしがあると よく育つ。水から出ると枯れて落ち葉に、45℃ を超える水では しおれて ぬれた落ち葉になる。
+	# いきものは通りぬけられ、くらげは中に隠れられる(サメに見つからない)
+	{ "name": "plant", "label": "水草", "palette": true, "behavior": "static", "style": "plant",
+		"color_a": Color(0.14, 0.50, 0.22), "color_b": Color(0.32, 0.70, 0.26),
+		"conductivity": 0.3, "capacity": 1.5,
+		"high_temp": 45.0, "high_to": "wet_leaf", "high_prob": 0.003,
+		"ignite_temp": 260.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.3,
+		"life_to": "leaf", "spawn_prob": 0.3,
+		# 低温の変化は使わない(-1000℃)。low_to の欄を「そばの水に湧く生き物」に使う(sand_sim.glsl の水草の所)
+		"low_temp": -1000.0, "low_to": "plankton" },
+	# 岩盤:落ちない石。崩れない(支えがなくても浮いたまま形をたもつ)ので、アーチ・ほら穴・張り出しが作れる。
+	# 水そうの生成で使う(パレットにはない。消すツールでは消せる)。とても熱いと溶岩になる
+	{ "name": "bedrock", "label": "岩盤", "style": "rock",
+		"color_a": Color(0.36, 0.33, 0.33), "color_b": Color(0.47, 0.43, 0.40),
+		"conductivity": 0.3, "capacity": 2.2,
+		"high_temp": 1500.0, "high_to": "lava", "high_prob": 0.003 },
+	# エアストーン:水の中で泡を出しつづける石。泡の柱は上向きの水流を起こす(KurageFarm が水流の場に足す)。
+	# 泡は sand_sim.glsl の st == ST_AIRSTONE で出す
+	{ "name": "air_stone", "label": "エアストーン", "style": "airstone",
+		"color_a": Color(0.42, 0.50, 0.56), "color_b": Color(0.56, 0.64, 0.70),
+		"conductivity": 0.3, "capacity": 2.0 },
+	# 地熱の岩:いつも 90℃ 以上をたもつ赤く光る岩(火山の泉の熱のもと)。溶岩と ちがって冷えて固まらない
+	{ "name": "hot_rock", "label": "地熱の岩", "style": "lava",
+		"color_a": Color(0.42, 0.08, 0.03), "color_b": Color(0.85, 0.30, 0.06),
+		"emission": Color(0.5, 0.12, 0.01),
+		"conductivity": 0.5, "capacity": 2.0, "spawn_temp": 90.0, "self_heat": 90.0 },
+	# 万年氷:冷たい ほら穴の氷。10℃ を超えると ゆっくり とける(ふつうの氷は 1℃ で とける)
+	{ "name": "glacier_ice", "label": "万年氷", "style": "glass", "opacity": 0.85, "toughness": 0.8, "break_to": "ice_chips",
+		"color_a": Color(0.55, 0.78, 0.98), "color_b": Color(0.72, 0.90, 1.00),
+		"conductivity": 0.3, "capacity": 2.0, "spawn_temp": -10.0,
+		"high_temp": 10.0, "high_to": "water", "high_prob": 0.002 },
+	# 泥:ねばって あまり崩れない重い粉。熱で乾くと砂になる
+	{ "name": "mud", "label": "泥", "palette": true, "behavior": "powder",
+		"color_a": Color(0.30, 0.22, 0.14), "color_b": Color(0.40, 0.30, 0.18),
+		"density": 1.8, "dispersion": 0.25, "move_prob": 0.35, "conductivity": 0.35, "capacity": 1.6,
+		"high_temp": 150.0, "high_to": "sand", "high_prob": 0.01, "spawn_prob": 0.12 },
 	{ "name": "wood_chips", "label": "木くず", "behavior": "powder",
 		"color_a": Color(0.55, 0.36, 0.18), "color_b": Color(0.42, 0.27, 0.13),
 		"density": 0.7, "dispersion": 0.5, "move_prob": 0.6, "conductivity": 0.08, "capacity": 2.0,
@@ -245,6 +312,11 @@ const REACTIONS: Array[Dictionary] = [
 	# うすいアルコールは まわりの水と入れかわって、水の中に だんだん広がる
 	{ "a": "alcohol", "b": "water", "a_to": "dilute_alcohol", "b_to": "dilute_alcohol", "prob": 0.006 },
 	{ "a": "dilute_alcohol", "b": "water", "a_to": "water", "b_to": "dilute_alcohol", "prob": 0.02 },
+	# 落ち葉は水を吸うと ぬれて沈む(水も少し減る)。ぬれた落ち葉は水の中で分解されて エサに、
+	# 底の砂・泥・石の上では 泥になる
+	{ "a": "leaf", "b": ["water", "brine", "dilute_alcohol"], "a_to": "wet_leaf", "b_to": "empty", "b_chance": 0.15, "prob": 0.004 },
+	{ "a": "wet_leaf", "b": "water", "a_to": "food", "prob": 0.0012 },
+	{ "a": "wet_leaf", "b": ["sand", "mud", "stone"], "a_to": "mud", "prob": 0.003 },
 	# いきもの(くらげ・サメ)が うすいアルコールを飲む:触れていると少しずつ水にもどる
 	{ "a": "dilute_alcohol", "b": "body", "a_to": "water", "prob": 0.004 },
 ]
@@ -264,6 +336,23 @@ static func all() -> Array[Dictionary]:
 			_ids[d["name"]] = i
 		assert(_defs.size() <= MAX_MATERIALS)
 	return _defs
+
+
+## 物質ID → 上に物が乗れるか(床になるか)。固体・粉体で、いきものの体・水草・泳ぐつぶ・エサ は床にしない
+## (爆弾・カニ・サメの着地をセル単位で調べるのに使う。FallingSandSim.request_floor)
+static func floor_lut() -> PackedByteArray:
+	if _floor_lut.is_empty():
+		_floor_lut.resize(256)
+		for d in all():
+			var b: String = d["behavior"]
+			var st: String = d["style"]
+			var ok: bool = (b == "static" or b == "powder" or b == "heavy") and d["name"] != "body" \
+					and st != "plant" and st != "plankton" and st != "daphnia" and not d["edible"]
+			_floor_lut[d["id"]] = 1 if ok else 0
+	return _floor_lut
+
+
+static var _floor_lut: PackedByteArray = PackedByteArray()
 
 
 static func id_of(material_name: String) -> int:

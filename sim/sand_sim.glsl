@@ -44,6 +44,9 @@ layout(set = 0, binding = 15, std430) restrict buffer BrushLog { uint placed; ui
 layout(set = 0, binding = 16, std430) restrict buffer Support { uint s[]; } sup;
 // 水流の場(CUR_CELL セル四方ごとの流れの速さ。セル/秒。CurrentField)
 layout(set = 0, binding = 17, std430) restrict readonly buffer Current { vec2 v[]; } curf;
+// 日ざし:power は水面が1ステップに温まる度数(0 なら日ざしなし)。col[x] は列ごとの光の届き方(pass_sun が書く)
+//   bit 0-9:水面(光が最初に液体に入る行)  10-19:光が止まる行(固体・粉)  20-29:最初のガラスの行(1023 = なし)
+layout(set = 0, binding = 18, std430) restrict buffer Sun { float power; float pad0; float pad1; float pad2; uint col[]; } sunb;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 size;
@@ -93,6 +96,10 @@ layout(push_constant, std430) uniform Params {
 #define PASS_PROBE 17
 #define PASS_BODY_MARK 18
 #define PASS_SUPPORT 19
+#define PASS_SUN 20
+#define SUN_NONE 1023u
+// 光が水に入ってから、強さが 1/e になる深さ(セル)
+#define SUN_DEPTH 12.0
 #define SUP_NONE 65535u
 // 壁からこれより遠い固体は崩れる(つながりが切れると数がどんどん増えていき、ここを超える)
 #define SUP_LIMIT 900u
@@ -139,6 +146,11 @@ layout(push_constant, std430) uniform Params {
 #define ST_LAVA 5
 #define ST_GAS 6
 #define ST_GLASS 7
+#define ST_PLANT 11
+#define ST_PLANKTON 14
+#define ST_DAPHNIA 15
+#define ST_AIRSTONE 12
+#define ST_ROCK 13
 #define ST_CRYSTAL 8
 #define ST_SPARK 9
 #define ST_SPRITE 10   // 生き物の体:色は seed 番目のパレット色
@@ -148,6 +160,8 @@ layout(push_constant, std430) uniform Params {
 // 接触反応の表(パレットの後ろに 64×64 個。[自分*64 + 相手] = 自分の変化先, 相手の変化先, 確率, 熱)
 #define REACT_BASE (PAL_BASE + 64u)
 #define PROBE_FIELDS 32u
+// くらげ の番号の数(falling_sand_sim.gd の MAX_CREATURES と同じ)。これより後の番号はサメなど
+#define CREATURE_SLOTS 30u
 
 // 自由粒子の種類
 #define PK_EMBER 0    // 火の粉:ふわっと昇って消える
@@ -157,6 +171,7 @@ layout(push_constant, std430) uniform Params {
 #define PK_DROP 4     // 水滴:落ちて当たると消える
 #define PK_MOTE 5     // 光の粒:漂って消える(衝突なし)
 #define PK_MATTER 6   // 飛ぶ物質:着地すると格子に戻る
+#define PK_BUBBLE 7   // 泡:水の中をゆれながら昇り、水の外に出るとはじける
 
 // 1粒子あたりの vec4 の数
 //   0: 位置, 速度
@@ -189,6 +204,8 @@ bool charger(uint m) { return m != BOUNDARY && mp(m, F_EXTRA).y > 0.0; }
 bool blast_resist(uint m) { return m == BOUNDARY || mp(m, F_EXTRA).w > 0.0; }
 bool indestructible(uint m) { return m == BOUNDARY || mp(m, F_MISC).w > 0.0; }
 bool edible(uint m) { return m != BOUNDARY && mp(m, F_EMIT).w > 0.0; }
+// 水の中を泳ぐ つぶ(プランクトン・ミジンコ)
+bool swimmer(uint m) { if (m == BOUNDARY || m == 0u) return false; int s = style_of(m); return s == ST_PLANKTON || s == ST_DAPHNIA; }
 // いきものを酔わせる強さ(アルコール)
 float intoxicant(uint m) { return m == BOUNDARY || m == 0u ? 0.0 : mp(m, F_COL_B).w; }
 // 傷がつく固体(F_HI.w = 丈夫さ×10 ×64 + かけらの物質ID)
@@ -395,6 +412,8 @@ void pass_brush(ivec2 p) {
 
 // ---------------- REACT ----------------
 
+vec2 current_at(vec2 p);   // WIND の節で定義
+
 void pass_react(ivec2 p) {
 	uint i = idx(p);
 	uvec2 cell = src.cells[i];
@@ -438,7 +457,36 @@ void pass_react(ivec2 p) {
 		// 気温:空気に触れている物は気温に近づく。液体は日ざしや水そうの壁からも少しずつ(深い所まで)。
 		// いきものの体は除く(体の温度は まわりの水から伝わってくる)
 		if (any_open) T = mix(T, pc.ambient, 0.0005 / max(H.y, 0.1));
-		else if (beh(m) == BEH_LIQUID) T = mix(T, pc.ambient, 0.0008 / max(H.y, 0.1));
+		else if (beh(m) == BEH_LIQUID) T = mix(T, min(pc.ambient, 25.0), 0.0008 / max(H.y, 0.1));
+	}
+	// 水流が熱を運ぶ:流れの上流側の液体の温度を持ってくる(風上差分。1ステップ = 1/60 秒)
+	if (beh(m) == BEH_LIQUID) {
+		vec2 cv = current_at(pc_cell);
+		if (abs(cv.x) > 0.5) {
+			int k = cv.x > 0.0 ? 1 : 0;
+			if (nm[k] != BOUNDARY && beh(nm[k]) == BEH_LIQUID) T = mix(T, nt[k], min(abs(cv.x) / 60.0, 0.8));
+		}
+		if (abs(cv.y) > 0.5) {
+			int k = cv.y > 0.0 ? 3 : 2;
+			if (nm[k] != BOUNDARY && beh(nm[k]) == BEH_LIQUID) T = mix(T, nt[k], min(abs(cv.y) / 60.0, 0.8));
+		}
+	}
+	// 日ざし:光は上から まっすぐ届く。空気・気体・ガラス・いきものは通りぬけ、水は深さとともに吸って温まり、
+	// 固体・粉で止まる(そこが日かげの始まり)。ガラスの下は熱がこもる(温室)
+	if (sunb.power > 0.0 && m != uint(pc.body_mat)) {
+		uint sc = sunb.col[p.x];
+		int ytop = int(sc & 1023u);
+		int ystop = int((sc >> 10u) & 1023u);
+		int yglass = int(sc >> 20u);
+		bool under_glass = yglass != int(SUN_NONE) && yglass < p.y;
+		float P = sunb.power * (under_glass ? 1.5 : 1.0);
+		if (m == 0u) {
+			if (under_glass && p.y < ytop) T += P * 5.0;
+		} else if (beh(m) == BEH_LIQUID && p.y >= ytop && p.y < ystop) {
+			T += P * exp(-float(p.y - ytop) / SUN_DEPTH) / max(H.y, 0.1);
+		} else if (p.y == ystop) {
+			T += P * 0.6 * exp(-float(ystop - ytop) / SUN_DEPTH) / max(H.y, 0.1);
+		}
 	}
 
 	// 電気:通電中の導体は発熱し、ときどき火花を散らす
@@ -457,6 +505,55 @@ void pass_react(ivec2 p) {
 	bool changed = false;
 	int b = beh(m);
 	int st = style_of(m);
+
+	// ---- プランクトン・ミジンコ:泳ぐ ----
+	// 接触反応と同じペア(このステップの隣の1セル)で、泳ぐつぶ と 液体 を入れかえる。
+	// 2つのセルが同じ乱数(ペアの左上のセルの座標)で決めるので、片方だけ入れかわることはない
+	{
+		uint cfg = pcg(uint(pc.frame) * 2654435761u + 17u) & 3u;
+		bool horiz = (cfg & 1u) == 0u;
+		int coord = horiz ? p.x : p.y;
+		bool lead = ((coord + int(cfg >> 1u)) & 1) == 0;
+		int k = horiz ? (lead ? 0 : 1) : (lead ? 2 : 3);
+		uint om = nm[k];
+		if (om != BOUNDARY && m != uint(pc.body_mat) && om != uint(pc.body_mat)) {
+			bool me_sw = swimmer(m), o_sw = swimmer(om);
+			bool me_liq = b == BEH_LIQUID, o_liq = beh(om) == BEH_LIQUID;
+			if ((me_sw && o_liq) || (me_liq && o_sw)) {
+				ivec2 q = p + OFFS[k];
+				uvec2 oc = src.cells[idx(q)];
+				uvec2 swc = me_sw ? cell : oc;
+				ivec2 sp = me_sw ? p : q;           // 泳ぐつぶ の場所
+				ivec2 to = me_sw ? q : p;           // 行き先
+				float prob;
+				if (style_of(c_mat(swc)) == ST_DAPHNIA) {
+					// ミジンコ:ときどき ぴょんと はねる(つぶごとに はねる時がずれる)
+					bool hop = ((uint(pc.frame) / 12u + c_seed(swc)) % 5u) == 0u;
+					prob = hop ? 0.85 : 0.04;
+				} else {
+					prob = 0.22;
+				}
+				// 少しだけ上(明るい方)へ向かう
+				ivec2 gv3 = gravity_vec();
+				if (to == sp - gv3) prob *= 1.25;
+				else if (to == sp + gv3) prob *= 0.8;
+				ivec2 key = lead ? p : q;
+				if (rnd(key, 97u) < prob) {
+					dst.cells[i] = oc;
+					return;
+				}
+			}
+		}
+	}
+	// 水から出ると、しばらくして死んで エサになる
+	if (swimmer(m)) {
+		bool wet2 = false;
+		for (int k = 0; k < 4; k++) if (nm[k] != BOUNDARY && beh(nm[k]) == BEH_LIQUID) wet2 = true;
+		if (!wet2 && rnd(p, 1230u) < 0.01) {
+			nmat = uint(mp(m, F_LIFE).z);
+			changed = true;
+		}
+	}
 
 	// 接触反応:このステップは隣の1セルとだけペアになる(軸と偶奇をステップごとに変える)。
 	// ペアの2つのセルは同じ乱数(ペアの左上のセルの座標で引く)で反応するかを決めるので、
@@ -599,10 +696,98 @@ void pass_react(ivec2 p) {
 		}
 	}
 
+	// ---- 水草 ----
+	// 寿命の欄 = くきの高さ(200 以上は葉)。種の欄で株の高さの上限が決まる(10〜41)
+	bool plant_grew = false;
+	uint plant_life = 0u, plant_seed = 0u;
+	if (!changed && b == BEH_LIQUID && mp(m, F_LO).w > 0.0) {
+		ivec2 gv2 = gravity_vec();
+		float lit = 1.0;
+		if (sunb.power > 0.0) {
+			uint sc = sunb.col[p.x];
+			if (p.y < int((sc >> 10u) & 1023u)) lit = 3.0;   // 日ざしが届いている
+		}
+		// 育つ:真下が くき(高さが上限未満)なら、この水が くきの続きになる
+		ivec2 q = p + gv2;
+		if (inb(q)) {
+			uvec2 qc = src.cells[idx(q)];
+			uint qm = c_mat(qc);
+			if (qm != 0u && style_of(qm) == ST_PLANT) {
+				uint h = c_life(qc);
+				uint hmax = 10u + c_seed(qc) % 32u;
+				if (h < hmax && rnd(p, 1200u) < 0.004 * lit) {
+					nmat = qm; changed = true; plant_grew = true;
+					plant_life = h + 1u; plant_seed = c_seed(qc);
+				}
+			}
+		}
+		// プランクトン:水草のそばの水が ときどきプランクトンになる(日ざしの中では よく湧く)。
+		// 湧くもの = 水草の low_to。牧場が数の上限を見て pc.brush_flags の bit5(WORLD_PLANT_PLANKTON)で許す
+		if (!changed && (pc.brush_flags & 32) != 0) {
+			for (int k = 0; k < 4; k++) {
+				uint pm = nm[k];
+				if (pm == BOUNDARY || pm == 0u || style_of(pm) != ST_PLANT) continue;
+				float pk = mp(pm, F_LO).y;
+				if (pk >= 0.0 && rnd(p, 1205u + uint(k)) < 0.00005 * lit) {
+					nmat = uint(pk); changed = true;
+				}
+				break;
+			}
+		}
+		// 葉:となりが くき(高さ 4 以上)なら、ときどき葉が出る(葉からは育たない)
+		if (!changed) {
+			for (int k = 0; k < 2; k++) {
+				ivec2 sq = p + OFFS[k];
+				if (!inb(sq)) continue;
+				uvec2 sc2 = src.cells[idx(sq)];
+				uint sm = c_mat(sc2);
+				if (sm != 0u && style_of(sm) == ST_PLANT && c_life(sc2) >= 4u && c_life(sc2) < 200u
+						&& rnd(p, 1201u + uint(k)) < 0.0004 * lit) {
+					nmat = sm; changed = true; plant_grew = true;
+					plant_life = 250u; plant_seed = c_seed(sc2);
+					break;
+				}
+			}
+		}
+	}
+	if (!changed && st == ST_PLANT) {
+		bool wet = false;
+		int open_n = 0;
+		for (int k = 0; k < 4; k++) {
+			if (nm[k] != BOUNDARY && beh(nm[k]) == BEH_LIQUID) wet = true;
+			if (nm[k] == 0u) open_n++;
+		}
+		// 水から出ると枯れる(水の中の泡が1つ ひっかかったくらいでは枯れない)
+		if (!wet && open_n >= 2 && rnd(p, 1210u) < 0.004) {
+			nmat = uint(mp(m, F_LIFE).z);
+			changed = true;
+		}
+		// 先(上が水)から酸素の泡
+		ivec2 up2 = p - gravity_vec();
+		if (wet && inb(up2) && beh(c_mat(src.cells[idx(up2)])) == BEH_LIQUID && rnd(p, 1211u) < 0.0015) {
+			spawn(pc_cell + vec2(0.0, -0.6), vec2((rnd(p, 1212u) - 0.5) * 4.0, -10.0 - rnd(p, 1213u) * 8.0),
+					vec3(0.35, 0.6, 0.75), 8.0, -0.03, 0.6, PK_BUBBLE);
+		}
+	}
+
+	// エアストーン:上が水なら泡を出しつづける
+	if (!changed && st == ST_AIRSTONE) {
+		ivec2 up3 = p - gravity_vec();
+		if (inb(up3) && beh(c_mat(src.cells[idx(up3)])) == BEH_LIQUID && rnd(p, 1220u) < 0.05) {
+			float big = rnd(p, 1221u);
+			spawn(pc_cell + vec2((rnd(p, 1222u) - 0.5) * 0.8, -0.6), vec2((rnd(p, 1223u) - 0.5) * 6.0, -18.0 - big * 14.0),
+					mix(vec3(0.35, 0.6, 0.78), vec3(0.75, 0.92, 1.0), big), 8.0, -0.04 - big * 0.04, 0.8, PK_BUBBLE);
+		}
+	}
+
 	if (changed && nmat != m) {
 		life = rand_life(nmat, rnd(p, 26u));
 		T = max(T, mp(nmat, F_HEAT).w);
 		charge = 0u;
+	}
+	if (plant_grew) {
+		life = plant_life;
+		seed = plant_seed;
 	}
 	dst.cells[i] = with_charge(make_cell(nmat, seed, life, dir, T), charge);
 }
@@ -965,11 +1150,14 @@ void pass_push(ivec2 p) {
 // 体は「動かない固体」としてシミュレーションに参加するので、砂が積もり、水が避けて流れ、
 // 熱が伝わり、電気が流れる。ステップの後に周りの様子を数えて(PROBE)CPU に返す。
 
-void decode_pix(uint d, out ivec2 p, out uint pal, out uint id) {
-	// x 12bit | y 9bit | 色番号 6bit | 生き物番号 5bit(格子は 4096×512 まで。番号 16 からは くらげ以外 = サメなど)
+void decode_pix(uint i, out ivec2 p, out uint pal, out uint id) {
+	// 1ドット = 2つの整数:x 12bit | y 9bit(格子は 4096×512 まで)、色番号 6bit | 生き物番号 6bit
+	// (番号 CREATURE_SLOTS からは くらげ以外 = サメなど)
+	uint d = body.pix[i * 2u];
+	uint e = body.pix[i * 2u + 1u];
 	p = ivec2(int(d & 4095u), int((d >> 12u) & 511u));
-	pal = (d >> 21u) & 63u;
-	id = (d >> 27u) & 31u;
+	pal = e & 63u;
+	id = (e >> 6u) & 63u;
 }
 
 // 触手など「やわらかい」ドット(色 8・9):物を押しのけず、空いている所にだけ描く
@@ -1063,7 +1251,7 @@ void pass_body_write(uint i, bool mark) {
 	if (i >= uint(pc.body_count)) return;
 	ivec2 p;
 	uint pal, id;
-	decode_pix(body.pix[i], p, pal, id);
+	decode_pix(i, p, pal, id);
 	if (!inb(p)) return;
 	uint ci = idx(p);
 	uint bm = uint(pc.body_mat);
@@ -1085,6 +1273,8 @@ void pass_body_write(uint i, bool mark) {
 		src.cells[ci] = nc;
 		return;
 	}
+	// 水草は通りぬける(体は水草の後ろに隠れて見えない)
+	if (m != BOUNDARY && style_of(m) == ST_PLANT) return;
 	if (!conductive(m)) nc = with_charge(nc, 0u);
 	int b = beh(m);
 	bool movable = b == BEH_LIQUID || (!soft_pal(pal) && (b == BEH_POWDER || b == BEH_HEAVY));
@@ -1122,11 +1312,12 @@ void pass_body_write(uint i, bool mark) {
 //   21 上(重力と反対)に積もった粉の量  22 めり込んだドット数  23,24 めり込んだ位置の合計
 //   25 食べたエサのセル数(BODY_WRITE で数える)
 //   26 触れている酔わせる物(アルコール)の強さの合計(×10)
+//   27 触れている水草の面の数(多いと水草に隠れている)
 void pass_probe(uint i) {
 	if (i >= uint(pc.body_count)) return;
 	ivec2 p;
 	uint pal, id;
-	decode_pix(body.pix[i], p, pal, id);
+	decode_pix(i, p, pal, id);
 	if (!inb(p) || soft_pal(pal)) return;
 	uint bm = uint(pc.body_mat);
 	uvec2 cell = dst.cells[idx(p)];
@@ -1146,7 +1337,10 @@ void pass_probe(uint i) {
 		uint qm = c_mat(qc);
 		if (qm == bm && c_life(qc) == id + 1u) continue;
 		atomicAdd(probe.v[base + 3u], 1u);
-		if (!is_open_cell(qm)) {
+		if (qm != BOUNDARY && qm != 0u && style_of(qm) == ST_PLANT) {
+			// 水草は ぶつからない。中にいると隠れられる
+			atomicAdd(probe.v[base + 27u], 1u);
+		} else if (!is_open_cell(qm)) {
 			int b = beh(qm);
 			if (b == BEH_STATIC) atomicAdd(probe.v[base + 4u + uint(k)], 1u);
 			else if (b == BEH_POWDER || b == BEH_HEAVY) atomicAdd(probe.v[base + 8u + uint(k)], 1u);
@@ -1192,6 +1386,7 @@ void pass_occ(ivec2 b) {
 	ivec2 osz = (pc.size + OCC_BLOCK - 1) / OCC_BLOCK;
 	if (b.x >= osz.x || b.y >= osz.y) return;
 	uint solid = 0u, hard = 0u, powder = 0u, liquid = 0u;
+	float liq_t = 0.0;
 	bool hot = false, elec = false, food = false, metal = false;
 	for (int y = 0; y < OCC_BLOCK; y++) {
 		for (int x = 0; x < OCC_BLOCK; x++) {
@@ -1202,19 +1397,21 @@ void pass_occ(ivec2 b) {
 			if (c_temp(cell) > 150.0) hot = true;
 			if (c_charge(cell) >= CHARGE_ACTIVE || (m != 0u && charger(m))) elec = true;
 			if (m == 0u) continue;
-			// サメなど(生き物番号 16 から)の体は数えない。サメが自分の体を壁と思わないように
-			if (m == uint(pc.body_mat) && c_life(cell) > 16u) continue;
+			// サメなど(生き物番号 CREATURE_SLOTS から)の体は数えない。サメが自分の体を壁と思わないように
+			if (m == uint(pc.body_mat) && c_life(cell) > CREATURE_SLOTS) continue;
 			if (edible(m)) food = true;
 			int bh = beh(m);
 			if (indestructible(m)) hard++;
 			else if (bh == BEH_STATIC) { solid++; if (conductive(m)) metal = true; }
 			else if (bh == BEH_POWDER || bh == BEH_HEAVY) powder++;
-			else if (bh == BEH_LIQUID) liquid++;
+			else if (bh == BEH_LIQUID) { liquid++; liq_t += c_temp(cell); }
 		}
 	}
+	// 液体の平均温度(-20〜120℃ を 0〜255 に)。液体がなければ 0
+	uint t8 = liquid > 0u ? uint(clamp((liq_t / float(liquid) + 20.0) / 140.0 * 255.0, 1.0, 255.0)) : 0u;
 	occ.occ[b.y * osz.x + b.x] = solid | (hard << 5u) | (powder << 10u) | (liquid << 15u)
 			| (hot ? (1u << 20u) : 0u) | (elec ? (1u << 21u) : 0u) | (food ? (1u << 22u) : 0u)
-			| (metal ? (1u << 23u) : 0u);
+			| (metal ? (1u << 23u) : 0u) | (t8 << 24u);
 }
 
 // ---------------- WIND / SUCTION ----------------
@@ -1256,7 +1453,8 @@ float wind_mobility(uint m) {
 	int b = beh(m);
 	if (b == BEH_GAS) return 1.0;
 	if (b == BEH_LIQUID) return 0.45;
-	if (b == BEH_POWDER) return 0.35;
+	// とても軽い粉(落ち葉など)は よく飛ぶ
+	if (b == BEH_POWDER) return dens(m) < 0.5 ? 0.9 : 0.35;
 	if (b == BEH_HEAVY) return 0.08;
 	return 0.0;
 }
@@ -1398,7 +1596,7 @@ void pass_matter(uint base, vec2 pos, vec2 vel, vec4 b, float dt) {
 		}
 		vec2 np = pos + vel * dt;
 		// すり抜け防止に1セルずつたどる
-		int n = clamp(int(ceil(length(np - pos))), 1, 12);
+		int n = clamp(int(ceil(length(np - pos))), 1, 32);
 		bool landed = false;
 		vec2 last = pos;
 		for (int s = 1; s <= n; s++) {
@@ -1411,7 +1609,9 @@ void pass_matter(uint base, vec2 pos, vec2 vel, vec4 b, float dt) {
 				np = last;
 				break;
 			}
-			if (!grace && blocks_matter(c_mat(dst.cells[idx(qi)]))) {
+			uint qm = c_mat(dst.cells[idx(qi)]);
+			// 飛び出した直後でも、壊れない壁(水そうの床など)は すり抜けない
+			if ((!grace && blocks_matter(qm)) || (qm != 0u && indestructible(qm))) {
 				landed = true;
 				break;
 			}
@@ -1461,7 +1661,7 @@ void pass_particles(uint i) {
 	if (dt > 0.0) {
 		vel += vec2(gravity_vec()) * 300.0 * c.x * dt;
 		vel *= max(1.0 - c.y * dt, 0.0);
-		if (kind == PK_EMBER || kind == PK_MOTE || kind == PK_MIST) {
+		if (kind == PK_EMBER || kind == PK_MOTE || kind == PK_MIST || kind == PK_BUBBLE) {
 			// ゆらぎ
 			ivec2 key = ivec2(int(i), pc.frame);
 			vel += (vec2(rnd(key, 1u), rnd(key, 2u)) - 0.5) * 120.0 * dt;
@@ -1470,6 +1670,16 @@ void pass_particles(uint i) {
 		ivec2 cp = ivec2(floor(np));
 		if (!inb(cp)) {
 			b.w = 0.0;
+		} else if (kind == PK_BUBBLE) {
+			// 泡:水の中だけ進む。水の外(水面)や 固い物に当たると はじける
+			uint bm2 = c_mat(dst.cells[idx(cp)]);
+			if (bm2 == BOUNDARY || bm2 == 0u || beh(bm2) != BEH_LIQUID) {
+				if (bm2 == 0u && rnd(ivec2(int(i), pc.frame), 3u) < 0.3)
+					spawn(np, vec2(0.0, -6.0), b.rgb * 0.6, 0.3, 0.0, 2.0, PK_MOTE);
+				b.w = 0.0;
+			} else {
+				pos = np;
+			}
 		} else if (kind != PK_MOTE && blocks_particle(c_mat(dst.cells[idx(cp)]), kind)) {
 			if (kind == PK_SPARK || kind == PK_SHARD) {
 				bool hx = blocks_particle(world_mat(ivec2(floor(vec2(np.x, pos.y)))), kind);
@@ -1542,7 +1752,7 @@ vec4 sprite_color(uvec2 cell) {
 	uint life = c_life(cell);
 	uint k = pal & 15u;
 	// 目・つや・角・天使の羽は、その子の色に染めない
-	if (pal < 16u && life > 0u && life <= 16u && k != 4u && k != 5u && (k < 10u || k > 13u)) {
+	if (pal < 16u && life > 0u && life <= CREATURE_SLOTS && k != 4u && k != 5u && (k < 10u || k > 13u)) {
 		float w = crt.v[(life - 1u) * 2u + 1u].w;
 		if (w > 0.0) {
 			vec3 h = rgb2hsv(col.rgb);
@@ -1671,6 +1881,51 @@ vec4 gas_haze(ivec2 p) {
 	return a > 0.0 ? vec4(acc / a, a) : vec4(0.0);
 }
 
+// 日ざしのすじ:日の当たる空気・水を うっすら明るくする(日かげは暗いまま)
+vec3 sun_glow(ivec2 p, bool in_liquid) {
+	if (sunb.power <= 0.0) return vec3(0.0);
+	uint sc = sunb.col[p.x];
+	int ytop = int(sc & 1023u);
+	int ystop = int((sc >> 10u) & 1023u);
+	int yglass = int(sc >> 20u);
+	if (p.y >= ystop) return vec3(0.0);
+	float s = clamp(sunb.power / 0.1, 0.0, 1.5);
+	float shimmer = 0.85 + 0.15 * sin(pc.time * 1.3 + float(p.x) * 0.07);
+	bool under_glass = yglass != int(SUN_NONE) && yglass < p.y;
+	if (in_liquid) {
+		if (p.y < ytop) return vec3(0.0);
+		return vec3(1.0, 0.85, 0.5) * 0.16 * s * shimmer * exp(-float(p.y - ytop) / (SUN_DEPTH * 3.0));
+	}
+	if (p.y >= ytop) return vec3(0.0);
+	return vec3(1.0, 0.78, 0.45) * (under_glass ? 0.08 : 0.05) * s * shimmer;
+}
+
+// 列ごとに上から光をたどる(1列 1スレッド)
+void pass_sun(int x) {
+	if (x < 0 || x >= pc.size.x) return;
+	uint ytop = SUN_NONE;
+	uint yglass = SUN_NONE;
+	uint ystop = uint(pc.size.y);
+	for (int y = 0; y < pc.size.y; y++) {
+		uint m = c_mat(src.cells[idx(ivec2(x, y))]);
+		if (m == 0u || m == uint(pc.body_mat)) continue;
+		int b = beh(m);
+		if (b == BEH_GAS) continue;
+		if (style_of(m) == ST_GLASS) {
+			if (yglass == SUN_NONE) yglass = uint(y);
+			continue;
+		}
+		if (b == BEH_LIQUID) {
+			if (ytop == SUN_NONE) ytop = uint(y);
+			continue;
+		}
+		ystop = uint(y);
+		break;
+	}
+	if (ytop == SUN_NONE) ytop = ystop;
+	sunb.col[x] = min(ytop, 1022u) | (min(ystop, 1022u) << 10u) | (yglass << 20u);
+}
+
 void pass_render(ivec2 p) {
 	uvec2 cell = dst.cells[idx(p)];
 	uint m = c_mat(cell);
@@ -1692,6 +1947,7 @@ void pass_render(ivec2 p) {
 		col = bg_lit;
 		// 熱い空気はうっすら赤く
 		if (T > 45.0) col += vec3(0.9, 0.32, 0.06) * clamp((T - 45.0) / 1400.0, 0.0, 0.3);
+		col += sun_glow(p, false);
 		vec4 hz = gas_haze(p);
 		col = mix(col, hz.rgb * (0.85 + light * 0.7), min(hz.a, 0.9));
 	} else {
@@ -1740,6 +1996,9 @@ void pass_render(ivec2 p) {
 			col += light * caustic * 0.5 * (1.0 - dk);
 			if (up_open) col = mix(col, vec3(0.85, 0.95, 1.0), 0.3) + light * 0.6;
 			if (hash_static(p + ivec2(int(pc.time * 7.0), 0), 3u) > 0.996) col += 0.35;
+			// ぬるい水は少し緑〜橙がかる
+			if (T > 28.0) col = mix(col, col * vec3(1.25, 1.0, 0.65) + vec3(0.05, 0.025, 0.0), clamp((T - 28.0) / 55.0, 0.0, 0.65));
+			col += sun_glow(p, true);
 		} else if (style == ST_SPRITE) {
 			// 生き物はドット絵の色そのまま。周りの光で照らす
 			col = sprite_color(cell).rgb * diffuse;
@@ -1752,6 +2011,24 @@ void pass_render(ivec2 p) {
 		} else if (style == ST_GAS) {
 			vec4 hz = gas_haze(p);
 			col = mix(bg_lit, hz.rgb * (0.85 + light * 0.7), min(hz.a, 0.9));
+		} else if (style == ST_ROCK || style == ST_AIRSTONE) {
+			// 岩盤:ざらざらの層の模様、上の面は明るく下は暗い。エアストーン:小さな穴がたくさん
+			float strata = 0.9 + 0.1 * sin(float(p.y) * 0.9 + hash_static(ivec2(p.x / 6, 0), 31u) * 6.0);
+			base *= strata;
+			if (style == ST_AIRSTONE && hash_static(p, 33u) > 0.72) base *= 0.55;
+			if (up_open) base *= 1.18;
+			else if (dn_open) base *= 0.75;
+			col = base * diffuse;
+		} else if (style == ST_PLANT) {
+			// 水草:株ごとの色(種の欄)、ゆらめく明るさ、ふちは明るく、葉は少し明るい
+			uint life_p = c_life(cell);
+			float sway = sin(pc.time * 1.6 + float(p.y) * 0.22 + float(c_seed(cell)) * 0.1);
+			base *= 0.82 + 0.16 * sway;
+			if (life_p >= 200u) base *= 1.18;
+			uint lm = mat_at(p + ivec2(-1, 0));
+			uint rm = mat_at(p + ivec2(1, 0));
+			if (lm == BOUNDARY || style_of(lm) != ST_PLANT || rm == BOUNDARY || style_of(rm) != ST_PLANT) base *= 1.12;
+			col = base * diffuse;
 		} else if (style == ST_GLASS) {
 			if (up_open) base *= 1.18;
 			col = mix(bg_lit, base * diffuse, A.a);
@@ -1849,6 +2126,7 @@ void main() {
 		pass_particles(gl_GlobalInvocationID.y * row + gl_GlobalInvocationID.x);
 		return;
 	}
+	if (pc.pass_id == PASS_SUN) { if (g.y == 0) pass_sun(g.x); return; }
 	if (pc.pass_id == PASS_WIND) { pass_wind(g); return; }
 	if (pc.pass_id == PASS_OCC) { pass_occ(g); return; }
 	if (pc.pass_id == PASS_LIGHT_SEED) { pass_light_seed(g); return; }

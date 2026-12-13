@@ -12,6 +12,7 @@ extends RefCounted
 
 enum Tint { NORMAL = 0, FROZEN = 16, BURNT = 32, SHOCK = 48 }
 
+const C_CRAB := 0                 # カニの甲羅(赤。crabs.gd。こげた色 32 + 0 は暗い赤で かげに使う)
 const C_OUTLINE := 1
 const C_BELL := 2
 const C_BELL_LIGHT := 3
@@ -53,6 +54,7 @@ static var _cache: Dictionary = {}
 
 ## [色, 発光の強さ]
 const BASE := {
+	C_CRAB: [Color(0.90, 0.30, 0.20), 0.03],
 	C_OUTLINE: [Color(0.42, 0.14, 0.40), 0.05],
 	C_BELL: [Color(0.96, 0.50, 0.78), 0.10],
 	C_BELL_LIGHT: [Color(1.00, 0.72, 0.89), 0.15],
@@ -70,94 +72,9 @@ const BASE := {
 	C_SHARK: [Color(0.36, 0.44, 0.58), 0.02],
 }
 
-## くらげちゃん:ひらいた傘(15×10)と、すぼめた傘(13×11)。'.' は透明
-const KURAGE_OPEN: Array[String] = [
-	"....1111111....",
-	"..11233322211..",
-	".1233777322221.",
-	".1237477722221.",
-	"123377772222221",
-	"122222222222221",
-	"122222222222221",
-	"122222222222221",
-	"112222222222211",
-	".1.1.1.1.1.1.1.",
-]
-const KURAGE_CLOSED: Array[String] = [
-	"...1111111...",
-	"..123332211..",
-	".12377732221.",
-	".12374773221.",
-	"1233777222221",
-	"1222222222221",
-	"1222222222221",
-	"1222222222221",
-	"1222222222221",
-	"1122222222211",
-	"1.1.1.1.1.1.1",
-]
-
-
-## 小さめのおとな:ひらいた傘(13×9)と、すぼめた傘(11×10)
-const KURAGE_S_OPEN: Array[String] = [
-	"...1111111...",
-	".11233322211.",
-	"1233777322221",
-	"1237477722221",
-	"1222222222221",
-	"1222222222221",
-	"1222222222221",
-	"1122222222211",
-	".1.1.1.1.1.1.",
-]
-const KURAGE_S_CLOSED: Array[String] = [
-	"..1111111..",
-	".123332211.",
-	"12377732221",
-	"12374773221",
-	"12222222221",
-	"12222222221",
-	"12222222221",
-	"12222222221",
-	"11222222211",
-	"1.1.1.1.1.1",
-]
-
-## 大きめのおとな:ひらいた傘(17×11)と、すぼめた傘(15×12)
-const KURAGE_L_OPEN: Array[String] = [
-	".....1111111.....",
-	"..1123333222211..",
-	".112337773222221.",
-	".123377477722221.",
-	"12233777722222221",
-	"12222222222222221",
-	"12222222222222221",
-	"12222222222222221",
-	"12222222222222221",
-	"11222222222222211",
-	".1.1.1.1.1.1.1.1.",
-]
-const KURAGE_L_CLOSED: Array[String] = [
-	"....1111111....",
-	"..11233322211..",
-	".1233777322221.",
-	".1237477722221.",
-	"123377772222221",
-	"122222222222221",
-	"122222222222221",
-	"122222222222221",
-	"122222222222221",
-	"122222222222221",
-	"112222222222211",
-	"1.1.1.1.1.1.1.1",
-]
-
-## 大きさごとの [ひらいた絵, すぼめた絵, 触手の位置(ひらく), 触手の位置(すぼめる), 触手の長さ(ひらく), 触手の長さ(すぼめる)]
-const SIZES := [
-	[KURAGE_S_OPEN, KURAGE_S_CLOSED, [-4, -1, 1, 4], [-3, -1, 1, 3], 4, 6],
-	[KURAGE_OPEN, KURAGE_CLOSED, [-4, -2, 0, 2, 4], [-3, -1, 1, 3], 5, 7],
-	[KURAGE_L_OPEN, KURAGE_L_CLOSED, [-6, -4, -2, 0, 2, 4, 6], [-5, -3, -1, 1, 3, 5], 6, 8],
-]
+## おとなの傘は 大きさ(1〜100)から 形の式で作る(_gen_bell)。幅は左右対称のため奇数(2 セルずつ)、高さは 1 セルずつ変わる。
+## 幅・高さ・触手の長さは 変わり目を ずらしてあるので、大きさを上げていくと 少しずつ どれかが のびる
+## すぼめた傘は 幅 -2・高さ +1
 
 ## 赤ちゃん(9×7)
 const KURAGE_BABY: Array[String] = [
@@ -199,7 +116,7 @@ static func palette_floats() -> PackedFloat32Array:
 ## 生き物 c のドットを out に積む(sand_sim の BodyPixels の形)
 static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int) -> void:
 	var closed := c.pulse_t > 0.0
-	var sz: Array = SIZES[clampi(c.size_class, 0, SIZES.size() - 1)]
+	var wf := Creature.size_width(c.size)
 	var bell := bell_rows(c, closed)
 	var rows: Array[String] = bell[0]
 	var body_h: int = bell[1]
@@ -209,6 +126,13 @@ static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int)
 	var o := Vector2i(roundi(c.pos.x + c.jitter.x), roundi(c.pos.y + c.jitter.y)) - Vector2i(bw / 2, bh / 2)
 	var face := _face(c, bw, body_h + 1)
 	var still := c.state == Creature.State.FAINT or c.state == Creature.State.FROZEN
+	# 見た目だけの ゆれ:水の中では ふわふわ上下(息づかい)。踊る時は左右にも
+	if not still and c.state == Creature.State.SWIM and not c.grabbed:
+		var ph := float(c.look_seed % 101) * 0.37
+		var sp := 0.9 if c.idle_kind == "doze" else 1.9
+		o.y += roundi(sin(c.age * sp + ph) * 0.75)
+		if c.idle_kind == "dance":
+			o.x += roundi(sin(c.age * 7.0) * 1.3)
 
 	for y in bh:
 		var row := rows[y]
@@ -232,7 +156,7 @@ static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int)
 		var tc := C_HORN_TIP + tint
 		if c.horn == 1:
 			# 一本角:まっすぐ上へ
-			var n := 2 if c.baby else (3 + c.size_class / 2)
+			var n := 2 if c.baby else maxi(2, 3 + floori((wf - 13.0) / 4.0))
 			for k in range(1, n + 1):
 				_put(out, o + Vector2i(cx, -k), tc if k == n else hc, slot, w, h)
 		else:
@@ -268,13 +192,15 @@ static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int)
 
 	# 触手:傘のふちから下へ、ゆらゆら。すぼめた時は長く伸びる。長さは遺伝子しだい
 	var t := c.age
-	var length: int = sz[5] if closed else sz[4]
-	var xs: Array = sz[3] if closed else sz[2]
+	# 触手の長さは 傘の幅(小数)から。すぼめると 2 のびる
+	# (幅・高さの変わり目と ずらして のびる)
+	var length: int = maxi(3, roundi((wf - 4.5) / 2.0)) + (2 if closed else 0)
+	var xs: Array = []
 	if c.baby:
 		length = 4 if closed else 3
 		xs = [-2, 0, 2]
-	if c.bell != Bell.ROUND:
-		# 形の式で作った傘は、幅に合わせて触手を並べる
+	if not c.baby or c.bell != Bell.ROUND:
+		# 傘の幅に合わせて触手を並べる(2 セルおき)
 		xs = []
 		var kx := bw / 2 - (2 if c.baby else 3)
 		var xi := -kx
@@ -282,16 +208,87 @@ static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int)
 			xs.append(xi)
 			xi += 2
 	length = maxi(2, roundi(length * c.tent_len))
+	if c.whip_t > 0.0 and not c.baby:
+		_whip_tentacles(c, xs, length, bw, bh, o, tint, slot, out, w, h)
+		return
 	var drift := c.vel.limit_length(40.0)
-	for i in xs.size():
+	# しぐさで触手の動きが変わる:踊る=大きく速く / うとうと=ゆっくり / のび=まっすぐ長く
+	var amp := 0.22
+	var spd := 3.0
+	match c.idle_kind:
+		"dance":
+			amp = 0.5
+			spd = 7.0
+		"doze":
+			amp = 0.15
+			spd = 1.2
+		"stretch":
+			amp = 0.05
+			length += roundi(2.0 * sin(PI * c.idle_progress()))
+	var phase := float(c.look_seed % 97) * 0.13
+	# 手をふる:仲間のいる側の いちばん外の触手を 上へ もちあげて ふる
+	var wave_i := -1
+	if c.idle_kind == "wave" and not still:
+		wave_i = 0 if c.idle_side < 0 else xs.size() - 1
+		var u := c.idle_progress()
+		var lift := clampf(minf(u * 4.0, (1.0 - u) * 4.0), 0.0, 1.0)
+		var p := Vector2(bw / 2.0 - 0.5 + float(xs[wave_i]), bh - 1)
 		for k in range(1, length + 1):
-			var wave := sin(t * 3.0 + i * 1.7 - k * 0.7) * k * 0.22 - drift.x * k * 0.03
+			var f := float(k) / length
+			var a := PI * 0.5 - c.idle_side * (2.7 * lift * sqrt(f) + sin(t * 10.0) * 0.5 * lift * f * f)
+			p += Vector2(cos(a), sin(a))
+			_put(out, o + Vector2i(roundi(p.x), roundi(p.y)), (C_TIP if k == length else C_TENTACLE) + tint, slot, w, h)
+	for i in xs.size():
+		if i == wave_i:
+			continue
+		for k in range(1, length + 1):
+			var wave := sin(t * spd + i * 1.7 - k * 0.7 + phase) * k * amp - drift.x * k * 0.03
 			if still:
 				wave = 0.0
 			var px := roundi(bw / 2.0 - 0.5 + xs[i] + wave)
 			var py := bh - 1 + k
 			var col := C_TIP if k == length else C_TENTACLE
 			_put(out, o + Vector2i(px, py), col + tint, slot, w, h)
+
+
+## 触手ではたくアニメ:ふりかぶる(ねらいと反対へ反る)→ 打ちつける(ねらいの向きへ伸びきる)→ もどる(真下へ)。
+## 触手は傘のふちから1セルずつ向きを変えながら伸びる鎖。根もとは下向きのまま、先ほど ねらいの向きへ大きく曲がる
+static func _whip_tentacles(c: Creature, xs: Array, length: int, bw: int, bh: int, o: Vector2i, tint: int, slot: int,
+		out: PackedInt32Array, w: int, h: int) -> void:
+	var ph := 1.0 - c.whip_t / Creature.WHIP_TIME
+	var down := PI * 0.5
+	var diff := wrapf(c.whip_dir.angle() - down, -PI, PI)
+	var swing: float
+	var ext: float
+	# 0〜0.35 ふりかぶる / 0.35〜0.48 打ちつける / 0.48〜0.66 伸びきって止まる / 0.66〜1 もどる
+	if ph < 0.35:
+		var u := ph / 0.35
+		swing = -0.55 * u * (2.0 - u)
+		ext = 1.0 - 0.15 * u
+	elif ph < 0.48:
+		var u := (ph - 0.35) / 0.13
+		swing = lerpf(-0.55, 1.1, u * u)
+		ext = lerpf(0.85, 1.4, u)
+	elif ph < 0.66:
+		swing = 1.1 - (ph - 0.48) * 0.4
+		ext = 1.4
+	else:
+		var u := (ph - 0.66) / 0.34
+		swing = lerpf(1.03, 0.0, u * u * (3.0 - 2.0 * u))
+		ext = lerpf(1.4, 1.0, u)
+	var striking := ph >= 0.42 and ph < 0.66
+	var n := int(roundf(length * ext))
+	var mid := (xs.size() - 1) * 0.5
+	for i in xs.size():
+		# 扇のように少しずつ ずらす
+		var fan := (i - mid) * 0.07
+		var p := Vector2(bw / 2.0 - 0.5 + float(xs[i]), bh - 1)
+		for k in range(1, n + 1):
+			var f := pow(float(k) / n, 0.6)
+			var a := down + (diff * swing + fan) * f + sin(c.age * 9.0 + i + k * 0.5) * 0.06
+			p += Vector2(cos(a), sin(a))
+			var col := C_TIP if k >= n - (1 if striking else 0) else C_TENTACLE
+			_put(out, o + Vector2i(roundi(p.x), roundi(p.y)), col + tint, slot, w, h)
 
 
 ## 行の中で絵のある範囲(左はし, 右はし)
@@ -305,17 +302,26 @@ static func _row_span(row: String) -> Vector2i:
 	return Vector2i(l, r)
 
 
+## おとなの ひらいた傘の大きさ(幅は奇数, 高さ)
+static func bell_dims(c: Creature) -> Vector2i:
+	var wf := Creature.size_width(c.size)
+	# 高さは 幅が変わる所の ちょうど あいだで 1 ふえる(幅と高さが 交互に のびて、見た目の段が細かくなる)
+	return Vector2i(roundi((wf - 1.0) / 2.0) * 2 + 1, floori(Creature.size_height(c.size) + 0.001))
+
+
 ## 傘の絵 [行の配列, 傘本体の行数(すそ を除く)]。遺伝子(形・模様)ごとに一度だけ作って取っておく
 static func bell_rows(c: Creature, closed: bool) -> Array:
-	var size := clampi(c.size_class, 0, SIZES.size() - 1)
-	var key := "%d|%d|%d|%d|%d|%d" % [size, int(closed), int(c.baby), c.bell, c.pattern, c.look_seed if c.pattern == Pattern.SPOTS else 0]
+	var dims := bell_dims(c)
+	var key := "%d|%d|%d|%d|%d|%d|%d" % [dims.x, dims.y, int(closed), int(c.baby), c.bell, c.pattern, c.look_seed if c.pattern == Pattern.SPOTS else 0]
 	if _cache.has(key):
 		return _cache[key]
-	var base: Array[String] = KURAGE_BABY if c.baby else (SIZES[size][1] if closed else SIZES[size][0])
-	var rows: Array[String] = base
-	if c.bell != Bell.ROUND:
-		var bw := base[0].length()
-		var bh := base.size()
+	var rows: Array[String] = KURAGE_BABY
+	if not c.baby or c.bell != Bell.ROUND:
+		var bw := KURAGE_BABY[0].length()
+		var bh := KURAGE_BABY.size()
+		if not c.baby:
+			bw = dims.x - (2 if closed else 0)
+			bh = dims.y + (1 if closed else 0)
 		match c.bell:
 			Bell.FLAT:
 				rows = _gen_bell(bw + 2, bh - (1 if c.baby else 2), c.bell)
@@ -324,7 +330,7 @@ static func bell_rows(c: Creature, closed: bool) -> Array:
 			_:
 				rows = _gen_bell(bw, bh, c.bell)
 	var body_h := rows.size() - (2 if c.bell == Bell.FRILL else 1)
-	rows = _apply_pattern(rows, body_h, c.pattern, c.look_seed + size * 7)
+	rows = _apply_pattern(rows, body_h, c.pattern, c.look_seed + dims.x * 7)
 	var res := [rows, body_h]
 	_cache[key] = res
 	return res
@@ -346,7 +352,9 @@ static func _gen_bell(w: int, h: int, shape: int) -> Array[String]:
 			_:
 				f = 0.45 + 0.55 * sqrt(1.0 - pow(1.0 - minf(t / 0.5, 1.0), 2.0))
 		hw.append(clampi(roundi(f * cx), 1, cx))
-	var core := Vector2(cx - 1.5, body_h * 0.32)
+	var core := Vector2(cx - 1.5 * w / 15.0, body_h * 0.32)
+	# 光る芯は 傘の幅に合わせて大きくなる
+	var ck := clampf(w / 15.0, 0.8, 1.4)
 	var out: Array[String] = []
 	for y in body_h:
 		var row := ""
@@ -359,9 +367,9 @@ static func _gen_bell(w: int, h: int, shape: int) -> Array[String]:
 			var edge := d == hw[y] or above_out or (y == body_h - 1 and d >= hw[y] - 1)
 			if edge:
 				row += "1"
-			elif Vector2(x, y).distance_to(core) < 0.6 and y > 1:
+			elif Vector2(x, y).distance_to(core) < 0.6 * ck and y > 1:
 				row += "4"
-			elif Vector2(x, y).distance_to(core) < 1.9 and y > 1:
+			elif Vector2(x, y).distance_to(core) < 1.9 * ck and y > 1:
 				row += "7"
 			elif y < body_h * 0.5 and x <= cx and (y == 1 or d >= hw[y] - 1 or absi(x - cx) > hw[y - 1] - 1):
 				row += "3"
@@ -431,7 +439,7 @@ static func _put(out: PackedInt32Array, p: Vector2i, col: int, slot: int, w: int
 	if p.x < 0 or p.y < 0 or p.x >= w or p.y >= h:
 		return
 	# x 12bit | y 9bit | 色番号 6bit | 生き物番号 5bit(32bit。PackedInt32Array では負の数になることもあるが、ビットはそのまま)
-	out.append(p.x | (p.y << 12) | (col << 21) | (slot << 27))
+	FallingSandSim.encode_pix(out, p, col, slot)
 
 
 ## 表情:顔のドットの上書き {Vector2i: 色}
@@ -443,8 +451,31 @@ static func _face(c: Creature, bw: int, bh: int) -> Dictionary:
 	if c.baby:
 		ey = bh - 4
 		exs = [cx - 2, cx + 2]
+	var fc := c.face()
+	# 目の向き(きょろきょろ・泳ぐ向き)
+	if fc == "normal" or fc == "blink" or fc == "happy" or fc == "wink":
+		var dx := c.eye_dx()
+		exs = [exs[0] + dx, exs[1] + dx]
 	var eye := C_EYE
-	match c.face():
+	match fc:
+		"doze":
+			# うとうと(‿ ‿ ふせた目)
+			for ex in exs:
+				f[Vector2i(ex - 1, ey)] = eye
+				f[Vector2i(ex, ey + 1)] = eye
+				f[Vector2i(ex + 1, ey)] = eye
+		"yawn":
+			# ぎゅっと つぶった目(> <)と、あいた口
+			f[Vector2i(exs[0] - 1, ey)] = eye
+			f[Vector2i(exs[0], ey + 1)] = eye
+			f[Vector2i(exs[1] + 1, ey)] = eye
+			f[Vector2i(exs[1], ey + 1)] = eye
+		"wink":
+			f[Vector2i(exs[0], ey)] = eye
+			f[Vector2i(exs[0], ey + 1)] = eye
+			f[Vector2i(exs[1] - 1, ey + 1)] = eye
+			f[Vector2i(exs[1], ey + 1)] = eye
+			f[Vector2i(exs[1] + 1, ey + 1)] = eye
 		"blink":
 			for ex in exs:
 				f[Vector2i(ex, ey + 1)] = eye
@@ -489,6 +520,10 @@ static func _face(c: Creature, bw: int, bh: int) -> Dictionary:
 			f[Vector2i(exs[0] + d.x, ey + d.y)] = C_CHEEK
 			f[Vector2i(exs[1] - d.x, ey + d.y)] = C_CHEEK
 	f[Vector2i(cx, ey + 2)] = eye
+	if fc == "yawn":
+		f[Vector2i(cx, ey + 3)] = eye
+		f[Vector2i(cx - 1, ey + 2)] = eye
+		f[Vector2i(cx + 1, ey + 2)] = eye
 	if c.face() == "sad" or c.face() == "ouch":
 		f[Vector2i(cx - 1, ey + 3)] = eye
 		f[Vector2i(cx + 1, ey + 3)] = eye

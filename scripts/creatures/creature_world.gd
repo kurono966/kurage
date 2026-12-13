@@ -21,6 +21,8 @@ var debug_visible: bool = false
 var hovered: Creature = null
 ## マウスが乗っている生き物(名前・性格などを出す)
 var inspected: Creature = null
+## マウスを乗せた くらげ の上に出す追加の行(ステータスで チェックした項目。KurageFarm が入れる)
+var inspect_lines: PackedStringArray = PackedStringArray()
 ## くらげ以外で格子に体を書くもの(append_body(px, info, w, h) を持つ。sharks.gd)
 var extra_bodies: Array = []
 ## 水流の場(なければ水流なし)。くらげは流れに運ばれ、泳ぐと流れを起こす
@@ -404,7 +406,7 @@ func _process(delta: float) -> void:
 		info[o + 5] = c.half_size.x
 		info[o + 6] = c.half_size.y
 		info[o + 7] = c.color_code()
-	# サメなど、くらげ以外の体も同じ格子に書く(生き物番号 16 から)
+	# サメなど、くらげ以外の体も同じ格子に書く(生き物番号 MAX_CREATURES から)
 	for b in extra_bodies:
 		b.append_body(px, info, w, h)
 	sim.body_pixels = px
@@ -482,6 +484,14 @@ func _draw() -> void:
 			var tw2 := font.get_string_size(lin, HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
 			draw_string_outline(font, p2 - Vector2(tw2 / 2, 0), lin, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, 5, Color(0, 0, 0, 0.85))
 			draw_string(font, p2 - Vector2(tw2 / 2, 0), lin, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(0.85, 0.9, 1.0))
+		# チェックした項目:さらに上へ積む(最後の項目が いちばん上)
+		var py := p.y - (40.0 if lin != "" else 20.0)
+		for line in inspect_lines:
+			var tw3 := font.get_string_size(line, HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
+			var p3 := Vector2(p.x - tw3 / 2, py)
+			draw_string_outline(font, p3, line, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, 5, Color(0, 0, 0, 0.85))
+			draw_string(font, p3, line, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(0.85, 0.95, 1.0))
+			py -= 19.0
 	if selected != null and creatures.has(selected):
 		# 選んでいる生き物:四すみのかぎ
 		var r := Rect2((selected.pos - selected.half_size - Vector2(3, 3)).round() * cell_scale,
