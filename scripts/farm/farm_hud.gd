@@ -11,6 +11,8 @@ signal speed_cycled
 signal resume_requested
 signal retry_requested
 signal title_requested
+signal save_requested(slot: String)
+signal load_requested(slot: String)
 ## 新しい水そうで始める(シード値。-1 ならランダム)
 signal new_tank_requested(seed: int)
 
@@ -246,7 +248,7 @@ func build(materials: Array, categories: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜7:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフなど)  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜7:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	_hint.position = Vector2(24, 1050)
 	add_child(_hint)
 	# 風の向きと強さ(右下)
@@ -498,10 +500,45 @@ func show_pause() -> void:
 	var vb := _open_dialog("ポーズ")
 	vb.add_child(_label("Esc で つづける", 18, TEXT_DIM))
 	_dialog_button(vb, "つづける", func() -> void: resume_requested.emit())
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	vb.add_child(row)
+	var sv := VBoxContainer.new()
+	sv.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(sv)
+	_dialog_button(sv, "セーブ", func() -> void: show_slots(true))
+	var lv := VBoxContainer.new()
+	lv.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(lv)
+	_dialog_button(lv, "ロード", func() -> void: show_slots(false))
 	_dialog_button(vb, "おなじ水そうで はじめから", func() -> void: retry_requested.emit())
 	_add_seed_controls(vb)
 	_dialog_button(vb, "タイトルへ", func() -> void: title_requested.emit())
 	vb.add_child(Sfx.volume_slider(sfx, 20, 300))
+
+
+## セーブ・ロードの スロットを えらぶ(save:true ならセーブ。オートセーブには 書けない)
+func show_slots(save: bool) -> void:
+	var FarmSave := preload("res://scripts/farm/farm_save.gd")
+	var vb := _open_dialog("セーブ" if save else "ロード")
+	vb.add_child(_label("セーブする スロットを えらぶ(上書きされる)" if save else "つづきから あそぶ セーブを えらぶ", 18, TEXT_DIM))
+	for slot in FarmSave.SLOTS:
+		if save and slot == "auto":
+			continue
+		var has: bool = FarmSave.exists(slot)
+		var text: String = FarmSave.describe(slot)
+		var s: String = slot
+		if save:
+			_dialog_button(vb, text, func() -> void:
+				save_requested.emit(s)
+				show_pause())
+		else:
+			_dialog_button(vb, text, func() -> void: load_requested.emit(s))
+			if not has:
+				(vb.get_child(vb.get_child_count() - 1) as Button).disabled = true
+	if not save:
+		vb.add_child(_label("オートセーブ:日が かわるたび・タイトルへ もどる時に 書く", 16, TEXT_DIM))
+	_dialog_button(vb, "もどる", show_pause)
 
 
 func show_over(days: int, max_pop: int, born: int, best_days: int, best_pop: int, record: bool, dev: bool = false) -> void:

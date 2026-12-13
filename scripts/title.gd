@@ -112,7 +112,15 @@ func _build_ui() -> void:
 	center.add_child(buttons)
 	vb.add_child(center)
 	# 旧ゲーム(scenes/game.tscn「くらげちゃん通せんぼ」)は保留中のため、メニューからは外している
-	buttons.add_child(_menu_button("くらげ牧場", "インクで環境をととのえて、くらげを育てて増やそう", true,
+	var FarmSave := preload("res://scripts/farm/farm_save.gd")
+	var last: String = FarmSave.latest()
+	if last != "":
+		var h: Dictionary = FarmSave.read_header(last)
+		buttons.add_child(_menu_button("くらげ牧場 つづきから", "%s から(%d日目・くらげ %d匹)" % [FarmSave.slot_name(last), int(h.get("day", 1)), int(h.get("pop", 0))], true,
+				func() -> void:
+					FarmSave.load_on_start = last
+					_go("res://scenes/farm.tscn")))
+	buttons.add_child(_menu_button("くらげ牧場" if last == "" else "くらげ牧場 はじめから", "インクで環境をととのえて、くらげを育てて増やそう", last == "",
 			func() -> void: _go("res://scenes/farm.tscn")))
 	buttons.add_child(_menu_button("ラボモード", "物質といきものを置いて、自由に物理で遊ぶ", false,
 			func() -> void: _go("res://scenes/lab.tscn")))

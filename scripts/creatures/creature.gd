@@ -1350,6 +1350,30 @@ func to_dict() -> Dictionary:
 		"origin": origin }
 
 
+## セーブ・ロード用:to_dict(遺伝子・名前・家族)に くわえて いまの ようす(位置・おなか・元気・体温・卵 など)
+const STATE_KEYS := ["pos", "vel", "food", "hp", "temp", "hydration", "submerged", "snow_store", "state", "age",
+	"_breed_t", "brooding", "_brood_t", "_mate_genes", "_mate_name", "_mate_gen", "babies_due",
+	"drunk", "_drunk_peak", "hangover_t", "burning_t", "_faint_t", "env_oxygen"]
+
+
+func save_state() -> Dictionary:
+	var d := to_dict()
+	var s := {}
+	for k in STATE_KEYS:
+		var v: Variant = get(k)
+		s[k] = v.duplicate(true) if v is Dictionary else v
+	d["now"] = s
+	return d
+
+
+func load_state(d: Dictionary) -> void:
+	from_dict(d)
+	var s: Dictionary = d.get("now", {})
+	for k in s:
+		if k in STATE_KEYS:
+			set(k, s[k])
+
+
 ## 辞書から もどす。古い記録で 足りない遺伝子は ふつうの ばらつきで おぎなう(ensure_genes)
 func from_dict(d: Dictionary) -> void:
 	genes = (d.get("genes", {}) as Dictionary).duplicate(true)

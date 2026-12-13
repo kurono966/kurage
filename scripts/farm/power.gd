@@ -5,11 +5,19 @@ extends RefCounted
 ## - 蓄電池:電気(⚡)を ためておく箱。発電機の まわり LINK_RANGE セル以内(本体の まん中どうし)にある蓄電池だけが 受け取る。クリックすると コマンドで ⚡ を インクに変えられる。
 ## - ヒーター:近く(LINK_RANGE)の蓄電池の ⚡ を使って まわりの水を温める。オン・オフ、強さ(弱・中・強)、設定水温(まわりの水が
 ##   この温度に なったら 休む=電気を使わない)を 装置のパネル(中クリック)で 変えられる。
+## - 中継地点:細い柱。まわり RELAY_RANGE セルの 装置(ほかの中継地点も)と つながり、電気の あみを 広げる。
+##   中継地点で つながった 装置どうしは 遠くても 同じあみ:発電機は あみの中の 蓄電池に ためて、ヒーターは あみの中の 蓄電池から 使う。
+## つながり方:蓄電池と 発電機・ヒーターは LINK_RANGE 以内なら じかに つながる。中継地点は 何とでも RELAY_RANGE 以内なら つながる
+##   (蓄電池どうし・発電機どうしは じかには つながらない)。
 ## どれも 置いた後は ふつうの物質(セル)なので、こわれたり 消したりすると 使えなくなる(粗い地図で見張る)。
 
 const GEN_COST := 500.0
 const BAT_COST := 100.0
 const HEAT_COST := 200.0
+const RELAY_COST := 50.0
+## 中継地点が つながる 距離(セル。本体の まん中どうし)
+const RELAY_RANGE := 80.0
+const RELAY_SIZE := Vector2(4, 18)
 ## ヒーターの強さ:名前・使う ⚡/秒・0.1 秒ごとに まわりを 温める ℃
 const HEAT_LEVELS := [["弱", 0.5, 3], ["中", 1.0, 6], ["強", 2.0, 12]]
 const HEAT_TICK := 0.1
@@ -46,13 +54,14 @@ func reset() -> void:
 
 
 static func is_device(name: String) -> bool:
-	return name == "generator" or name == "battery" or name == "heater"
+	return name == "generator" or name == "battery" or name == "heater" or name == "relay"
 
 
 static func cost_of(name: String) -> float:
 	match name:
 		"generator": return GEN_COST
 		"heater": return HEAT_COST
+		"relay": return RELAY_COST
 	return BAT_COST
 
 
@@ -60,6 +69,7 @@ static func kind_of(name: String) -> String:
 	match name:
 		"generator": return "gen"
 		"heater": return "heat"
+		"relay": return "relay"
 	return "bat"
 
 
@@ -67,6 +77,7 @@ static func size_of(kind: String) -> Vector2:
 	match kind:
 		"gen": return GEN_SIZE
 		"heat": return HEAT_SIZE
+		"relay": return RELAY_SIZE
 	return BAT_SIZE
 
 
@@ -74,6 +85,7 @@ static func label_of(kind: String) -> String:
 	match kind:
 		"gen": return "発電機"
 		"heat": return "ヒーター"
+		"relay": return "中継地点"
 	return "蓄電池"
 
 
@@ -203,6 +215,9 @@ func on_strike(seen: Dictionary) -> Dictionary:
 		return { "gen": {}, "stored": 0.0, "lost": 0.0 }
 	gen["glow"] = 1.2
 	gen["strikes"] = int(gen.get("strikes", 0)) + 1
+	for d in network(gen):
+		if d["kind"] == "relay":
+			d["glow"] = 1.2
 	var left := STRIKE_CHARGE
 	# 空きの多い蓄電池から 順に ためる
 	var bats: Array = batteries_near(gen)
@@ -217,21 +232,53 @@ func on_strike(seen: Dictionary) -> Dictionary:
 	return { "gen": gen, "stored": STRIKE_CHARGE - left, "lost": left }
 
 
-## 装置 dev(発電機・ヒーター)と 電気を やりとりできる 蓄電池
+## 2 つの装置が じかに つながるか
+static func linked(a: Dictionary, b: Dictionary) -> bool:
+	var ka: String = a["kind"]
+	var kb: String = b["kind"]
+	var dist := body_rect(a).get_center().distance_to(body_rect(b).get_center())
+	if ka == "relay" or kb == "relay":
+		return dist <= RELAY_RANGE
+	if (ka == "bat") != (kb == "bat"):
+		return dist <= LINK_RANGE
+	return false
+
+
+## dev と 同じ 電気の あみに ある 装置(dev も ふくむ。中継地点を たどる)
+func network(dev: Dictionary) -> Array:
+	if dev.is_empty():
+		return []
+	var seen: Array = [dev]
+	var i := 0
+	while i < seen.size():
+		var a: Dictionary = seen[i]
+		i += 1
+		# 中継地点でない 装置からは じかの相手まで(蓄電池 → 発電機 → 別の蓄電池、のようには たどらない)
+		if a["kind"] != "relay" and a != dev:
+			continue
+		for b in devices:
+			if not seen.has(b) and linked(a, b):
+				seen.append(b)
+	return seen
+
+
+## 装置 dev(発電機・ヒーター)と 電気を やりとりできる 蓄電池(じかに、または 中継地点を とおって)
 func batteries_near(dev: Dictionary) -> Array:
-	var c := body_rect(dev).get_center()
-	return devices.filter(func(d: Dictionary) -> bool:
-		return d["kind"] == "bat" and body_rect(d).get_center().distance_to(c) <= LINK_RANGE)
+	return network(dev).filter(func(d: Dictionary) -> bool: return d["kind"] == "bat" and d != dev)
 
 
 ## 蓄電池 bat に 電気を届けられる 発電機の数
 func gens_near(bat: Dictionary) -> int:
-	var c := body_rect(bat).get_center()
-	var n := 0
-	for d in devices:
-		if d["kind"] == "gen" and body_rect(d).get_center().distance_to(c) <= LINK_RANGE:
-			n += 1
-	return n
+	return network(bat).filter(func(d: Dictionary) -> bool: return d["kind"] == "gen").size()
+
+
+## あみの中の 装置の数(種類ごと)
+func net_counts(dev: Dictionary) -> Dictionary:
+	var out := { "gen": 0, "bat": 0, "heat": 0, "relay": 0 }
+	for d in network(dev):
+		if d != dev:
+			out[d["kind"]] += 1
+	return out
 
 
 ## ヒーターが 使える ⚡(近くの蓄電池の合計)
@@ -323,13 +370,17 @@ func convert(bat: Dictionary, amount: float, room: float) -> float:
 ## 絵:蓄電池の目もり・発電機の光・置く前の かげ(ghost_name が装置なら)
 func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector2, can_afford: bool) -> void:
 	var font := ThemeDB.fallback_font
-	# 発電機・ヒーターと 電気を やりとりできる蓄電池を 細い線で つなぐ
-	for g in devices:
-		if g["kind"] == "bat":
-			continue
-		var gc := body_rect(g).get_center() * cell_px
-		for b in batteries_near(g):
-			ci.draw_dashed_line(gc, body_rect(b).get_center() * cell_px, Color(0.5, 1.4, 0.9, 0.35 + 0.4 * minf(b["glow"], 1.0)), cell_px * 0.4, cell_px * 2.0)
+	# じかに つながっている 装置どうしを 細い線で つなぐ(中継地点の線は 少し青い)
+	for i in devices.size():
+		for j in range(i + 1, devices.size()):
+			var a: Dictionary = devices[i]
+			var b: Dictionary = devices[j]
+			if not linked(a, b):
+				continue
+			var gl := minf(maxf(a["glow"], b["glow"]), 1.0)
+			var rel: bool = a["kind"] == "relay" or b["kind"] == "relay"
+			var lc := Color(0.5, 1.1, 1.5, 0.35 + 0.5 * gl) if rel else Color(0.5, 1.4, 0.9, 0.35 + 0.4 * gl)
+			ci.draw_dashed_line(body_rect(a).get_center() * cell_px, body_rect(b).get_center() * cell_px, lc, cell_px * 0.4, cell_px * 2.0)
 	for d in devices:
 		var r := body_rect(d)
 		var px := Rect2(r.position * cell_px, r.size * cell_px)
@@ -346,6 +397,18 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 			var w := 120.0
 			ci.draw_string(font, Vector2(px.get_center().x - w / 2.0, px.position.y - cell_px * 2.0),
 					"⚡%d" % roundi(d["charge"]), HORIZONTAL_ALIGNMENT_CENTER, w, 18, Color(0.7, 1.5, 0.9))
+		elif d["kind"] == "relay":
+			# 中継地点:てっぺんの ランプ。あみに 発電機か蓄電池が あれば 緑、なければ 灰色。電気が通ると 明るく光る
+			var c := network(d)
+			var live := c.any(func(x: Dictionary) -> bool: return x["kind"] == "gen" or x["kind"] == "bat")
+			var top := Vector2(px.get_center().x, px.position.y)
+			var gl2: float = d["glow"]
+			var lamp := Color(0.5 + gl2, 1.4 + gl2, 1.0 + gl2) if live else Color(0.45, 0.48, 0.5)
+			if gl2 > 0.0:
+				ci.draw_circle(top, cell_px * (2.0 + 2.5 * gl2), Color(0.6, 1.2, 2.0, 0.3 * gl2))
+			ci.draw_circle(top, cell_px * 1.6, lamp)
+			# 横の 腕
+			ci.draw_line(top + Vector2(-cell_px * 3.0, cell_px * 3.0), top + Vector2(cell_px * 3.0, cell_px * 3.0), Color(0.75, 0.78, 0.82), cell_px * 0.8)
 		elif d["kind"] == "heat":
 			# ヒーター:温めている時は 赤く光る しま。上に 状態と 水温
 			var on: bool = d["state"] == "heat"
@@ -389,15 +452,16 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 			rs.append(rod_rect(d))
 		for r in rs:
 			ci.draw_rect(Rect2(r.position * cell_px, r.size * cell_px), col, false, cell_px * 0.4)
-		# 電気が届く はんい:発電機なら まわりの円、蓄電池なら 届く発電機への線
+		# 電気が届く はんい:置く物の まわりの円(中継地点は 広い)と、置いたら つながる 装置への線
 		var cc := body_rect(d).get_center()
-		if kind != "bat":
+		if kind == "relay":
+			ci.draw_arc(cc * cell_px, RELAY_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.1, 1.5, 0.45), cell_px * 0.4)
+		elif kind != "bat":
 			ci.draw_arc(cc * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.45), cell_px * 0.4)
 		else:
 			for g in devices:
-				if g["kind"] != "bat":
-					var gc := body_rect(g).get_center()
-					var ok := gc.distance_to(cc) <= LINK_RANGE
-					ci.draw_arc(gc * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.3), cell_px * 0.3)
-					if ok:
-						ci.draw_dashed_line(gc * cell_px, cc * cell_px, Color(0.5, 1.4, 0.9, 0.7), cell_px * 0.4, cell_px * 2.0)
+				if g["kind"] == "gen" or g["kind"] == "heat":
+					ci.draw_arc(body_rect(g).get_center() * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.3), cell_px * 0.3)
+		for g in devices:
+			if linked(d, g):
+				ci.draw_dashed_line(body_rect(g).get_center() * cell_px, cc * cell_px, Color(0.5, 1.4, 1.2, 0.75), cell_px * 0.4, cell_px * 2.0)

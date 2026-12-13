@@ -27,6 +27,24 @@ func reset() -> void:
 	day_hist = []
 
 
+const SAVE_KEYS := ["births", "rescued", "deaths", "mutation_log", "mutation_count", "gen_stats", "day_hist"]
+
+
+## セーブ・ロード
+func to_dict() -> Dictionary:
+	var d := {}
+	for k in SAVE_KEYS:
+		d[k] = get(k)
+	return d.duplicate(true)
+
+
+func from_dict(d: Dictionary) -> void:
+	reset()
+	for k in SAVE_KEYS:
+		if d.has(k):
+			set(k, (d[k] as Variant).duplicate(true) if d[k] is Array or d[k] is Dictionary else d[k])
+
+
 ## はじめから いる くらげ(1 代目)を 世代の記録に入れる
 ## 海から流れついた子(繁殖の救済)
 func add_rescued(c, day: int) -> void:

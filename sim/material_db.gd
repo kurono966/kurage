@@ -308,6 +308,9 @@ const DEFINITIONS: Array[Dictionary] = [
 		"toughness": 3.0, "break_to": "scrap",
 		"color_a": Color(0.42, 0.26, 0.24), "color_b": Color(0.36, 0.22, 0.2),
 		"conductivity": 0.9, "capacity": 1.5 },
+	{ "name": "relay", "label": "中継地点", "style": "metal", "conductive": true, "blast_resist": true,
+		"toughness": 3.0, "break_to": "scrap",
+		"color_a": Color(0.62, 0.66, 0.72), "color_b": Color(0.52, 0.56, 0.62) },
 	# 火の粉:山火事で 風に のって ふってくる、燃えている小さな かけら。軽い粉で ゆっくり落ちながら 熱を保ち(self_heat)、
 	# ふれた 木・落ち葉・乾いた水草に 燃えうつる(とても熱いので 1 つぶでも 木に火がつく)。数秒で 灰になる。水に ふれると じゅっと消えて 灰になる。
 	# 熱容量を 1 より小さくすると 熱の計算が ふきとぶ(伝わりやすさ × 0.25 × 4 / 熱容量 が 1 をこえると不安定)

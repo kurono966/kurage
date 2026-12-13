@@ -41,6 +41,8 @@ func _ready() -> void:
 	head.add_child(_title)
 	head.add_child(_button("×", func() -> void: visible = false))
 	_charge = _label("", 18, VOLT)
+	_charge.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_charge.custom_minimum_size = Vector2(330, 0)
 	vb.add_child(_charge)
 	_bar = ProgressBar.new()
 	_bar.custom_minimum_size = Vector2(0, 12)
@@ -55,6 +57,8 @@ func _ready() -> void:
 	_bar.add_theme_stylebox_override("fill", fg)
 	vb.add_child(_bar)
 	_total = _label("", 15, DIM)
+	_total.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_total.custom_minimum_size = Vector2(330, 0)
 	vb.add_child(_total)
 	var bat_box := VBoxContainer.new()
 	bat_box.add_theme_constant_override("separation", 8)
@@ -97,10 +101,13 @@ func _ready() -> void:
 
 
 func _mode(kind: String) -> void:
+	if not has_meta("kind") or get_meta("kind") != kind:
+		set_meta("kind", kind)
+		reset_size.call_deferred()
 	_bat_box.visible = kind == "bat"
 	_heat_box.visible = kind == "heat"
-	_bar.visible = kind != "gen"
-	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター" }[kind]
+	_bar.visible = kind != "gen" and kind != "relay"
+	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点" }[kind]
 
 
 ## 発電機:近くの蓄電池の数・その ⚡・発電した回数
@@ -112,18 +119,26 @@ func show_generator(bats: int, charge: float, cap: float, strikes: int) -> void:
 			("蓄電池を 近くに 置こう" if bats == 0 else "避雷針や発電機が 水にふれていると 電気がもれる")
 
 
+## 中継地点:あみの中の 装置の数(n: {gen, bat, heat, relay})と 蓄電池の ⚡ の合計
+func show_relay(n: Dictionary, charge: float) -> void:
+	_mode("relay")
+	_charge.text = "つながり:発電機 %d・蓄電池 %d・ヒーター %d・中継 %d" % [n["gen"], n["bat"], n["heat"], n["relay"]]
+	_total.text = "あみの中の 蓄電池の ⚡ %d" % roundi(charge)
+	_note.text = "まわり 80 セル以内の 装置や 中継地点と つながる。中継地点を ならべると 遠くの 発電機・蓄電池・ヒーターを 同じ 電気の あみに できる"
+
+
 ## ヒーター:on, level(名前), target, water_t, state(文), 使える ⚡, 使う ⚡/秒
 func show_heater(on: bool, level_name: String, target: float, water_t: float, state: String, charge: float, use: float) -> void:
 	_mode("heat")
-	_charge.text = "まわりの水温 %s    いま:%s" % ["--" if is_nan(water_t) else "%.1f℃" % water_t, state]
+	_charge.text = "まわりの水温 %s  いま:%s" % ["--" if is_nan(water_t) else "%.1f℃" % water_t, state]
 	_bar.max_value = 1000.0
 	_bar.value = minf(charge, 1000.0)
-	_total.text = "近くの蓄電池の ⚡ %d    使う電気 ⚡%.1f / 秒(温めている時だけ)" % [roundi(charge), use]
+	_total.text = "つながっている蓄電池の ⚡ %d    使う電気 ⚡%.1f / 秒(温めている時)" % [roundi(charge), use]
 	_power_btn.text = "● オン" if on else "○ オフ"
 	_level_btn.text = "強さ:%s" % level_name
 	_target_label.text = "%d℃" % roundi(target)
-	_note.text = "まわりの水が 設定水温に なると 休む(電気を使わない)。近く(60 セル以内)の蓄電池の電気で動く" if charge >= 1.0 \
-			else "近く(60 セル以内)の蓄電池に ⚡ が ない。発電機と蓄電池を そばに置こう"
+	_note.text = "まわりの水が 設定水温に なると 休む(電気を使わない)。つながっている蓄電池(60 セル以内か 中継地点ごし)の電気で動く" if charge >= 1.0 \
+			else "つながっている蓄電池に ⚡ が ない。蓄電池を 60 セル以内に置くか、中継地点で つなごう"
 
 
 ## 中身を書きかえる。charge/cap:この蓄電池、total/total_cap:ぜんぶの蓄電池、gens:この蓄電池に 電気が届く 発電機の数、ink_room:インクの空き
@@ -137,7 +152,7 @@ func show_state(charge: float, cap: float, total: float, total_cap: float, gens:
 		var need: float = COMMANDS[k][0]
 		_buttons[k].disabled = charge < 1.0 or ink_room < 1.0 or (need > 0.0 and charge < need)
 	if gens == 0:
-		_note.text = "近く(60 セル以内)に 発電機(避雷針つき)を置くと、かみなりの電気を ここに ためられる"
+		_note.text = "近く(60 セル以内)に 発電機(避雷針つき)を置くか、中継地点で つなぐと、かみなりの電気を ここに ためられる"
 	elif ink_room < 1.0:
 		_note.text = "インクが いっぱい"
 	else:

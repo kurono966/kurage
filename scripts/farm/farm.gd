@@ -18,6 +18,7 @@ const EcosystemScript := preload("res://scripts/farm/ecosystem.gd")
 const PopulationScript := preload("res://scripts/farm/population.gd")
 const CurrentViewScript := preload("res://scripts/farm/current_view.gd")
 const PowerScript := preload("res://scripts/farm/power.gd")
+const FarmSave := preload("res://scripts/farm/farm_save.gd")
 const RescueScript := preload("res://scripts/farm/rescue.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
@@ -51,7 +52,7 @@ const MATERIALS := [
 	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
 	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 	# 装置は 1 台の値段(セルごとではない)
-	["generator", 500.0], ["battery", 100.0], ["heater", 200.0],
+	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
@@ -64,7 +65,7 @@ const CATEGORIES := [
 	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
 	{ "label": "火", "items": ["fire", "oil"] },
 	# 装置:かみなり発電。発電機(避雷針つき)が かみなりを受けて ⚡ を 蓄電池に ためる。蓄電池をクリックして インクに変える
-	{ "label": "装置", "items": ["generator", "battery", "heater"] },
+	{ "label": "装置", "items": ["generator", "battery", "heater", "relay"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
@@ -406,8 +407,23 @@ func _ready() -> void:
 	hud.new_tank_requested.connect(func(s: int) -> void:
 		sfx.play("click")
 		_new_game(s))
-	hud.title_requested.connect(func() -> void: get_tree().change_scene_to_file("res://scenes/title.tscn"))
+	hud.title_requested.connect(func() -> void:
+		# タイトルへ もどる前に オートセーブ(書きおわってから もどる)
+		if not over and FarmSave.path_of("auto") != "":
+			save_game("auto", true, func() -> void: get_tree().change_scene_to_file("res://scenes/title.tscn"))
+		else:
+			get_tree().change_scene_to_file("res://scenes/title.tscn"))
+	hud.save_requested.connect(func(slot: String) -> void:
+		sfx.play("click")
+		save_game(slot))
+	hud.load_requested.connect(func(slot: String) -> void:
+		sfx.play("click")
+		load_game(slot))
+	var start_slot := FarmSave.load_on_start
+	FarmSave.load_on_start = ""
 	_new_game()
+	if start_slot != "":
+		load_game(start_slot)
 
 
 # ---------------- 進行 ----------------
@@ -618,6 +634,7 @@ func _update_day(dt: float) -> void:
 		event_left = 0.0
 		hud.banner("%d日目" % day, "くらげ %d匹" % pop, Color(1.05, 0.62, 0.92), 2.0)
 		sfx.play("day")
+		save_game("auto", true)
 
 
 func _pick_event() -> String:
@@ -910,6 +927,12 @@ func _strike(x: float) -> void:
 		if by >= 0:
 			hit = Vector2(x, by * FallingSandSim.OCC_BLOCK)
 		var rod: Variant = _find_rod(occ, hit)
+		# 発電機の 避雷針に まっすぐ 落ちた時も 避雷針に 落ちた あつかい(それより高い金属が ないので 上では 見つからない)
+		if rod == null:
+			for d in power.devices:
+				if d["kind"] == "gen" and PowerScript.rod_rect(d).grow(2.0).has_point(hit + Vector2(0, 2)):
+					rod = occ.block_of(hit + Vector2(0, 1))
+					break
 		if rod != null:
 			var rb: Vector2i = rod
 			x = OccMap.center_of(rb).x
@@ -1028,7 +1051,7 @@ func _on_power_strike(res: Dictionary, x: float, hit: Vector2) -> void:
 	if res["stored"] > 0.0:
 		popup("発電! ⚡+%d" % roundi(res["stored"]), at, Color(0.7, 1.6, 0.9))
 	elif power.batteries_near(gen).is_empty():
-		popup("発電したけど 近くに蓄電池がない!(%d セル以内に置こう)" % roundi(PowerScript.LINK_RANGE), at, Color(1.5, 1.1, 0.6))
+		popup("発電したけど 蓄電池に つながっていない!(%d セル以内に置くか、中継地点で つなごう)" % roundi(PowerScript.LINK_RANGE), at, Color(1.5, 1.1, 0.6))
 	else:
 		popup("蓄電池が いっぱい", at, Color(1.5, 1.1, 0.6))
 
@@ -1062,6 +1085,15 @@ func _refresh_power_panel() -> void:
 	if _power_bat.is_empty():
 		return
 	match _power_bat["kind"]:
+		"relay":
+			var n: Dictionary = power.net_counts(_power_bat)
+			var all: Array = power.network(_power_bat)
+			var ch := 0.0
+			for d in all:
+				if d["kind"] == "bat":
+					ch += d["charge"]
+			hud.power_panel.show_relay(n, ch)
+			return
 		"gen":
 			var bats: Array = power.batteries_near(_power_bat)
 			hud.power_panel.show_generator(bats.size(), power.charge_near(_power_bat), PowerScript.BAT_CAP * bats.size(), int(_power_bat.get("strikes", 0)))
@@ -1408,6 +1440,149 @@ func _game_over() -> void:
 		cfg.set_value("farm", "pop", best_pop)
 		cfg.save(SAVE_PATH)
 	hud.show_over(day, max_pop, born_count, best_days, best_pop, record, _dev_used)
+
+
+# ---------------- セーブ・ロード ----------------
+
+## 牧場の 変数で そのまま 保存する物
+const SAVE_KEYS := ["day", "day_t", "ink", "_peak_pop", "tank_seed", "theme_name", "_base_ambient", "water_top",
+	"tank_l", "tank_r", "tank_top", "floor_y", "max_pop", "born_count", "tent_record", "event_id", "event_active",
+	"event_left", "event_len", "_event_timer", "_volcano_x", "_gale_dir", "_fire_side", "_crabs_dropped", "_last_event",
+	"_ambient_target", "_sun_target", "_dev_used", "_food_t", "_wind_time"]
+var _saving: bool = false
+
+
+## セーブ:世界の セルを 読んでから(1〜2 フレーム後)ファイルに書く。quiet:オートセーブ(小さく 知らせる)。done:書きおわったら 呼ぶ
+func save_game(slot: String, quiet: bool = false, done: Callable = Callable()) -> void:
+	if over or _saving or FarmSave.path_of(slot) == "":
+		if done.is_valid():
+			done.call()
+		return
+	_saving = true
+	sim.request_cells(_on_cells_for_save.bind(slot, quiet, done))
+
+
+func _on_cells_for_save(cells: PackedByteArray, slot: String, quiet: bool, done: Callable) -> void:
+	_saving = false
+	var f := {}
+	for k in SAVE_KEYS:
+		f[k] = get(k)
+	f["_air_stones"] = Array(_air_stones)
+	f["breeze_seed"] = _breeze_noise.seed
+	f["ambient"] = sim.ambient_temp
+	f["sun"] = sim.sun_power
+	var mats := []
+	for d in MaterialDB.all():
+		mats.append(d["name"])
+	var alive := creatures.creatures.filter(func(c: Creature) -> bool: return not c.dead)
+	var body := {
+		"w": sim.width, "h": sim.height, "cells": cells, "mats": mats, "farm": f,
+		"creatures": alive.map(func(c: Creature) -> Dictionary: return c.save_state()),
+		"crabs": FarmSave.plain(crabs.crabs), "sharks": FarmSave.plain(sharks.sharks),
+		"power": FarmSave.plain(power.devices),
+		"eco": { "nutrient": eco.nutrient, "microbes": eco.microbes, "oxygen": eco.oxygen, "history": eco.history.duplicate(true) },
+		"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v,
+	}
+	var header := { "time": Time.get_unix_time_from_system(), "day": day, "pop": alive.size(), "theme": theme_name, "seed": tank_seed }
+	var ok := FarmSave.write(slot, header, body)
+	if ok:
+		if quiet:
+			popup("オートセーブ", Vector2((tank_l + tank_r) / 2.0, tank_top - 6.0), Color(0.7, 0.9, 1.2, 0.8))
+		else:
+			hud.banner("セーブした", "%s(%d日目・くらげ %d匹)" % [FarmSave.slot_name(slot), day, alive.size()], Color(0.7, 1.3, 1.0), 1.6)
+			sfx.play("ready", 1.2, -4.0)
+	elif not quiet:
+		hud.banner("セーブできなかった", "", Color(1.5, 0.6, 0.5), 2.0)
+	if done.is_valid():
+		done.call()
+
+
+## ロード:ファイルから 牧場を もどす。いったん 新しい水そうを 作ってから、世界の セルと 状態を 上書きする
+func load_game(slot: String) -> bool:
+	var b := FarmSave.read_body(slot)
+	if b.is_empty() or int(b.get("w", 0)) != sim.width or int(b.get("h", 0)) != sim.height or not b.has("farm"):
+		hud.banner("ロードできなかった", "%s が 読めない" % FarmSave.slot_name(slot), Color(1.5, 0.6, 0.5), 2.0)
+		return false
+	var f: Dictionary = b["farm"]
+	_new_game(int(f.get("tank_seed", 0)))
+	hud.close_dialog()
+	_set_paused(false)
+	creatures.clear()
+	crabs.clear()
+	sharks.clear()
+	power.reset()
+	population.reset()
+	rescue.reset()
+	if not sim.load_cells(_remap_cells(b["cells"], b.get("mats", []))):
+		hud.banner("ロードできなかった", "世界の大きさが ちがう", Color(1.5, 0.6, 0.5), 2.0)
+		return false
+	for k in SAVE_KEYS:
+		if f.has(k):
+			set(k, f[k])
+	_air_stones.assign(f.get("_air_stones", []))
+	_breeze_noise.seed = int(f.get("breeze_seed", _breeze_noise.seed))
+	sim.ambient_temp = float(f.get("ambient", _base_ambient))
+	sim.sun_power = float(f.get("sun", 0.0))
+	if event_active and not EVENTS.has(event_id):
+		event_active = false
+		event_id = ""
+	for d in b.get("creatures", []):
+		var now: Dictionary = d.get("now", {})
+		var c := creatures.spawn(now.get("pos", Vector2((tank_l + tank_r) / 2.0, water_top + 20.0)), bool(d.get("baby", false)))
+		if c == null:
+			break
+		c.load_state(d)
+		c.emote = ""
+		c.emote_t = 0.0
+	crabs.crabs.assign(b.get("crabs", []))
+	for c in crabs.crabs:
+		c["qid"] = crabs._next_key()
+	sharks.sharks.assign(b.get("sharks", []))
+	for s in sharks.sharks:
+		s["qid"] = sharks._next_key()
+	power.devices.assign(b.get("power", []))
+	# 粗い地図が ロードした世界に かわるまで こわれたか 見ない(古い地図で こわれた あつかいに しない)
+	for d in power.devices:
+		d["t"] = 0.0
+	var e: Dictionary = b.get("eco", {})
+	eco.nutrient = float(e.get("nutrient", eco.nutrient))
+	eco.microbes = float(e.get("microbes", eco.microbes))
+	eco.oxygen = float(e.get("oxygen", eco.oxygen))
+	eco.history = (e.get("history", {}) as Dictionary).duplicate(true)
+	population.from_dict(b.get("pop", {}))
+	rescue.from_dict(b.get("rescue", {}))
+	var cv: PackedFloat32Array = b.get("current", PackedFloat32Array())
+	if cv.size() == current.v.size():
+		current.v = cv
+	material_name = "food"
+	_set_tool(Tool.MATERIAL)
+	hud.select_material(material_name)
+	hud.banner("ロードした", "%s ・ %d日目 ・ %s" % [FarmSave.slot_name(slot), day, theme_name], Color(0.7, 1.3, 1.0), 2.0)
+	return true
+
+
+## 物質の 並びが セーブの時と ちがえば、セルの 物質の番号を 名前で 付けかえる(なくなった物質は 空気)
+func _remap_cells(cells: PackedByteArray, names: Array) -> PackedByteArray:
+	var all := MaterialDB.all()
+	var same := names.size() == all.size()
+	if same:
+		for i in names.size():
+			if names[i] != all[i]["name"]:
+				same = false
+				break
+	if same or names.is_empty():
+		return cells
+	var map := PackedInt32Array()
+	map.resize(256)
+	for i in 256:
+		map[i] = i if i < all.size() else 0
+	for i in names.size():
+		map[i] = maxi(MaterialDB.id_of(names[i]), 0)
+	var a := cells.to_int32_array()
+	for i in range(0, a.size(), 2):
+		var x := a[i]
+		a[i] = (x & ~0xFF) | map[x & 0xFF]
+	return a.to_byte_array()
 
 
 # ---------------- 開発者モード ----------------
