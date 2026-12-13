@@ -117,6 +117,10 @@ var _breed_t: float = 0.0
 var _doom: float = 0.0
 var _food_target: Variant = null
 var _food_search_t: float = 0.0
+var _seek_pw: float = 1.0       # このひと かきの 強さの倍率(エサへ 向かう時)
+## つまみ食い:おなかが これより 空いていれば、SNACK_RANGE セル以内の エサを 食べに行く
+const SNACK_BELOW := 0.9
+const SNACK_RANGE := 45.0
 var _hungry_say_t: float = 0.0
 
 # 個体差
@@ -1223,17 +1227,42 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 				var tf := friend.pos - pos
 				if tf.length() > 18.0:
 					dir = tf.normalized() * 1.2 + dir * 0.5
-			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)
-			if food < (0.85 if personality == Trait.GLUTTON else 0.65) + (float(traits["appetite"]) - 1.0) * Genetics.APPETITE_SEEK:
+			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)。
+			# 少し空いているだけでも、近く(SNACK_RANGE)に エサが あれば つまみに行く
+			var seek_at := (0.85 if personality == Trait.GLUTTON else 0.65) + (float(traits["appetite"]) - 1.0) * Genetics.APPETITE_SEEK
+			var hungry := food < seek_at
+			var snack := not hungry and food < SNACK_BELOW
+			if hungry or snack:
 				_food_search_t -= _action_t
+				# いまの目あての エサが なくなったら すぐ 探しなおす
+				if _food_target != null and not world.food_at(_food_target):
+					_food_target = null
+					_food_search_t = 0.0
 				if _food_search_t <= 0.0:
-					_food_search_t = 1.5 / clampf(float(traits["appetite"]), 0.6, 1.6)
-					_food_target = world.nearest_food(pos)
+					_food_search_t = (1.0 if hungry else 2.5) / clampf(float(traits["appetite"]), 0.6, 1.6)
+					var found: Variant = world.nearest_food(pos, half_size.length() + 4.0, INF if hungry else SNACK_RANGE)
+					# 目あてが まだ あって、新しいほうが そんなに近くなければ 目あてを 変えない(あっちこっち しないように)
+					if found != null and (_food_target == null
+							or (found as Vector2).distance_to(pos) < (_food_target as Vector2).distance_to(pos) * 0.75):
+						_food_target = found
+					elif found == null:
+						_food_target = null
 				if _food_target != null:
 					var tf: Vector2 = (_food_target as Vector2) - pos
-					if tf.length() > 1.0:
-						dir = tf.normalized() * 1.5 + dir * 0.4
-						_action_t *= 0.7
+					var dist := tf.length()
+					if dist > 1.0:
+						# ほぼ まっすぐ エサへ。ひと かきの間を みじかく(はらぺこほど せかせか)
+						dir = tf.normalized() * 2.5 + dir * 0.25
+						_action_t = _rng.randf_range(0.4, 0.6) * sqrt(_act_mult()) * (0.8 if food < 0.25 else 1.0)
+						_seek_pw = 1.25 if food < 0.25 else 1.1
+						# エサの すぐそばでは 行きすぎないよう やさしく
+						if dist < half_size.x + 4.0:
+							_seek_pw = 0.45
+							_action_t *= 1.4
+					if emote_t <= 0.0 and hungry and food < 0.3 and _rng.randf() < 0.15:
+						say("ごはん!", 0.9)
+			else:
+				_food_target = null
 			# 暑い:まわりの水温をくらべて、涼しいほうへ(とても暑いと ごはんより優先)
 			var cool := _cool_dir(world)
 			if cool != Vector2.ZERO:
@@ -1245,7 +1274,8 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 					dir = tf.normalized() * 2.0 + dir * 0.2
 					_action_t *= 0.5
 			dir = _drunk_dir(dir.normalized())
-			var pw := swim_power * (1.0 if hydration > 0.3 else 0.6) * (0.6 if hangover_t > 0.0 else 1.0) * (0.8 if is_old() else 1.0)
+			var pw := swim_power * _seek_pw * (1.0 if hydration > 0.3 else 0.6)
+			_seek_pw = 1.0 * (0.6 if hangover_t > 0.0 else 1.0) * (0.8 if is_old() else 1.0)
 			# よっぱらいは せかせか ふらふら
 			if drunk > 0.25:
 				_action_t *= 1.0 - minf(drunk, 1.0) * 0.4

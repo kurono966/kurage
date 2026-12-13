@@ -273,14 +273,17 @@ func external_force(c: Creature) -> Vector2:
 
 
 ## いちばん近いエサの場所(水の中を通って行ける所だけ)。見つからなければ null
-func nearest_food(cell: Vector2) -> Variant:
+## 水の中を たどって いちばん近い エサの場所(セル座標)。見つからなければ null。
+## own_r:自分の体の はんい(この中は 固体でも 通れる。くらげの体は 粗い地図では 固体なので、そうしないと 自分の体に とじこめられる)
+## max_d:これより遠い(まっすぐの距離)ブロックは 見ない(つまみ食い用)
+func nearest_food(cell: Vector2, own_r: float = 12.0, max_d: float = INF) -> Variant:
 	if occ == null:
 		return null
 	var start := occ.block_of(cell)
 	var seen := {start: true}
 	var queue: Array[Vector2i] = [start]
 	var head := 0
-	while head < queue.size() and head < 4000:
+	while head < queue.size() and head < 6000:
 		var b := queue[head]
 		head += 1
 		var v := occ.raw(b)
@@ -288,14 +291,25 @@ func nearest_food(cell: Vector2) -> Variant:
 			return OccMap.center_of(b)
 		for o in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
 			var n: Vector2i = b + o
-			if seen.has(n):
+			if seen.has(n) or n.x < 0 or n.y < 0 or n.x >= occ.size.x or n.y >= occ.size.y:
+				continue
+			var d := OccMap.center_of(n).distance_to(cell)
+			if d > max_d:
 				continue
 			var nv := occ.raw(n)
-			if OccMap.hard(nv) + OccMap.solid(nv) >= 10 or (OccMap.liquid(nv) < 4 and not OccMap.food(nv)):
+			var own := d <= own_r
+			if not OccMap.food(nv) and not own and (OccMap.hard(nv) + OccMap.solid(nv) >= 10 or OccMap.liquid(nv) < 4):
+				continue
+			if own and OccMap.hard(nv) >= 10:
 				continue
 			seen[n] = true
 			queue.append(n)
 	return null
+
+
+## 場所 p(セル)の ブロックに まだ エサが あるか
+func food_at(p: Vector2) -> bool:
+	return occ != null and OccMap.food(occ.raw(occ.block_of(p)))
 
 
 ## いちばん近い液体の場所(セル座標)。見つからなければ null
