@@ -3,20 +3,33 @@ extends Node2D
 ## くらげ牧場。水そうで くらげちゃんを育てて増やす。
 ##   - くらげはおなかが空くとエサを食べ、赤ちゃんは育ち、しあわせなおとなは赤ちゃんを産む
 ##   - しあわせなくらげが多いほどインクが増える。インクで物質(エサ・水・屋根の材料など)を置ける
-##   - 毎日、天気や事件(熱波・寒波・かみなり・砂あらし・水もれ・噴火)が予報のあとにやってくる。
+##   - いつも風がふいていて、向きと強さが少しずつ変わる(砂・水面・空中の物・陸のくらげが流される)
+##   - 毎日、天気や事件(熱波・寒波・かみなり・砂あらし・水もれ・噴火・強風・地震・大雨・にわかサメ)が予報のあとにやってくる。
 ##     インクの限られた物質で環境を整えて、くらげを守る
 ##   - くらげがみんな おほしさまになったら おしまい。何日つづいたか、何匹まで増えたかが記録になる
+##   - 水そうの中身(水の深さ・砂の地形・岩・石)はシード値から作る(TankGen)。同じシードなら同じ水そうになる
 
 const Shockwave := preload("res://scripts/shockwave.gd")
 const BrushCursor := preload("res://scripts/brush_cursor.gd")
+const TankGen := preload("res://scripts/farm/tank_gen.gd")
+const SharksScript := preload("res://scripts/creatures/sharks.gd")
+const CrabsScript := preload("res://scripts/creatures/crabs.gd")
+const EcosystemScript := preload("res://scripts/farm/ecosystem.gd")
+const PopulationScript := preload("res://scripts/farm/population.gd")
+const CurrentViewScript := preload("res://scripts/farm/current_view.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
-## 世界の広さ(セル)。画面(480×270)より広く、カメラで拡大縮小・移動して見る
-const WORLD := Vector2i(768, 432)
+## 世界の広さ(セル)。画面(480×270)より広く、カメラで拡大縮小・移動して見る。
+## 横に長い(水そうの外にも壊れない床が両はしの近くまで続く)。くらげの体のドットは横 4096・縦 1024 セルまで
+const WORLD := Vector2i(2304, 432)
+## 壊れない床を世界の両はしから何セル手前で止めるか(その先は奈落)
+const FLOOR_MARGIN := 6.0
 ## 水そうの大きさ(セル)と、床の下に残す奈落の高さ
 const TANK_W := 384.0
 const TANK_H := 157.0
 const ABYSS_BELOW := 24.0
+## 壊れない床の厚み(セル)。上の 4 行が水そうの底、残りは その下へ のびる(すり抜け防止)
+const FLOOR_THICK := 12.0
 ## カメラ:拡大の上限、ホイール1回の倍率、キーでの移動の速さ(画面ピクセル/秒)、上の帯の高さ
 const ZOOM_MAX := 3.0
 const ZOOM_STEP := 1.15
@@ -26,23 +39,47 @@ const HUD_HEIGHT := 104.0
 const LIGHTNING_RADIUS := 4.5
 const LIGHTNING_DEPTH := 10.0
 const LIGHTNING_DAMAGE := 600
+## 避雷針:まわりより高く突き出た金属は、先端から 45° の円すいの中に落ちるかみなりを引き寄せる(左右は最大この距離まで)
+const ROD_REACH := 80.0
 
-enum Tool { MATERIAL, ERASE, GRAB }
+enum Tool { MATERIAL, ERASE, GRAB, INSPECT, CURRENT }
 
 ## [物質名, 1セルあたりのインク]
 const MATERIALS := [
-	["food", 0.6], ["water", 0.8], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
-	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0],
+	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
+	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 ]
-const ERASE_COST := 0.3
+## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
+const CATEGORIES := [
+	{ "label": "エサ", "items": ["food", "daphnia"] },
+	{ "label": "液体", "items": ["water", "alcohol", "lava"] },
+	# 粉体:落ちて積もる物(砂・石つぶ・落ち葉)。固体:その場から動かない物
+	{ "label": "粉体", "items": ["sand", "stone", "leaf"] },
+	{ "label": "固体", "items": ["wood", "bedrock", "ice", "metal", "glass"] },
+	{ "label": "植物", "items": ["plant", "plankton"] },
+	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
+	{ "label": "火", "items": ["fire", "oil"] },
+]
+## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
+## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
+const ERASE_REFUND := 0.2
+## 水流ツール:押している間のインク(毎秒)・流れの速さの上限(セル/秒)・届く半径
+const CURRENT_INK := 3.0
+const CURRENT_MAX := 45.0
+const CURRENT_RADIUS := 14.0
 const INK_LOCK_TIME := 1.0     # インクが 0 になったら、この秒数は置くのも消すのもできない
 ## 置く音の高さ(物質ごと)
-const PLACE_PITCH := { "food": 1.3, "water": 0.85, "sand": 1.0, "wood": 0.9, "stone": 0.7,
-		"ice": 1.5, "metal": 1.8, "glass": 1.65, "lava": 0.6 }
+const PLACE_PITCH := { "food": 1.3, "plankton": 1.5, "water": 0.85, "alcohol": 1.1, "leaf": 1.4, "plant": 1.25, "sand": 1.0, "wood": 0.9, "stone": 0.7,
+		"ice": 1.5, "metal": 1.8, "glass": 1.65, "lava": 0.6, "bedrock": 0.55, "fire": 0.75, "oil": 0.8 }
 ## ふきだし → 効果音
 const EMOTE_SFX := { "もぐもぐ": "eat", "ビリビリ": "zap", "あちち": "ouch", "!!": "ouch", "❄": "freeze",
-		"きゅう…": "faint", "むぎゅ": "squish", "…はっ": "ready", "ぷはっ": "ready" }
+		"きゅう…": "faint", "むぎゅ": "squish", "…はっ": "ready", "ぷはっ": "ready",
+		"すき〜♡": "ready", "ハート キャッチ♡": "grow" }
 const INK_MAX := 2500.0
+## くらげが はじめて INK_GROW_FROM 匹以上になるたびに(これまでの最多を こえるたびに)インクの最大値が ふえる。
+## 減っても もどらない(このゲームの間)
+const INK_GROW_FROM := 6
+const INK_GROW := 100.0
 const INK_START := 1200.0
 const INK_BASE := 5.0          # 毎秒(くらげがいなくても少しずつ増える)
 const INK_PER_HAPPY := 4.0     # しあわせなくらげ1匹につき毎秒
@@ -54,13 +91,32 @@ const FOOD_INTERVAL := 14.0    # 自然に流れてくるエサの間隔(これ�
 
 ## 出来事 [名前, 予報の説明, 色, 何日目から]
 const EVENTS := {
-	"heat": ["あつい日", "水がだんだん温まる。氷で冷やそう", Color(1.6, 0.7, 0.3), 2],
+	"heat": ["あつい日", "日ざしで水面が熱くなる(底は涼しい)。屋根で日かげを作る・水流で底の冷たい水をかき混ぜる・氷で冷やす。ガラスの屋根は温室になって逆効果", Color(1.6, 0.7, 0.3), 2],
 	"cold": ["さむい日", "水面から凍っていく。溶岩で温めよう", Color(0.6, 0.9, 1.6), 2],
 	"sand": ["砂あらし", "空から砂と石がふってくる。屋根をつくろう", Color(1.4, 1.1, 0.6), 2],
-	"thunder": ["かみなり", "水に落ちるとしびれる。屋根で受けよう(木は燃え、金属は電気を通す)", Color(1.2, 1.3, 2.0), 3],
+	"thunder": ["かみなり", "水に落ちるとしびれる。屋根で受けるか、床につないだ金属の柱(避雷針)を水にふれないように高く立てよう", Color(1.2, 1.3, 2.0), 3],
 	"leak": ["水もれ", "水そうに穴があく。ふさごう", Color(0.5, 0.8, 1.6), 3],
 	"volcano": ["噴火", "空から溶岩がふってくる。受け止めてそらそう", Color(1.8, 0.5, 0.2), 4],
+	"gale": ["強風", "強い風で砂や水が飛ばされ、陸のくらげは吹き飛ぶ。かべで風よけをつくろう。落ち葉も舞いこむ(水に落ちると、やがてエサになる)", Color(0.75, 1.5, 1.2), 3],
+	"rain": ["大雨", "空から雨がふって水がふえる。あふれると くらげが外へ流されるかも。屋根でふせぐか、水を消してへらそう", Color(0.55, 0.75, 1.5), 2],
+	"shark": ["にわかサメ", "空からサメがふってくる! くらげを食べてしまう。屋根で受けるか、つかんで水から出そう(溶岩や電気も苦手)", Color(0.7, 0.85, 1.4), 3],
+	"bomb": ["爆弾低気圧", "空から爆弾がふってくる! 何かに当たると、少しして爆発する(水の中では ゆっくり しずむ)。屋根で受け止めよう(屋根は こわれる)。くらげは水草に隠れると やりすごせる", Color(1.7, 0.8, 0.5), 4],
+	"crab": ["蟹曜日", "空からカニが ふってくる! カニは そのまま水そうに住みつき、底に落ちたエサやプランクトンを横取りして食べる。数が多すぎたら つかんで外へ出そう(溶岩に落ちると ゆであがる)", Color(1.6, 0.6, 0.45), 2],
+	"wildfire": ["山火事", "風に のって 火の粉が とんでくる! 木の屋根・落ち葉・乾いた水草・油に燃えうつり、煙が水面を おおうと 水に酸素が とけにくくなる。金属・ガラス・石の屋根で受けるか、水をかけて消そう(火は 消すツールでも消せる)", Color(1.8, 0.7, 0.3), 3],
+	"quake": ["地震", "大きくゆれて、置いた物にひびが入る(金属はじょうぶ)。水そうにも穴があくかも", Color(1.5, 1.05, 0.7), 3],
 }
+
+## 地震の地面の横ゆれの強さ(重力に対する比。本震で これくらい)
+const QUAKE_ACCEL := 0.12
+## 重力(1 セル = 1 cm として cm/秒²)と、水のゆれの減衰の大きさ(水は小さい)
+const GRAVITY_CM := 980.0
+const SLOSH_DAMPING := 0.05
+
+## ふだんの風の強さの上限(sim.wind。1 で軽い物がほぼ毎ステップ流される)
+const BREEZE_MAX := 0.22
+## 風の向きが変わる速さ・強さがゆらぐ速さ
+const BREEZE_TURN := 0.012
+const BREEZE_GUST := 0.2
 
 @onready var display: TextureRect = $Display
 @onready var popups: Node2D = $Popups
@@ -69,11 +125,36 @@ const EVENTS := {
 
 var sim: FallingSandSim
 var creatures: CreatureWorld
+var sharks: Node2D   # sharks.gd(にわかサメ)
+var crabs: Node2D    # crabs.gd(蟹曜日。住みつく)
+## 水流の場と、それを見せる表示(current_view.gd)
+var current: CurrentField
+var current_view: Node2D
+## 水流ツール:ドラッグの向き(なめらかにしたもの)と、前のフレームのマウスの位置
+var _current_dir: Vector2 = Vector2.ZERO
+var _current_prev: Variant = null
+## ステータスを出している生き物(Creature か サメの Dictionary。なければ null)と、カメラで追いかけるか
+var _selected: Variant = null
+## 開発者モード(F1)をこの回で使ったか(使ったら記録を残さない)
+var _dev_used: bool = false
+var _follow: bool = false
 var rng := RandomNumberGenerator.new()
 var tool: int = Tool.MATERIAL
 var material_name: String = "food"
 var ink: float = INK_START
+## このゲームで いちばん多かった くらげの数(インクの最大値に使う)
+var _peak_pop: int = 0
 
+## いまの水そうのシード値
+var tank_seed: int = 0
+## 水そうのテーマの名前(森の池など)と、そのテーマの気温(事件のないときの気温)
+var theme_name: String = ""
+var _base_ambient: float = 20.0
+## エアストーンの位置(泡の柱で上向きの水流を起こす)
+var _air_stones: Array[Vector2] = []
+var _air_check_t: float = 0.0
+## エアストーンの泡の柱の水流の速さ
+const AIR_LIFT := 16.0
 var day: int = 1
 var day_t: float = 0.0
 var event_id: String = ""        # 今日の出来事(予報が出てから終わるまで)
@@ -91,33 +172,89 @@ var floor_y: float
 
 var max_pop: int = 0
 var born_count: int = 0
+## この回で いちばん長い触手(赤ちゃんが こえると「新記録」)と、これまでの最長(セーブ)
+var tent_record: float = 0.0
+var _tent_best_ever: float = 0.0
 
 var _fx: Node2D
 var _strikes: Array[Dictionary] = []   # かみなりの予告 {x, t}
+## 爆弾低気圧:落ちてくる爆弾 {pos, vel, landed(当たって火がついた), fuse(のこり秒), wet(水に入ってからの のこり秒。-1 = まだ)}
+var _bombs: Array[Dictionary] = []
+var _crabs_dropped: int = 0
+var _floor_key: int = 1000000   # sim.request_floor の番号(爆弾ごと)     # 今回の蟹曜日で降ってきたカニの数
+const BOMB_GRAVITY := 70.0     # セル/秒²
+const BOMB_SINK := 9.0         # 水の中で しずむ速さ(セル/秒)
+const BOMB_FUSE := 1.3         # 当たってから爆発までの秒数
+const BOMB_WET_FUSE := 3.0     # 水に入ってから(底に着かなくても)爆発までの秒数
+const BOMB_MAX := 6
 var _event_timer: float = 0.0
 var _volcano_x: float = 0.0
 var _food_t: float = 3.0
+## プランクトン・ミジンコが自然に湧く(水そうの中の数が上限より少ないとき)
+## 生態系(マリンスノーを まん中にした 食べものの めぐり。ecosystem.gd)
+var eco = EcosystemScript.new()
+## くらげ 集団の記録(世代・突然変異・日ごとの形質。進化の表示 G キー)
+var population = PopulationScript.new()
 var _last_event: String = ""
 var _paused: bool = false
 var _painting: bool = false
 var _erasing: bool = false
 var _shape_anchor: Variant = null
+## インクが足りるか試し置きで調べている図形(Shift/Ctrl の直線・矩形)。stamp_tested で答えが届いたら置く
+var _shape_test: Dictionary = {}
 var _shape_rect: bool = false
 var _shape_erase: bool = false
+## マウスの下の物質(sim.cell_inspected で毎フレーム届く)
+var _cursor_mat: int = 0
+## 消すツールの右クリックで覚えた物質(-1 = 何でも消す)。右ボタンを押している間だけ使う
+var _only_mat: int = -1
+var _shape_only: int = -1
 var _paint_cost: float = 0.0
 var _ink_warn: float = 0.0
 var _shake: float = 0.0
 var _ambient_target: float = 20.0
+## 日ざしの強さの目標(あつい日だけ。sim.sun_power を ゆっくり近づける)
+var _sun_target: float = 0.0
+var _leaf_t: float = 0.0
+## 水面と底の水温(あつい日に表示する)
+var _surf_t: float = 20.0
+var _deep_t: float = 20.0
+var _water_t_timer: float = 0.0
 var _ink_lock: float = 0.0
 var sfx: Sfx
 var cam: Camera2D
+# 風:ふだんのそよ風(少しずつ変わる)+ 出来事で足す分
+var _breeze_noise := FastNoiseLite.new()
+var _wind_time: float = 0.0
+var breeze: Vector2 = Vector2.ZERO
+var _wind_extra: Vector2 = Vector2.ZERO
+## 水のゆれ(スロッシング):水そうの水がいちばん揺れやすい形(片側が上がると反対側が下がる)の傾き。
+## 地震の地面の加速度で ゆすられる減衰振動として計算し、sim.slosh で液体に横向きの力としてかける
+var _slosh: float = 0.0
+var _slosh_v: float = 0.0
+var _quake_phase: float = 0.0
+var _ground_accel: float = 0.0       # 地面の横向きの加速度(重力に対する比)
+var _streaks: Array[Vector3] = []   # 風の流れを見せる すじ (x, y, 長さの割合)
+# 強風・地震
+var _gale_dir: float = 1.0
+var _quake_amp: float = 0.0
+var _quake_burst: float = 0.0
+var _quake_gap: float = 2.0
+var _quake_hit_t: float = 0.0
+var _quake_jolt_t: float = 0.0
+var _quake_sound_t: float = 0.0
+var _quake_cracked: bool = false
 var _pan_anchor: Variant = null   # 中ボタンでつかんだ世界の位置
+var _mid_grab: bool = false       # 中ボタンで生き物をつかんでいる
+## スポイト:この物質の上で右クリックしたら、置ける物質のうち これをえらぶ(ぬれた落ち葉 → 落ち葉 など)
+const SPOIT_ALIAS := { "wet_leaf": "leaf" }
 
 
 func _ready() -> void:
 	rng.randomize()
 	sfx = Sfx.new()
 	add_child(sfx)
+	hud.sfx = sfx
 	sim = SimView.create(self, display, WORLD)
 	cam = Camera2D.new()
 	add_child(cam)
@@ -126,6 +263,7 @@ func _ready() -> void:
 	sim.brush_material = MaterialDB.id_of(material_name)
 	sim.brush_radius = 3.0
 	sim.brush_counted.connect(_on_brush_counted)
+	sim.stamp_tested.connect(_on_shape_tested)
 	sim.void_edges = true
 
 	creatures = CreatureWorld.new()
@@ -135,7 +273,12 @@ func _ready() -> void:
 	creatures.born.connect(func(c: Creature) -> void:
 		born_count += 1
 		sfx.play("born", 1.0, 0.0, 0.3)
-		popup("赤ちゃん!", c.pos, Color(1.5, 0.9, 1.3)))
+		c.born_day = day
+		population.on_born(c, day)
+		popup("赤ちゃん!(%s)" % ("男の子" if c.sex == Creature.Sex.MALE else "女の子"), c.pos, Color(1.5, 0.9, 1.3))
+		if c.rare_look() != "":
+			popup("めずらしい! %sの赤ちゃん" % c.rare_look(), c.pos + Vector2(0, -12), Color(1.6, 1.4, 0.6))
+		_check_tent_record(c))
 	creatures.grew.connect(func(c: Creature) -> void:
 		sfx.play("grow", 1.0, 0.0, 0.3)
 		popup("おとなに なった", c.pos, Color(1.2, 1.2, 1.5)))
@@ -145,9 +288,64 @@ func _ready() -> void:
 			sfx.play(EMOTE_SFX[text], (1.25 if c.baby else 1.0) * randf_range(0.95, 1.05), -2.0, 0.15))
 	creatures.died.connect(_on_died)
 
+	current = CurrentField.new(WORLD)
+	creatures.current_field = current
+	current_view = CurrentViewScript.new()
+	add_child(current_view)
+	current_view.setup(current, CELL)
+
+	sharks = SharksScript.new()
+	add_child(sharks)
+	sharks.setup(sim, creatures, CELL)
+	creatures.extra_bodies.append(sharks)
+	crabs = CrabsScript.new()
+	add_child(crabs)
+	crabs.setup(sim, creatures, CELL)
+	creatures.extra_bodies.append(crabs)
+	crabs.left.connect(func(cr: Dictionary, text: String) -> void:
+		if text != "":
+			popup(text, cr["pos"], Color(1.6, 0.9, 0.6)))
+	crabs.splashed.connect(func(_pos: Vector2) -> void:
+		sfx.play("throw", randf_range(1.1, 1.3), -4.0, 0.1))
+	crabs.ate.connect(func(_cr: Dictionary) -> void:
+		sfx.play("eat", 1.4, -8.0, 0.3))
+	sharks.ate.connect(func(sh: Dictionary, _c: Creature) -> void:
+		sfx.play("eat", 0.55, 2.0, 0.1))
+	sharks.left.connect(func(sh: Dictionary, text: String) -> void:
+		if text != "":
+			# 空へ帰ったサメは画面の上の外にいるので、見える高さに出す
+			var lp: Vector2 = sh["pos"]
+			popup(text, Vector2(lp.x, maxf(lp.y, sky_y() + 30.0)), Color(0.8, 1.1, 1.6)))
+	sharks.died.connect(func(sh: Dictionary, text: String) -> void:
+		sfx.play("faint", 0.6, 0.0, 0.2)
+		if text != "":
+			popup(text, sh["pos"], Color(1.6, 1.4, 0.6)))
+	sharks.decayed.connect(func(pos: Vector2, text: String) -> void:
+		popup(text, pos, Color(0.9, 1.3, 0.9)))
+	sharks.splashed.connect(func(pos: Vector2) -> void:
+		sfx.play("throw", randf_range(0.6, 0.75), 0.0, 0.1))
+	sharks.whipped.connect(func(sh: Dictionary, c: Creature, hit: Vector2, dmg: float, routed: bool) -> void:
+		sfx.play("whip", randf_range(0.9, 1.15), 0.0, 0.04)
+		var wave := Shockwave.new()
+		wave.radius = 8.0 + dmg * 0.4
+		wave.position = hit * CELL
+		add_child(wave)
+		_shake = minf(_shake + 0.08 + dmg * 0.006, 1.0)
+		if routed:
+			sfx.play("rout", 1.0, 0.0, 0.3)
+			popup("サメを撃退した!", sh["pos"] + Vector2(0, -14), Color(1.7, 1.4, 0.6))
+			c.say("やったー!", 1.6)
+			var big := Shockwave.new()
+			big.radius = 34.0
+			big.position = sh["pos"] * CELL
+			add_child(big))
+
 	var readout := TempReadout.new()
 	add_child(readout)
 	readout.setup(sim, func(screen: Vector2) -> bool: return over or hud.is_point_over_ui(screen))
+	sim.cell_inspected.connect(func(m: int, _t: float) -> void: _cursor_mat = m)
+	sim.stats_updated.connect(_on_sim_stats)
+	sim.eco_counted.connect(eco.on_counted)
 
 	_fx = Node2D.new()
 	_fx.z_index = 7
@@ -158,7 +356,24 @@ func _ready() -> void:
 	for m in MATERIALS:
 		var d: Dictionary = MaterialDB.all()[MaterialDB.id_of(m[0])]
 		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"] })
-	hud.build(mats)
+	hud.build(mats, CATEGORIES)
+	hud.eco_panel.eco = eco
+	hud.evo_panel.population = population
+	hud.evo_panel.creatures = creatures
+	hud.speed_cycled.connect(_cycle_speed)
+	hud.dev_panel.build(EVENTS)
+	hud.dev_panel.event_requested.connect(_dev_event)
+	hud.dev_panel.action_requested.connect(_dev_action)
+	hud.creature_panel.closed.connect(func() -> void: _select(null))
+	hud.creature_panel.follow_toggled.connect(func(on: bool) -> void: _follow = on)
+	# 一覧で選んだ子:選んで カメラが追いかける
+	hud.jelly_list.picked.connect(func(c: Creature) -> void:
+		if not creatures.creatures.has(c):
+			return
+		_select(c)
+		_follow = true
+		hud.creature_panel.show_creature(c, day)
+		hud.creature_panel._follow_btn.button_pressed = true)
 	hud.material_selected.connect(func(n: String) -> void:
 		sfx.play("click")
 		material_name = n
@@ -171,45 +386,105 @@ func _ready() -> void:
 		_set_paused(false))
 	hud.retry_requested.connect(func() -> void:
 		sfx.play("click")
-		_new_game())
+		_new_game(tank_seed))
+	hud.new_tank_requested.connect(func(s: int) -> void:
+		sfx.play("click")
+		_new_game(s))
 	hud.title_requested.connect(func() -> void: get_tree().change_scene_to_file("res://scenes/title.tscn"))
 	_new_game()
 
 
 # ---------------- 進行 ----------------
 
-func _new_game() -> void:
+## seed:水そうのシード値(-1 なら新しく選ぶ)
+func _new_game(seed: int = -1) -> void:
+	tank_seed = seed if seed >= 0 else TankGen.random_seed(rng)
 	_set_paused(false)
 	hud.close_dialog()
 	over = false
+	_dev_used = hud.dev_panel.visible
 	day = 1
 	day_t = 0.0
 	ink = INK_START
+	_peak_pop = 0
 	_ink_lock = 0.0
 	event_id = ""
 	event_active = false
 	_strikes.clear()
+	_bombs.clear()
+	_shape_test = {}
 	max_pop = 0
 	born_count = 0
-	_ambient_target = 20.0
-	sim.ambient_temp = 20.0
+	tent_record = 0.0
+	_sun_target = 0.0
+	sim.sun_power = 0.0
 	sim.wind = Vector2.ZERO
+	_breeze_noise.seed = rng.randi()
+	_breeze_noise.frequency = 1.0
+	_wind_time = rng.randf() * 1000.0
+	_wind_extra = Vector2.ZERO
+	_slosh = 0.0
+	_slosh_v = 0.0
+	_ground_accel = 0.0
+	_quake_amp = 0.0
 	sim.gravity = 0
 	sim.reset()
+	_select(null)
 	creatures.clear()
-	_build_tank()
+	sharks.clear()
+	crabs.clear()
+	current.clear()
+	var t := _build_tank()
+	eco.reset()
+	population.reset()
+	_seed_plankton()
+	_air_stones = t["air_stones"]
+	_air_check_t = 2.0
 	reset_view()
-	for i in 3:
-		var c := creatures.spawn(Vector2(lerpf(tank_l + 40, tank_r - 40, i / 2.0), lerpf(water_top, floor_y, 0.45)))
+	# はじめの3匹:雄と雌が少なくとも1匹ずつ(3匹目はどちらか)
+	var first_sex := [Creature.Sex.MALE, Creature.Sex.FEMALE]
+	first_sex.shuffle()
+	var n := 0
+	for p in TankGen.spawn_points(t, 3):
+		var c := creatures.spawn(p)
 		c.food = 0.6
+		if n < 2:
+			c.sex = first_sex[n]
+		# はじめの3匹は 若い
+		c.life_t = c.life_max * randf_range(0.0, 0.1)
+		population.add_founder(c)
+		n += 1
+	for c in creatures.creatures:
+		tent_record = maxf(tent_record, c.tent_len)
+	var tcfg := ConfigFile.new()
+	tcfg.load(SAVE_PATH)
+	_tent_best_ever = tcfg.get_value("farm", "tent", 0.0)
 	material_name = "food"
 	_set_tool(Tool.MATERIAL)
 	hud.select_material(material_name)
-	hud.banner("1日目", "エサをあげて、くらげを増やそう。しあわせなくらげはインクをくれる", Color(1.05, 0.62, 0.92), 4.0)
+	hud.banner("1日目 ・ %s" % theme_name, "エサをあげて、くらげを増やそう。しあわせなくらげはインクをくれる", Color(1.05, 0.62, 0.92), 4.0)
 
 
-## 水そう:壊れない壁の器、底に砂、水。上は空いていて、天気や事件は空からやってくる
-func _build_tank() -> void:
+## 水そう:壊れない底と金属の左右の壁の器と、シード値から作る中身(水・砂・岩・石)。上は空いていて、天気や事件は空からやってくる
+## 触手の新記録:この回で いちばん長い触手の赤ちゃんが生まれたら知らせる。これまでの最長をこえたらセーブする
+func _check_tent_record(c: Creature) -> void:
+	if c.tent_len <= tent_record + 0.004:
+		return
+	tent_record = c.tent_len
+	if c.tent_len < 1.3:
+		return
+	var ever := c.tent_len > _tent_best_ever + 0.004 and not _dev_used
+	popup(("触手の最長記録! ×%.2f" if ever else "触手の新記録! ×%.2f") % c.tent_len, c.pos + Vector2(0, -22),
+			Color(1.7, 1.2, 0.5) if ever else Color(1.0, 1.5, 1.6))
+	if ever:
+		_tent_best_ever = c.tent_len
+		var cfg := ConfigFile.new()
+		cfg.load(SAVE_PATH)
+		cfg.set_value("farm", "tent", _tent_best_ever)
+		cfg.save(SAVE_PATH)
+
+
+func _build_tank() -> Dictionary:
 	var w := float(sim.width)
 	var h := float(sim.height)
 	var wall := MaterialDB.id_of("wall")
@@ -221,20 +496,49 @@ func _build_tank() -> void:
 	tank_r = tank_l + TANK_W
 	tank_top = base - TANK_H
 	floor_y = base - 4.0
-	water_top = tank_top + 14.0
-	sim.stamp(P, R, Vector2(tank_l - 3, base - 3), Vector2(tank_r + 3, base), 1, wall)
-	sim.stamp(P, R, Vector2(tank_l - 3, tank_top), Vector2(tank_l, base), 1, wall)
-	sim.stamp(P, R, Vector2(tank_r, tank_top), Vector2(tank_r + 3, base), 1, wall)
-	sim.stamp(P, R, Vector2(tank_l + 1, water_top), Vector2(tank_r - 1, floor_y), 1, MaterialDB.id_of("water"))
-	sim.stamp(P, R, Vector2(tank_l + 1, floor_y - 7), Vector2(tank_r - 1, floor_y), 1, MaterialDB.id_of("sand"))
+	# 左右の壁は金属(プレイヤーが消したり、こわれたりする)。壊れない壁は底だけ。
+	# 先に金属の壁を下の端まで敷き、その上から壊れない床で上書きする(壁の足もとは床になり、すき間や凹みができない)
+	var metal := MaterialDB.id_of("metal")
+	sim.stamp(P, R, Vector2(tank_l - 3, tank_top), Vector2(tank_l, base), 1, metal)
+	sim.stamp(P, R, Vector2(tank_r, tank_top), Vector2(tank_r + 3, base), 1, metal)
+	# 壊れない床:世界の両はし ぎりぎり(少し手前)まで。水そうの外にこぼれた物も床に乗る
+	# 置くブラシは空いた所(気体・液体)にしか置けないので、床の範囲を一度消してから置く(金属の壁の足もとも床になる)
+	var floor_a := Vector2(FLOOR_MARGIN, base - 3)
+	var floor_b := Vector2(w - 1.0 - FLOOR_MARGIN, base + FLOOR_THICK - 4.0)
+	sim.stamp(FallingSandSim.BRUSH_ERASE, R, floor_a, floor_b, 1, 0)
+	sim.stamp(P, R, floor_a, floor_b, 1, wall)
+	# テーマの気温は 置く前に決める(置いた水がその温度に向かう。氷の洞窟の万年氷が とけないように)
+	var th := TankGen.theme_of(tank_seed)
+	theme_name = TankGen.THEME_NAMES[th]
+	_base_ambient = TankGen.THEME_AMBIENT[th]
+	_ambient_target = _base_ambient
+	sim.ambient_temp = _base_ambient
+	var t := TankGen.build(sim, tank_seed, tank_l, tank_r, tank_top, floor_y)
+	water_top = t["water_top"]
+	return t
 
 
 func _process(delta: float) -> void:
-	_update_camera(delta)
+	# カメラと操作は 速さを上げても ふつうの速さ(Engine.time_scale で のびた分を もどす)
+	var real_delta := delta / maxf(Engine.time_scale, 0.01)
+	_update_camera(real_delta)
 	var cell := _mouse_cell()
-	_update_input(delta, cell)
+	_update_input(real_delta, cell)
 	creatures.set_grab_target(cell)
+	sharks.set_grab_target(cell)
+	crabs.set_grab_target(cell)
+	_update_selection()
+	var card: Control = hud.creature_panel.card
+	hud.jelly_list.refresh(creatures.creatures, _selected, delta, card.global_position.y - 12.0 if card.visible else 1000.0)
+	if hud.dev_panel.visible:
+		hud.dev_panel.set_info(_dev_info())
 	creatures.hovered = creatures.creature_at(cell, 4.0) if tool == Tool.GRAB else null
+	creatures.inspected = creatures.creature_at(cell, 3.0) if not hud.mouse_over_ui() else null
+	# マウスを乗せた生き物の上に、ステータスで チェックした項目も出す
+	creatures.inspect_lines = hud.creature_panel.creature_pin_lines(creatures.inspected) if creatures.inspected != null else PackedStringArray()
+	var sh: Dictionary = sharks.shark_at(cell) if creatures.inspected == null and not hud.mouse_over_ui() else {}
+	sharks.hovered = sh
+	sharks.hover_lines = hud.creature_panel.shark_pin_lines(sh) if not sh.is_empty() else PackedStringArray()
 	var dt := 0.0 if (_paused or over) else delta
 	# おしまいの後も水そうは動かしておく(操作だけ止める)
 	sim.paused = _paused
@@ -243,12 +547,18 @@ func _process(delta: float) -> void:
 		_update_day(dt)
 		_update_ink(dt)
 		_update_food(dt)
+		eco.update(dt, sim, creatures.creatures, _air_stones.size(), rng,
+				Rect2(tank_l, water_top, tank_r - tank_l, floor_y - water_top))
+		_update_wind(dt)
+		_update_current(dt, cell)
+		_update_bombs(dt)
 		if _ink_lock > 0.0:
 			_ink_lock -= dt
 			if _ink_lock <= 0.0:
 				_ink_lock = 0.0
 				sfx.play("ready")
 	sim.ambient_temp = move_toward(sim.ambient_temp, _ambient_target, 12.0 * delta)
+	sim.sun_power = move_toward(sim.sun_power, _sun_target, 0.02 * delta)
 	_update_shake(delta)
 	_update_cursor()
 	_update_hud()
@@ -279,6 +589,7 @@ func _update_day(dt: float) -> void:
 
 	if day_t >= DAY_LENGTH:
 		day_t = 0.0
+		population.sample_day(creatures.creatures, day)
 		day += 1
 		event_id = ""
 		event_left = 0.0
@@ -311,20 +622,39 @@ func _start_event() -> void:
 	sfx.play("event")
 	match event_id:
 		"heat":
-			_ambient_target = minf(75.0 + day * 5.0, 130.0)
+			# 暑さの主役は日ざし(上から まっすぐ。屋根の下は日かげ)。気温は少し上がるだけ
+			_ambient_target = minf(36.0 + day * 2.0, 55.0)
+			_sun_target = minf(0.07 + day * 0.008, 0.14)
 		"cold":
 			_ambient_target = maxf(-25.0 - day * 3.0, -60.0)
 		"leak":
-			# 左右どちらかの壁の、水面より下に穴をあける
-			var left := rng.randf() < 0.5
-			var x := tank_l - 3.0 if left else tank_r
-			var y := rng.randf_range(water_top + 15.0, floor_y - 14.0)
-			var size := 3.0 + minf(day * 0.4, 4.0)
-			sim.stamp(FallingSandSim.BRUSH_ERASE, FallingSandSim.SHAPE_RECT, Vector2(x - 1, y), Vector2(x + 4, y + size), 1, 0,
-					FallingSandSim.STAMP_SOLID)
-			popup("穴があいた!", Vector2(x + 1.5, y - 4), Color(0.6, 0.9, 1.8))
+			_make_hole(3.0 + minf(day * 0.4, 4.0), "穴があいた!")
 		"volcano":
 			_volcano_x = rng.randf_range(tank_l + 30, tank_r - 30)
+		"gale":
+			# ふだんの風と同じ向きに強まることが多い
+			_gale_dir = signf(breeze.x) if breeze.x != 0.0 and rng.randf() < 0.7 else (1.0 if rng.randf() < 0.5 else -1.0)
+			sfx.play("gust", 1.0, 0.0, 0.5)
+		"crab":
+			_crabs_dropped = 0
+		"wildfire":
+			# 火の粉は 風上から(ふだんの風の向き。なければ どちらか)
+			_fire_side = -signf(breeze.x) if absf(breeze.x) > 0.02 else (1.0 if rng.randf() < 0.5 else -1.0)
+		"quake":
+			_quake_amp = 0.0
+			_quake_burst = 0.0
+			_quake_hit_t = 0.0
+			_quake_cracked = false
+
+
+## 左右どちらかの壁の、水面より下に穴をあける(水もれ・地震)
+func _make_hole(size: float, text: String) -> void:
+	var left := rng.randf() < 0.5
+	var x := tank_l - 3.0 if left else tank_r
+	var y := rng.randf_range(water_top + 15.0, floor_y - 14.0)
+	sim.stamp(FallingSandSim.BRUSH_ERASE, FallingSandSim.SHAPE_RECT, Vector2(x - 1, y), Vector2(x + 4, y + size), 1, 0,
+			FallingSandSim.STAMP_SOLID)
+	popup(text, Vector2(x + 1.5, y - 4), Color(0.6, 0.9, 1.8))
 
 
 func _tick_event(dt: float) -> void:
@@ -349,6 +679,34 @@ func _tick_event(dt: float) -> void:
 				var vx := _volcano_x + rng.randf_range(-12.0, 12.0)
 				sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, Vector2(vx, sky_y()), Vector2(vx, sky_y()),
 						rng.randf_range(1.5, 2.5), MaterialDB.id_of("lava"), FallingSandSim.STAMP_SOLID)
+		"gale":
+			_tick_gale(dt, s)
+		"wildfire":
+			_tick_wildfire(s)
+		"rain":
+			_tick_rain(s)
+		"shark":
+			# にわか雨のように、ぱらぱらと何匹か降ってくる
+			if _event_timer <= 0.0:
+				_event_timer = rng.randf_range(3.5, 6.0) / s
+				if sharks.count() < mini(1 + day / 4, 3):
+					sharks.drop(rng.randf_range(tank_l + 20.0, tank_r - 20.0), sky_y() + 6.0)
+		"bomb":
+			if _event_timer <= 0.0:
+				_event_timer = rng.randf_range(1.6, 2.6) / s
+				if _bombs.size() < BOMB_MAX:
+					_bombs.append({ "pos": Vector2(rng.randf_range(tank_l + 8.0, tank_r - 8.0), sky_y() + 2.0),
+							"vel": Vector2(rng.randf_range(-6.0, 6.0), 0.0), "landed": false, "fuse": 0.0, "wet": -1.0,
+							"qid": _next_floor_key() })
+		"crab":
+			# ぽつぽつ降ってくる(1 回の出来事で 2〜4 匹。水そうには 10 匹まで)
+			if _event_timer <= 0.0:
+				_event_timer = rng.randf_range(3.0, 5.0) / s
+				if _crabs_dropped < 2 + mini(day / 3, 2) and crabs.count() < crabs.MAX_CRABS:
+					_crabs_dropped += 1
+					crabs.drop(rng.randf_range(tank_l + 15.0, tank_r - 15.0), sky_y() + 4.0)
+		"quake":
+			_tick_quake(dt, s)
 	# かみなり:予告の線が出てから落ちる
 	for st in _strikes.duplicate():
 		st["t"] -= dt
@@ -357,17 +715,195 @@ func _tick_event(dt: float) -> void:
 			_strike(st["x"])
 
 
-## かみなり:上から見て最初に当たる物(液体・固体・粉)に電気を流す
+func _next_floor_key() -> int:
+	_floor_key += 1
+	return _floor_key
+
+
+## 爆弾を動かす(事件が終わっても、落ちている分は最後まで)。
+## 着地はセル単位:爆弾の いちばん下の行のすぐ下に 床になるセル(sim.request_floor)が来たら止まる。
+## 爆弾の絵は floor(pos) を中心に 行 -3〜+2(いちばん下の行 = floor(pos.y) + 2)
+func _update_bombs(dt: float) -> void:
+	if _bombs.is_empty():
+		return
+	var occ: OccMap = creatures.occ
+	for b in _bombs.duplicate():
+		var p: Vector2 = b["pos"]
+		var v: Vector2 = b["vel"]
+		var cell_v := occ.raw(occ.block_of(p)) if occ != null else 0
+		var in_water := OccMap.liquid(cell_v) >= 8
+		if not b["landed"]:
+			if in_water:
+				# 水の中:ゆっくり しずむ。しばらくすると底に着かなくても爆発する
+				v = v.lerp(Vector2(0.0, BOMB_SINK), minf(dt * 4.0, 1.0))
+				if b["wet"] < 0.0:
+					b["wet"] = BOMB_WET_FUSE
+					sfx.play("throw", randf_range(0.8, 1.0), -6.0, 0.1)
+			else:
+				v.y = minf(v.y + BOMB_GRAVITY * dt, 90.0)
+			var np := p + v * dt
+			var fl: int = sim.floor_of(b["qid"])
+			var hit := false
+			if fl >= 0:
+				# 床の行のすぐ上まで来たら着地(爆弾の下の行 = 床の行 - 1 になる所で止める)
+				if floorf(np.y) + 2.0 >= fl - 1:
+					np.y = fl - 3.0 + 0.5
+					hit = true
+			elif fl == -2:
+				# まだ床の様子が届いていない(落ちはじめ):4セル単位の要約で見る
+				var nv := occ.raw(occ.block_of(np + Vector2(0, 3.0))) if occ != null else 0
+				hit = OccMap.metal(nv) or OccMap.solid(nv) + OccMap.hard(nv) + OccMap.powder(nv) >= 6
+				if hit:
+					np = p
+			p = np
+			if hit:
+				# 何かに当たった:止まって導火線に火がつく
+				b["landed"] = true
+				b["fuse"] = BOMB_FUSE
+				v = Vector2.ZERO
+				sfx.play("click", 0.6, -3.0, 0.05)
+			if b["wet"] > 0.0:
+				b["wet"] -= dt
+				if b["wet"] <= 0.0 and not b["landed"]:
+					b["landed"] = true
+					b["fuse"] = 0.0
+		else:
+			b["fuse"] -= dt
+			# 止まった後に足もとが なくなったら(屋根がこわれた・砂がくずれた)落ちる。床まで下がる
+			var fl2: int = sim.floor_of(b["qid"])
+			var bottom := floorf(p.y) + 2.0
+			if fl2 == -1:
+				p.y += 40.0 * dt
+			elif fl2 >= 0 and fl2 - 1 > bottom:
+				p.y = minf(p.y + 40.0 * dt, fl2 - 3.0 + 0.5)
+		b["pos"] = p
+		b["vel"] = v
+		# 次のフレームの床さがし:爆弾の下の行から、落ちる速さぶん下まで(横は爆弾の幅)
+		var depth := 6 + ceili(absf(v.y) * dt * 3.0)
+		sim.request_floor(b["qid"], Rect2i(floori(p.x) - 2, floori(p.y) + 2, 4, depth))
+		# まわりの くらげ は こわがって逃げる
+		if b["landed"] or b["wet"] > 0.0:
+			for c in creatures.creatures:
+				if c.pos.distance_to(p) < 26.0:
+					c.flee_from(p)
+		if p.y > sim.height or p.x < 0.0 or p.x > sim.width:
+			_bombs.erase(b)
+			sim.forget_floor(b["qid"])
+		elif b["landed"] and b["fuse"] <= 0.0:
+			_bombs.erase(b)
+			sim.forget_floor(b["qid"])
+			_bomb_explode(p, in_water)
+
+
+func _bomb_explode(p: Vector2, in_water: bool) -> void:
+	var r := 7.0 + minf(_strength() - 1.0, 1.0) * 3.0
+	sim.explode(p, r, 170.0)
+	# 水の中は水がクッションになって、くらげへの衝撃は少し弱い
+	for c in creatures.creatures.duplicate():
+		# 水草に隠れている子は守られる
+		if c.is_hidden():
+			continue
+		c.blast(p, r, 110.0 if in_water else 140.0)
+	sharks.blast(p, r)
+	var wave := Shockwave.new()
+	wave.radius = r * 1.8 * CELL
+	wave.position = p * CELL
+	add_child(wave)
+	_shake = minf(_shake + 0.45, 1.0)
+	sfx.play("boom", randf_range(0.9, 1.1), 0.0, 0.05)
+
+
+## 上から見て、その列で最初に当たる物のブロック(なければ -1)。金属は細い棒でも当たる
+func _column_top(occ: OccMap, bx: int) -> int:
+	for by in range(int(sky_y() / FallingSandSim.OCC_BLOCK), occ.size.y):
+		var v := occ.raw(Vector2i(bx, by))
+		if OccMap.metal(v) or OccMap.liquid(v) + OccMap.solid(v) + OccMap.hard(v) + OccMap.powder(v) >= 6:
+			return by
+	return -1
+
+
+## 避雷針の先端を探す。落ちるはずの所 hit より高く突き出た金属で、先端から 45° の円すいの中に hit があるもの。
+## いちばん「強い」(高さの差 - 横の距離 が大きい)ものを返す。なければ null
+func _find_rod(occ: OccMap, hit: Vector2) -> Variant:
+	var B := FallingSandSim.OCC_BLOCK
+	var hb := occ.block_of(hit)
+	var reach := int(ROD_REACH / B)
+	var best: Variant = null
+	var best_score := 0.0
+	for bx in range(hb.x - reach, hb.x + reach + 1):
+		if bx < 0 or bx >= occ.size.x:
+			continue
+		var by := _column_top(occ, bx)
+		if by < 0 or not OccMap.metal(occ.raw(Vector2i(bx, by))):
+			continue
+		var rise := float(hb.y - by) * B
+		var dx := absf(float(bx - hb.x)) * B
+		if rise <= 0.0 or dx > rise:
+			continue
+		var score := rise - dx
+		if best == null or score > best_score:
+			best_score = score
+			best = Vector2i(bx, by)
+	return best
+
+
+## 避雷針の金属をたどって調べる(4セル単位のブロックで)。
+## grounded:金属だけで壊れない床(地面)までつながっている。wet:つながった金属のどこかが水などの液体にふれている
+func _rod_network(occ: OccMap, start: Vector2i) -> Dictionary:
+	var grounded := false
+	var wet := false
+	var seen := { start: true }
+	var queue: Array[Vector2i] = [start]
+	var dirs: Array[Vector2i] = [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]
+	while not queue.is_empty() and seen.size() < 8000:
+		var b: Vector2i = queue.pop_back()
+		var v := occ.raw(b)
+		if OccMap.liquid(v) > 0:
+			wet = true
+		for d in dirs:
+			var n: Vector2i = b + d
+			if n.x < 0 or n.y < 0 or n.x >= occ.size.x or n.y >= occ.size.y:
+				continue
+			var nv := occ.raw(n)
+			if OccMap.liquid(nv) > 0:
+				wet = true
+			if OccMap.hard(nv) > 0:
+				grounded = true
+			elif OccMap.metal(nv) and not seen.has(n):
+				seen[n] = true
+				queue.append(n)
+	return { "grounded": grounded, "wet": wet }
+
+
+## かみなり:上から見て最初に当たる物(液体・固体・粉)に電気を流す。
+## 近くに避雷針(突き出た金属)があればそこへ落ちる。避雷針が金属で床までつながっていて(接地)、
+## 水にふれていなければ、電気は地面へ逃げて水やくらげはしびれず、避雷針も傷まない。
+## 水にふれていれば、接地していても金属から水へ電気が流れる。接地していなければ金属に電気が流れ、えぐれる
 func _strike(x: float) -> void:
 	var occ := creatures.occ
 	var hit := Vector2(x, floor_y)
 	if occ != null:
-		var bx := occ.block_of(Vector2(x, 0)).x
-		for by in range(int(sky_y() / FallingSandSim.OCC_BLOCK), occ.size.y):
-			var v := occ.raw(Vector2i(bx, by))
-			if OccMap.liquid(v) + OccMap.solid(v) + OccMap.hard(v) + OccMap.powder(v) >= 6:
-				hit = Vector2(x, by * FallingSandSim.OCC_BLOCK)
-				break
+		var by := _column_top(occ, occ.block_of(Vector2(x, 0)).x)
+		if by >= 0:
+			hit = Vector2(x, by * FallingSandSim.OCC_BLOCK)
+		var rod: Variant = _find_rod(occ, hit)
+		if rod != null:
+			var rb: Vector2i = rod
+			x = OccMap.center_of(rb).x
+			hit = Vector2(x, rb.y * FallingSandSim.OCC_BLOCK)
+			var net := _rod_network(occ, rb)
+			if net["grounded"]:
+				_flash.append({ "x": x, "y": hit.y + 2.0, "t": 0.25 })
+				_shake = minf(_shake + 0.3, 1.0)
+				sfx.play("thunder", randf_range(0.85, 1.1), 0.0, 0.2)
+				if not net["wet"]:
+					popup("避雷針に落ちた", hit + Vector2(0, -6), Color(1.2, 1.3, 2.0))
+					return
+				# 水にふれた避雷針:電気は金属を通って水にも流れる(金属は接地しているので傷まない)
+				popup("避雷針が水にふれていて電気が流れた", hit + Vector2(0, -6), Color(1.5, 1.2, 0.8))
+				sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, hit, hit, 3.0,
+						MaterialDB.id_of("spark"), FallingSandSim.STAMP_SOLID)
+				return
 	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, hit, hit, 3.0, MaterialDB.id_of("spark"), FallingSandSim.STAMP_SOLID)
 	# 落ちた所の固体(屋根など)はえぐれる。当たった所(4セル単位の粗い位置)から下へ突き抜ける線にそって傷をつける。
 	# 強さは木なら 線の上で一気に砕ける くらい
@@ -385,19 +921,239 @@ func _strike(x: float) -> void:
 var _flash: Array[Dictionary] = []
 
 
+## 大雨:水そうのまわりの広い範囲に、空から雨つぶ(水)をふらせる。始めと終わりは小雨。
+## 空中の水は横に散らばらずに まっすぐ落ち、風があれば流されて斜めにふる
+func _tick_rain(s: float) -> void:
+	if _event_timer > 0.0:
+		return
+	var t := event_len - event_left
+	var ramp := clampf(minf(t, event_left) / 4.0, 0.15, 1.0)
+	_event_timer = 0.02 / (s * ramp)
+	# 短い横線を確率で塗る(水は 15% の確率で置かれる)ので、1回で数つぶの雨になる
+	var x := rng.randf_range(tank_l - 220.0, tank_r + 160.0)
+	x = clampf(x, FLOOR_MARGIN, float(sim.width) - 70.0)
+	var y := sky_y() + rng.randf_range(0.0, 6.0)
+	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, Vector2(x, y), Vector2(x + 70.0, y), 0.5,
+			MaterialDB.id_of("water"), 0)
+
+
+## 強風:始めと終わりはゆっくり強まり・弱まる。突風でときどき さらに強くなる
+func _tick_gale(dt: float, s: float) -> void:
+	var t := event_len - event_left
+	var ramp := clampf(minf(t, event_left) / 3.0, 0.0, 1.0)
+	var gust := 0.75 + 0.25 * _breeze_noise.get_noise_2d(_wind_time * 0.6, 50.0) * 2.0
+	var power := minf(0.5 + 0.12 * s, 0.95) * gust * ramp
+	_wind_extra = Vector2(_gale_dir * power, -0.05 * power)
+	# 風上から落ち葉が舞いこんでくる(水に落ちると、やがてエサになる)
+	_leaf_t -= dt
+	if _leaf_t <= 0.0 and ramp > 0.3:
+		_leaf_t = rng.randf_range(0.08, 0.2)
+		var span := tank_r - tank_l
+		var x := rng.randf_range(tank_l - span * 0.3, tank_r - span * 0.3) if _gale_dir > 0.0 else rng.randf_range(tank_l + span * 0.3, tank_r + span * 0.3)
+		var p := Vector2(x, rng.randf_range(sky_y() + 4.0, water_top - 40.0))
+		sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, rng.randf_range(0.6, 1.4), MaterialDB.id_of("leaf"), FallingSandSim.STAMP_SOLID)
+	if _event_timer <= 0.0:
+		_event_timer = rng.randf_range(2.0, 3.5)
+		if ramp > 0.5:
+			sfx.play("gust", rng.randf_range(0.85, 1.15), -4.0, 1.0)
+
+
+## 地震:初めに小さくゆれ(初期微動)、それから大きくゆれ(本震)、あとは ときどき余震。
+## ゆれている間、置いた固体に傷がつき、水や砂の表面が左右にゆさぶられ、くらげも飛ばされる
+func _tick_quake(dt: float, s: float) -> void:
+	var p := 1.0 - event_left / event_len
+	var target := 0.0
+	if p < 0.12:
+		target = 0.25
+	elif p < 0.45:
+		target = 1.0
+	else:
+		# 余震:ゆれる(_quake_burst > 0)→ しずまる(_quake_gap 秒)をくり返す
+		_quake_burst -= dt
+		if _quake_burst <= -_quake_gap:
+			_quake_burst = rng.randf_range(0.6, 1.4)
+			_quake_gap = rng.randf_range(1.5, 3.5)
+		target = 0.55 * (1.0 - p) * 2.0 if _quake_burst > 0.0 else 0.05
+	_quake_amp = move_toward(_quake_amp, target, dt * 2.5)
+	var a := _quake_amp
+	_shake = maxf(_shake, a * 0.9)
+	# 地面の横ゆれの加速度。地震の波はいろいろな周期がまざるので、水そうの水が揺れやすい周期の近く(ときどき ずれる)と、
+	# 速い細かいゆれを重ねる。水が揺れやすい周期に近いほど、ゆれは だんだん大きくなる(共振)
+	var w := _slosh_omega()
+	var detune := 1.0 + _breeze_noise.get_noise_2d(_wind_time * 0.3, 300.0) * 0.8
+	_quake_phase += dt * w * detune
+	var fast := _breeze_noise.get_noise_2d(_wind_time * 9.0, 400.0) * 2.0
+	_ground_accel = QUAKE_ACCEL * a * (0.7 * sin(_quake_phase) + 0.5 * fast)
+	# 置いた固体に傷をつける(金属はほとんど傷つかない)
+	_quake_hit_t -= dt
+	if a > 0.3 and _quake_hit_t <= 0.0:
+		_quake_hit_t = 0.06 / a
+		var c := Vector2(rng.randf_range(tank_l - 20, tank_r + 20), rng.randf_range(tank_top - 90, floor_y))
+		sim.stamp(FallingSandSim.BRUSH_DAMAGE, FallingSandSim.SHAPE_ROUND, c, c, rng.randf_range(8.0, 16.0),
+				int(140.0 * s * a), 0)
+	# くらげをゆさぶる
+	_quake_jolt_t -= dt
+	if a > 0.1 and _quake_jolt_t <= 0.0:
+		_quake_jolt_t = 0.22
+		creatures.quake(a)
+	# 本震では、日がたつと水そうに ひびが入ることがある
+	if not _quake_cracked and a > 0.9 and day >= 4:
+		_quake_cracked = true
+		if rng.randf() < minf(0.25 + (day - 4) * 0.1, 0.6):
+			_make_hole(2.0 + minf(day * 0.2, 2.0), "ひびが入った!")
+	_quake_sound_t -= dt
+	if a > 0.15 and _quake_sound_t <= 0.0:
+		_quake_sound_t = 1.1
+		sfx.play("quake", rng.randf_range(0.85, 1.1), linear_to_db(clampf(a, 0.2, 1.0)), 0.5)
+
+
+## 風:ふだんのそよ風は、向きと強さがノイズでゆっくり変わる。出来事の分を足して sim に渡す
+func _update_wind(dt: float) -> void:
+	_wind_time += dt
+	var dir := clampf(_breeze_noise.get_noise_2d(_wind_time * BREEZE_TURN, 0.0) * 2.2, -1.0, 1.0)
+	var gust := clampf(0.55 + _breeze_noise.get_noise_2d(_wind_time * BREEZE_GUST, 100.0) * 0.9, 0.0, 1.0)
+	var lift := _breeze_noise.get_noise_2d(_wind_time * 0.05, 200.0) * 0.06
+	breeze = Vector2(dir * BREEZE_MAX * gust, lift * gust)
+	if not event_active or (event_id != "gale" and event_id != "wildfire"):
+		_wind_extra = _wind_extra.move_toward(Vector2.ZERO, dt * 0.5)
+	if not event_active or event_id != "quake":
+		_ground_accel = 0.0
+	_update_slosh(dt)
+	sim.wind = breeze + _wind_extra
+	_update_streaks(dt)
+
+
+## 水そうの水がいちばん揺れやすい ゆれの速さ(角振動数 rad/秒)。水の波の式 ω² = g k tanh(k h) で、
+## 1 セル = 1 cm として、波長は水そうの幅の 2 倍(k = π / 幅)、h は水の深さ(底の砂の分を少し引く)
+func _slosh_omega() -> float:
+	var k := PI / TANK_W
+	var h := maxf(floor_y - water_top - 20.0, 20.0)
+	return sqrt(GRAVITY_CM * k * tanh(k * h))
+
+
+## 水のゆれ:地面の加速度でゆすられる減衰振動。じっとしていれば傾き = 地面の加速度と同じ大きさで逆向き
+## (止まった水そうを横に加速すると、水面は加速と反対側が高くなる)。水の揺れはなかなか おさまらない(減衰が小さい)
+func _update_slosh(dt: float) -> void:
+	var w := _slosh_omega()
+	var steps := maxi(1, ceili(dt * w * 4.0))
+	var h := dt / steps
+	for i in steps:
+		var acc := -2.0 * SLOSH_DAMPING * w * _slosh_v - w * w * (_slosh + _ground_accel)
+		_slosh_v += acc * h
+		_slosh += _slosh_v * h
+	_slosh = clampf(_slosh, -0.8, 0.8)
+	sim.slosh = _slosh
+
+
+## 風のすじ:空の部分を風に流されて動く短い線
+func _update_streaks(dt: float) -> void:
+	var w := float(sim.width)
+	var top := 0.0
+	var bottom := water_top
+	var want := int(70.0 * w / 768.0)
+	if _streaks.size() < want:
+		for i in want - _streaks.size():
+			_streaks.append(Vector3(rng.randf() * w, rng.randf_range(top, bottom), rng.randf()))
+	var v := (breeze + _wind_extra) * 320.0
+	for i in _streaks.size():
+		var st := _streaks[i]
+		st.x += v.x * dt * (0.7 + st.z * 0.6)
+		st.y += v.y * dt + sin(_wind_time * 1.3 + st.z * 9.0) * 4.0 * dt
+		if st.x < -20.0 or st.x > w + 20.0 or st.y < top or st.y > bottom:
+			st = Vector3(w + 10.0 if v.x < 0.0 else -10.0, rng.randf_range(top, bottom), rng.randf())
+		_streaks[i] = st
+
+
+## 風の向きと強さの文字(HUD 用)
+func wind_text() -> String:
+	var wx := breeze.x + _wind_extra.x
+	var a := absf(wx)
+	if a < 0.02:
+		return "風  なし"
+	var arrow := "→" if wx > 0.0 else "←"
+	var n := 1 if a < 0.1 else (2 if a < 0.25 else (3 if a < 0.5 else 4))
+	var names := ["そよ風", "風", "強い風", "暴風"]
+	return "風  %s  %s" % [arrow.repeat(n), names[n - 1]]
+
+
 func _end_event() -> void:
 	event_active = false
-	_ambient_target = 20.0
+	_ambient_target = _base_ambient
+	_sun_target = 0.0
 	_strikes.clear()
+	_quake_amp = 0.0
+	sharks.send_home()
 	hud.banner("%s が おさまった" % EVENTS[event_id][0], "", Color(0.8, 1.2, 0.9), 1.5)
 	sfx.play("calm")
+	# 今日の出来事はおしまい(残しておくと、次のフレームで同じ出来事がまた始まってしまう)
+	event_id = ""
 
 
+## はじめの水そうに 植物プランクトンと 動物プランクトンの群れを いくつか入れる(生態系の たね)
+func _seed_plankton() -> void:
+	for k in 5:
+		var p := Vector2(rng.randf_range(tank_l + 20, tank_r - 20), rng.randf_range(water_top + 8, floor_y - 14))
+		var zoo := k >= 3
+		sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, 3.0 if zoo else 5.0,
+				MaterialDB.id_of("daphnia" if zoo else "plankton"), 0)
+
+
+func _on_sim_stats(counts: PackedInt32Array) -> void:
+	eco.on_stats(counts)
+	_update_fire_watch(counts)
+
+
+# ---------------- 火事 ----------------
+
+## 山火事:火の粉が ふってくる側(-1 左 / 1 右)
+var _fire_side: float = 1.0
+## 燃えている(火・青い炎)セルの数と、火事の知らせ
+var fire_cells: int = 0
+var _fire_alarm: bool = false
+const FIRE_ALARM := 40          # 燃えている セルが これより多いと「火事だ!」
+const FIRE_CALM := 6            # これより少なくなると「火が消えた」
+
+
+## 山火事:風上の空から 火の粉が 風に のって ななめに ふってくる。風も 少し強まる
+func _tick_wildfire(s: float) -> void:
+	if _event_timer > 0.0:
+		return
+	_event_timer = 0.09 / s
+	var w := tank_r - tank_l
+	# 風上の はしから 水そうの まん中くらいまで
+	var x := (tank_l - 20.0 if _fire_side < 0.0 else tank_r + 20.0) - _fire_side * rng.randf_range(0.0, w * 0.75)
+	var p := Vector2(x, sky_y() + rng.randf_range(0.0, 10.0))
+	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, rng.randf_range(0.8, 1.6), MaterialDB.id_of("ember"),
+			FallingSandSim.STAMP_SOLID)
+	# 風下へ 少し強い風(火の粉を 水そうの上へ運ぶ)
+	_wind_extra = _wind_extra.move_toward(Vector2(-_fire_side * 0.18 * minf(s, 1.6), 0.0), 0.02)
+
+
+## 燃えている セルを数えて、火事を知らせる(出来事の 山火事でも、プレイヤーの火・かみなり・溶岩からの火でも)
+func _update_fire_watch(counts: PackedInt32Array) -> void:
+	var f_id := MaterialDB.id_of("fire")
+	var b_id := MaterialDB.id_of("blue_fire")
+	if counts.size() <= maxi(f_id, b_id):
+		return
+	fire_cells = counts[f_id] + counts[b_id]
+	if not _fire_alarm and fire_cells > FIRE_ALARM:
+		_fire_alarm = true
+		hud.banner("火事だ!", "水をかけるか、消すツールで火を消そう。煙が水面をおおうと 酸素が へる", Color(1.9, 0.6, 0.25), 2.0)
+		sfx.play("event", 1.3, -2.0)
+	elif _fire_alarm and fire_cells < FIRE_CALM:
+		_fire_alarm = false
+		hud.banner("火が消えた", "", Color(0.8, 1.2, 0.9), 1.2)
+
+
+## 自然に流れてくるエサ(従来の受け身の供給)。生態系が育つまでの 救済として、
+## はじめの 2 日と、動物プランクトンが少ない時だけ 流れてくる
 func _update_food(dt: float) -> void:
 	_food_t -= dt
 	if _food_t > 0.0:
 		return
 	_food_t = FOOD_INTERVAL
+	if day > 2 and eco.zoo >= eco.ZOO_LOW * 3:
+		return
 	var p := Vector2(rng.randf_range(tank_l + 10, tank_r - 10), water_top + rng.randf_range(2, 8))
 	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, 1.6, MaterialDB.id_of("food"), FallingSandSim.STAMP_SOLID)
 
@@ -419,7 +1175,13 @@ func _check_fallen() -> void:
 
 
 func _on_died(c: Creature) -> void:
-	popup("おほしさまに なった…", c.pos, Color(1.3, 1.2, 0.6))
+	var msg := "おほしさまに なった…"
+	if c.cause == "shark":
+		msg = "サメに食べられた…"
+	elif c.cause == "old":
+		msg = "%s は 寿命を まっとうした(%.1f 日)" % [c.nickname, c.age_days()]
+	popup(msg, c.pos, Color(1.3, 1.2, 0.6))
+	population.on_died(c, day)
 	sfx.play("died", 1.0, 0.0, 0.3)
 	var wave := Shockwave.new()
 	wave.radius = 30.0
@@ -437,13 +1199,80 @@ func _game_over() -> void:
 	cfg.load(SAVE_PATH)
 	var best_days: int = cfg.get_value("farm", "days", 0)
 	var best_pop: int = cfg.get_value("farm", "pop", 0)
-	var record := day > best_days or max_pop > best_pop
-	best_days = maxi(best_days, day)
-	best_pop = maxi(best_pop, max_pop)
-	cfg.set_value("farm", "days", best_days)
-	cfg.set_value("farm", "pop", best_pop)
-	cfg.save(SAVE_PATH)
-	hud.show_over(day, max_pop, born_count, best_days, best_pop, record)
+	var record := false
+	# 開発者モードを使った回は記録を残さない
+	if not _dev_used:
+		record = day > best_days or max_pop > best_pop
+		best_days = maxi(best_days, day)
+		best_pop = maxi(best_pop, max_pop)
+		cfg.set_value("farm", "days", best_days)
+		cfg.set_value("farm", "pop", best_pop)
+		cfg.save(SAVE_PATH)
+	hud.show_over(day, max_pop, born_count, best_days, best_pop, record, _dev_used)
+
+
+# ---------------- 開発者モード ----------------
+
+## 好きな出来事を いますぐ起こす(日数の条件は無視。起きている出来事は先に終わらせる)
+func _dev_event(id: String) -> void:
+	if over:
+		return
+	_dev_used = true
+	if event_active:
+		_end_event()
+	event_id = id
+	_last_event = id
+	_start_event()
+
+
+func _dev_action(action: String) -> void:
+	if over:
+		return
+	_dev_used = true
+	sfx.play("click")
+	match action:
+		"end":
+			if event_active:
+				_end_event()
+			elif event_id != "":
+				event_id = ""   # 予報だけ出ている出来事を取り消す
+		"next_day":
+			if event_active:
+				_end_event()
+			event_id = ""
+			day_t = DAY_LENGTH
+		"day_up":
+			day = mini(day + 1, 99)
+		"day_down":
+			day = maxi(day - 1, 1)
+		"ink":
+			ink = ink_max()
+		"jelly", "rare":
+			var c := creatures.spawn(Vector2(rng.randf_range(tank_l + 30.0, tank_r - 30.0), water_top + 25.0))
+			if c == null:
+				popup("これ以上 ふやせない(%d匹まで)" % FallingSandSim.MAX_CREATURES, _mouse_cell(), Color(1.4, 0.8, 0.6))
+				return
+			c.food = 0.8
+			if action == "rare":
+				# 角か羽(または両方)を持たせる
+				var r := rng.randf()
+				if r < 0.67:
+					c.genes["horn"][0] = rng.randi_range(1, 2)
+				if r >= 0.33:
+					c.genes["wing"][0] = rng.randi_range(1, 2)
+				c.express()
+				popup("めずらしい! %s" % c.rare_look(), c.pos + Vector2(0, -12), Color(1.6, 1.4, 0.6))
+
+
+## 開発者モードのパネルに出す、いまの様子
+func _dev_info() -> String:
+	var ev := "なし"
+	if event_active:
+		ev = "%s(のこり %d秒・強さ ×%.2f)" % [EVENTS[event_id][0], ceili(event_left), _strength()]
+	elif event_id != "":
+		ev = "予報:%s" % EVENTS[event_id][0]
+	return "%d日目  %d / %d秒   くらげ %d匹  サメ %d匹\n出来事:%s\n強さは日数で決まる(×%.2f)" % [
+			day, int(day_t), int(DAY_LENGTH), creatures.creatures.size(), sharks.count(), ev, _strength()]
 
 
 static func load_best() -> Vector2i:
@@ -454,23 +1283,35 @@ static func load_best() -> Vector2i:
 
 # ---------------- インク ----------------
 
+## インクの最大値:基本 + くらげの最多数が INK_GROW_FROM をこえた分 × INK_GROW
+func ink_max() -> float:
+	return INK_MAX + INK_GROW * maxi(_peak_pop - INK_GROW_FROM + 1, 0)
+
+
 func ink_rate() -> float:
 	return INK_BASE + INK_PER_HAPPY * creatures.happy_count()
 
 
 func _update_ink(dt: float) -> void:
-	ink = minf(ink + ink_rate() * dt, INK_MAX)
+	var n := creatures.creatures.size()
+	if n > _peak_pop:
+		var before := ink_max()
+		_peak_pop = n
+		if ink_max() > before:
+			popup("インクの最大値 +%d (%d)" % [int(ink_max() - before), int(ink_max())],
+					Vector2((tank_l + tank_r) / 2.0, water_top - 12.0), Color(1.5, 0.7, 1.3))
+	ink = minf(ink + ink_rate() * dt, ink_max())
 
 
-## 実際に置いた / 消したセルの数だけ払う(GPU が数えて毎フレーム届く)
+## 実際に置いたセルの数だけ払い、消したセルの数だけ戻る(GPU が数えて毎フレーム届く)
 func _on_brush_counted(placed: int, erased: int) -> void:
 	var before := ink
-	ink = maxf(ink - placed * _paint_cost - erased * ERASE_COST, 0.0)
+	ink = clampf(ink - placed * _paint_cost + erased * ERASE_REFUND, 0.0, ink_max())
 	if placed > 0:
 		sfx.play("place", PLACE_PITCH.get(material_name, 1.0) * randf_range(0.93, 1.07), -3.0, 0.07)
 	if erased > 0:
 		sfx.play("erase", randf_range(0.9, 1.1), -3.0, 0.08)
-	# 使い切ったら少しのあいだ置くのも消すのもできない(インクが少し戻ってもすぐにはできない)
+	# 使い切ったら少しのあいだ置けない(インクが少し戻ってもすぐにはできない。消すのはいつでもできる)
 	if before > 0.0 and ink <= 0.0:
 		_ink_lock = INK_LOCK_TIME
 		_painting = false
@@ -480,7 +1321,7 @@ func _on_brush_counted(placed: int, erased: int) -> void:
 		popup("インク切れ!", _mouse_cell(), Color(1.6, 0.6, 0.6))
 
 
-## 置く・消すができるか(インクがあって、インク切れの待ち時間でもない)
+## 置けるか(インクがあって、インク切れの待ち時間でもない)。消すのはインクがなくてもできる
 func can_use_ink() -> bool:
 	return ink > 0.0 and _ink_lock <= 0.0
 
@@ -503,6 +1344,22 @@ func _unhandled_input(event: InputEvent) -> void:
 					_set_paused(not _paused)
 			KEY_F3:
 				creatures.debug_visible = not creatures.debug_visible
+			KEY_F1:
+				hud.dev_panel.visible = not hud.dev_panel.visible
+				if hud.dev_panel.visible:
+					_dev_used = true
+				sfx.play("click")
+			KEY_L:
+				hud.jelly_list.toggle()
+				sfx.play("click")
+			KEY_O:
+				hud.eco_panel.toggle()
+				sfx.play("click")
+			KEY_T:
+				_cycle_speed()
+			KEY_G:
+				hud.evo_panel.toggle()
+				sfx.play("click")
 			KEY_M:
 				var muted := Sfx.toggle_mute()
 				popup("音:オフ" if muted else "音:オン", _mouse_cell(), Color(1.2, 1.2, 1.4))
@@ -511,15 +1368,24 @@ func _unhandled_input(event: InputEvent) -> void:
 				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if fs else DisplayServer.WINDOW_MODE_FULLSCREEN)
 			KEY_Q:
 				_set_tool(Tool.MATERIAL)
+			KEY_C:
+				_set_tool(Tool.CURRENT)
 			KEY_E:
 				_set_tool(Tool.ERASE)
 			KEY_F:
 				_set_tool(Tool.GRAB)
+			KEY_R:
+				_set_tool(Tool.INSPECT)
 			KEY_Z:
 				reset_view()
 			_:
-				if key >= KEY_1 and key <= KEY_9 and key - KEY_1 < MATERIALS.size():
-					material_name = MATERIALS[key - KEY_1][0]
+				# 数字キー:分類をえらぶ。いま その分類の物質を使っていれば、次の物質へ
+				if key >= KEY_1 and key <= KEY_9 and key - KEY_1 < CATEGORIES.size():
+					var items: Array = CATEGORIES[key - KEY_1]["items"]
+					var cur := hud.category_choice(key - KEY_1)
+					if tool == Tool.MATERIAL and items.has(material_name):
+						cur = items[(items.find(material_name) + 1) % items.size()]
+					material_name = cur
 					hud.select_material(material_name)
 					_set_tool(Tool.MATERIAL)
 		return
@@ -535,7 +1401,17 @@ func _unhandled_input(event: InputEvent) -> void:
 				zoom_at(cam.zoom.x * (ZOOM_STEP if up else 1.0 / ZOOM_STEP), get_global_mouse_position())
 			return
 		if e.button_index == MOUSE_BUTTON_MIDDLE:
-			_pan_anchor = get_global_mouse_position() if e.pressed else null
+			# 中ボタン:生き物の上なら つかむ(はなすと はなす)。何もない所ならドラッグで視点を動かす
+			if e.pressed:
+				if not (_paused or over) and not hud.mouse_over_ui() and _grab_at(_mouse_cell()):
+					_mid_grab = true
+				else:
+					_pan_anchor = get_global_mouse_position()
+			else:
+				_pan_anchor = null
+				if _mid_grab:
+					_mid_grab = false
+					_release_grab()
 			return
 	if _paused or over or not (event is InputEventMouseButton):
 		return
@@ -544,18 +1420,108 @@ func _unhandled_input(event: InputEvent) -> void:
 		MOUSE_BUTTON_LEFT:
 			if tool == Tool.GRAB:
 				if mb.pressed:
-					var c := creatures.creature_at(_mouse_cell(), 4.0)
-					if c != null:
-						sfx.play("grab")
-					creatures.grab(c)
+					_grab_at(_mouse_cell())
 				else:
-					if creatures.is_grabbing():
-						sfx.play("throw")
-					creatures.release()
+					_release_grab()
+				return
+			if tool == Tool.CURRENT:
+				# 水流ツール:押している間 _update_current が流れを起こす
+				_current_prev = null
+				_current_dir = Vector2.ZERO
+				return
+			if tool == Tool.INSPECT:
+				if mb.pressed:
+					# しらべる:くらげ(いなければサメ)を選んでステータスを出す。何もない所なら選ぶのをやめる
+					var c := creatures.creature_at(_mouse_cell(), 4.0)
+					var sh: Dictionary = {} if c != null else sharks.shark_at(_mouse_cell())
+					if c != null:
+						_select(c)
+					elif not sh.is_empty():
+						_select(sh)
+					else:
+						_select(null)
 				return
 			_on_button(mb, tool == Tool.ERASE)
 		MOUSE_BUTTON_RIGHT:
-			_on_button(mb, true)
+			if tool == Tool.CURRENT:
+				return   # 右ボタンは流れを しずめる(_update_current)
+			if tool == Tool.ERASE:
+				if mb.pressed:
+					# 消すツールの右クリック:押した所の物質を覚えて、それだけ消す
+					if not _pick_only_mat():
+						return
+				else:
+					_only_mat = -1
+				_on_button(mb, true)
+				return
+			# ふだんの右クリック:スポイト(マウスの下の物質をえらぶ)
+			if mb.pressed:
+				_spoit()
+
+
+## つかむ:くらげ → サメ → カニ の順に、マウスの下にいるものをつかむ。つかめたら true
+func _grab_at(cell: Vector2) -> bool:
+	var c := creatures.creature_at(cell, 4.0)
+	# くらげがいなければサメをつかむ(水から出せば やがて空へ帰る)
+	var sh: Dictionary = {} if c != null else sharks.shark_at(cell)
+	# くらげ・サメがいなければ カニをつかむ
+	var cr: Dictionary = crabs.crab_at(cell) if c == null and sh.is_empty() else {}
+	creatures.grab(c)
+	sharks.grab(sh)
+	crabs.grab(cr)
+	if c != null:
+		_select(c)
+	elif not sh.is_empty():
+		_select(sh)
+	var got := c != null or not sh.is_empty() or not cr.is_empty()
+	if got:
+		sfx.play("grab")
+	return got
+
+
+func _release_grab() -> void:
+	if creatures.is_grabbing() or sharks.is_grabbing() or crabs.is_grabbing():
+		sfx.play("throw")
+	creatures.release()
+	sharks.release()
+	crabs.release()
+
+
+## スポイト:マウスの下の物質を、置く物質にする(置けない物質なら そう出す)
+func _spoit() -> void:
+	var m := _cursor_mat
+	var all := MaterialDB.all()
+	var d: Dictionary = all[m] if m > 0 and m < all.size() else {}
+	if d.is_empty() or d.get("name", "") == "body":
+		return
+	var n: String = SPOIT_ALIAS.get(d["name"], d["name"])
+	var ok := false
+	for mm in MATERIALS:
+		if mm[0] == n:
+			ok = true
+	if not ok:
+		popup("%s は 置けない" % d.get("label", "?"), _mouse_cell(), Color(1.2, 1.2, 1.4))
+		return
+	material_name = n
+	hud.select_material(n)
+	_set_tool(Tool.MATERIAL)
+	popup("スポイト:%s" % all[MaterialDB.id_of(n)]["label"], _mouse_cell(), Color(1.0, 1.3, 1.5))
+	sfx.play("click")
+
+
+## マウスの下の物質を「これだけ消す」物質にする。空気・壊れない壁・くらげの体なら覚えない(false)
+func _pick_only_mat() -> bool:
+	var m := _cursor_mat
+	var all := MaterialDB.all()
+	var d: Dictionary = all[m] if m > 0 and m < all.size() else {}
+	if d.is_empty() or d.get("indestructible", false) or d.get("name", "") == "body":
+		_only_mat = -1
+		popup("消せる物質の上で右クリック", _mouse_cell(), Color(1.2, 1.2, 1.4))
+		return false
+	_only_mat = m
+	popup("%s だけ消す" % d.get("label", "?"), _mouse_cell(), Color(1.0, 1.3, 1.5))
+	sfx.play("click")
+	return true
 
 
 func _on_button(mb: InputEventMouseButton, erase: bool) -> void:
@@ -563,6 +1529,7 @@ func _on_button(mb: InputEventMouseButton, erase: bool) -> void:
 		_shape_anchor = _mouse_cell()
 		_shape_rect = mb.ctrl_pressed
 		_shape_erase = erase
+		_shape_only = _only_mat if erase else -1
 		return
 	if not mb.pressed and _shape_anchor != null and _shape_erase == erase:
 		_commit_shape()
@@ -576,45 +1543,159 @@ func _on_button(mb: InputEventMouseButton, erase: bool) -> void:
 func _commit_shape() -> void:
 	var from: Vector2 = _shape_anchor
 	_shape_anchor = null
-	if not can_use_ink():
+	if not _shape_erase and not can_use_ink():
 		_no_ink(_mouse_cell())
 		return
 	var shape := FallingSandSim.SHAPE_RECT if _shape_rect else FallingSandSim.SHAPE_ROUND
 	var flags := FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_KEEP_WALLS | FallingSandSim.STAMP_COUNT
 	if _shape_erase:
-		sim.stamp(FallingSandSim.BRUSH_ERASE, shape, from, _mouse_cell(), sim.brush_radius, 0, flags)
+		var only := _shape_only
+		_shape_only = -1
+		if only >= 0:
+			flags |= FallingSandSim.STAMP_ONLY_MAT
+		sim.stamp(FallingSandSim.BRUSH_ERASE, shape, from, _mouse_cell(), sim.brush_radius, maxi(only, 0), flags)
 	else:
-		_paint_cost = _cost_of(material_name)
-		sim.stamp(FallingSandSim.BRUSH_PAINT, shape, from, _mouse_cell(), sim.brush_radius, MaterialDB.id_of(material_name), flags)
+		# 図形はいちどにたくさん置くので、先に試し置きで「置けるセルの数」を数え、インクが足りるときだけ置く
+		if not _shape_test.is_empty():
+			return
+		_shape_test = { "shape": shape, "from": from, "to": _mouse_cell(), "radius": sim.brush_radius,
+				"mat": MaterialDB.id_of(material_name), "cost": _cost_of(material_name), "name": material_name }
+		sim.stamp(FallingSandSim.BRUSH_PAINT, shape, from, _shape_test["to"], sim.brush_radius, _shape_test["mat"],
+				FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_TEST)
+
+
+func _on_shape_tested(count: int) -> void:
+	if _shape_test.is_empty():
+		return
+	var t := _shape_test
+	_shape_test = {}
+	if count <= 0:
+		return
+	var need: float = count * float(t["cost"])
+	if need > ink or not can_use_ink():
+		_no_ink(t["to"])
+		popup("インクが足りない(%d いる)" % ceili(need), t["to"], Color(1.6, 0.6, 0.8))
+		return
+	_paint_cost = t["cost"]
+	sim.stamp(FallingSandSim.BRUSH_PAINT, t["shape"], t["from"], t["to"], t["radius"], t["mat"],
+			FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_KEEP_WALLS | FallingSandSim.STAMP_COUNT)
 
 
 func _update_input(delta: float, cell: Vector2) -> void:
 	var allow := not _paused and not over
 	_painting = _painting and allow and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
-	_erasing = _erasing and allow and (Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) or
-			(tool == Tool.ERASE and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)))
+	_erasing = _erasing and allow and tool == Tool.ERASE and (Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) or
+			Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT))
 	if _shape_anchor != null:
 		var btn := MOUSE_BUTTON_RIGHT if _shape_erase and tool != Tool.ERASE else MOUSE_BUTTON_LEFT
 		if not Input.is_mouse_button_pressed(btn) and not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
 			_commit_shape()
 	var mode := FallingSandSim.BRUSH_NONE
 	var want := _erasing or (_painting and tool == Tool.MATERIAL)
-	if want and can_use_ink():
-		if _erasing:
-			mode = FallingSandSim.BRUSH_ERASE
-			_paint_cost = 0.0
-		else:
-			mode = FallingSandSim.BRUSH_PAINT
-			_paint_cost = _cost_of(material_name)
+	if _erasing:
+		# 消すのはインクがなくてもできる(インクが戻る)
+		mode = FallingSandSim.BRUSH_ERASE
+		_paint_cost = 0.0
+	elif want and can_use_ink():
+		mode = FallingSandSim.BRUSH_PAINT
+		_paint_cost = _cost_of(material_name)
 	elif want:
 			_ink_warn -= delta
 			if _ink_warn <= 0.0:
 				_ink_warn = 0.6
 				_no_ink(cell)
+	if not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
+		_only_mat = -1
 	sim.brush_flags = FallingSandSim.STAMP_KEEP_WALLS | FallingSandSim.STAMP_COUNT
 	sim.brush_material = MaterialDB.id_of(material_name)
+	if mode == FallingSandSim.BRUSH_ERASE and _only_mat >= 0:
+		sim.brush_flags |= FallingSandSim.STAMP_ONLY_MAT
+		sim.brush_material = _only_mat
 	sim.brush_pos = cell
 	sim.brush_mode = mode
+
+
+# ---------------- 水流 ----------------
+
+## エアストーンの泡の柱:石の上の水を水面まで押し上げる(まわりの水は横から回りこんで、ゆっくり回る流れになる)。
+## 石が消されたら(OccMap で固い物がなくなったら)やめる
+func _tick_air_stones(dt: float) -> void:
+	if _air_stones.is_empty():
+		return
+	_air_check_t -= dt
+	var check := _air_check_t <= 0.0
+	if check:
+		_air_check_t = 1.0
+	for k in range(_air_stones.size() - 1, -1, -1):
+		var p: Vector2 = _air_stones[k]
+		if check and OccMap.solid(creatures.occ.raw(creatures.occ.block_of(p + Vector2(0, 1)))) == 0:
+			_air_stones.remove_at(k)
+			continue
+		var y := p.y - 3.0
+		while y > water_top + 3.0:
+			current.drive_toward(Vector2(p.x, y), Vector2(0, -AIR_LIFT), 4.0, minf(dt * 3.0, 1.0))
+			y -= 8.0
+
+## 水流の場を進めて、シミュレーターに渡す。水流ツールの操作もここで
+##   左ドラッグ:ドラッグした向きに水を押し流す(止めて押し続けると、同じ向きに押し続ける。インクを少し使う)
+##   右ドラッグ:そのあたりの流れを しずめる
+func _update_current(dt: float, cell: Vector2) -> void:
+	current.update_mask(creatures.occ)
+	_tick_air_stones(dt)
+	_water_t_timer -= dt
+	if _water_t_timer <= 0.0:
+		_water_t_timer = 0.5
+		_measure_water_temp()
+	var using := tool == Tool.CURRENT and not hud.mouse_over_ui()
+	if using and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		if _current_prev != null:
+			var mv: Vector2 = (cell - (_current_prev as Vector2)) / maxf(dt, 0.001)
+			if mv.length() > 4.0:
+				_current_dir = _current_dir.lerp(mv.limit_length(CURRENT_MAX * 2.0), minf(dt * 8.0, 1.0))
+		_current_prev = cell
+		if _current_dir.length() > 2.0:
+			if can_use_ink() and ink >= CURRENT_INK * dt:
+				ink -= CURRENT_INK * dt
+				current.drive_toward(cell, _current_dir.limit_length(CURRENT_MAX), CURRENT_RADIUS, dt * 6.0)
+			else:
+				_ink_warn -= dt
+				if _ink_warn <= 0.0:
+					_ink_warn = 0.6
+					_no_ink(cell)
+	elif using and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
+		current.drive_toward(cell, Vector2.ZERO, CURRENT_RADIUS, dt * 8.0)
+		_current_prev = null
+	else:
+		_current_prev = null
+	current.step(dt)
+	current_view.show_arrows = tool == Tool.CURRENT
+	sim.current = current.v
+	sim.current_active = current.is_active()
+
+
+## 水そうの中の列ごとに、いちばん上と いちばん下の水のマスの水温を平均する
+func _measure_water_temp() -> void:
+	var c := current
+	var x0 := clampi(int(tank_l / CurrentField.CELL) + 1, 0, c.gw - 1)
+	var x1 := clampi(int(tank_r / CurrentField.CELL) - 1, 0, c.gw - 1)
+	var st := 0.0
+	var dt_sum := 0.0
+	var n := 0
+	for x in range(x0, x1 + 1):
+		var top := -1
+		var bot := -1
+		for y in c.gh:
+			if c.kind[y * c.gw + x] == CurrentField.Kind.WATER:
+				if top < 0:
+					top = y
+				bot = y
+		if top >= 0:
+			st += c.temp[top * c.gw + x]
+			dt_sum += c.temp[bot * c.gw + x]
+			n += 1
+	if n > 0:
+		_surf_t = st / n
+		_deep_t = dt_sum / n
 
 
 func _no_ink(cell: Vector2) -> void:
@@ -634,6 +1715,70 @@ func _set_tool(t: int) -> void:
 		hud.select_tool(t)
 	if t != Tool.GRAB:
 		creatures.release()
+		sharks.release()
+		crabs.release()
+
+
+## ステータスを出す生き物を選ぶ(null でやめる)
+func _select(target: Variant) -> void:
+	if target != null and typeof(target) == typeof(_selected) and target == _selected:
+		return
+	if target != null:
+		sfx.play("click")
+	_selected = target
+	creatures.selected = target if target is Creature else null
+	sharks.selected = target if target is Dictionary else {}
+	if target == null:
+		_follow = false
+		hud.creature_panel.hide_panel()
+
+
+## 選んだ生き物のステータスを毎フレーム出す。いなくなったら(食べられた・帰った)選ぶのをやめる
+func _update_selection() -> void:
+	if _selected == null:
+		return
+	if _selected is Creature:
+		var c: Creature = _selected
+		if not creatures.creatures.has(c):
+			_select(null)
+			return
+		hud.creature_panel.show_creature(c, day)
+	else:
+		var sh: Dictionary = _selected
+		if not sharks.sharks.has(sh):
+			_select(null)
+			return
+		hud.creature_panel.show_shark(sh)
+
+
+func _selected_pos() -> Variant:
+	if _selected is Creature:
+		return (_selected as Creature).pos
+	if _selected is Dictionary:
+		return (_selected as Dictionary)["pos"]
+	return null
+
+
+## 時間の速さ ×1〜×4(Engine.time_scale。水そう・生き物・日の進みが まとめて速くなる)。
+## シミュレーションの 1 フレームに進める歩数の上限も 速さに合わせて広げる
+const SPEEDS := [1, 2, 3, 4]
+var speed_k: int = 1
+
+
+func _cycle_speed() -> void:
+	set_speed(SPEEDS[(SPEEDS.find(speed_k) + 1) % SPEEDS.size()])
+	sfx.play("click")
+
+
+func set_speed(k: int) -> void:
+	speed_k = clampi(k, 1, 4)
+	Engine.time_scale = float(speed_k)
+	sim.max_steps_per_frame = 4 + 2 * (speed_k - 1)
+	hud.set_speed(speed_k)
+
+
+func _exit_tree() -> void:
+	Engine.time_scale = 1.0
 
 
 func _set_paused(p: bool) -> void:
@@ -656,9 +1801,13 @@ func reset_view() -> void:
 	_clamp_camera()
 
 
+## いちばん縮小したとき:世界が画面にぴったり入る大きさの さらに半分まで(まわりの何もない所も見える)
+const ZOOM_OUT_EXTRA := 0.5
+
+
 func zoom_min() -> float:
 	var view := get_viewport_rect().size
-	return maxf(view.x / (sim.width * CELL), view.y / (sim.height * CELL))
+	return maxf(view.x / (sim.width * CELL), view.y / (sim.height * CELL)) * ZOOM_OUT_EXTRA
 
 
 ## マウスの下の場所が動かないように拡大縮小する
@@ -680,6 +1829,10 @@ func _update_camera(delta: float) -> void:
 		else:
 			_pan_anchor = null
 	var dir := Vector2.ZERO
+	# シードを入力している間は、キーで動かさない
+	if get_viewport().gui_get_focus_owner() is LineEdit:
+		_clamp_camera()
+		return
 	if Input.is_physical_key_pressed(KEY_A) or Input.is_physical_key_pressed(KEY_LEFT):
 		dir.x -= 1.0
 	if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT):
@@ -690,6 +1843,14 @@ func _update_camera(delta: float) -> void:
 		dir.y += 1.0
 	if dir != Vector2.ZERO:
 		cam.position += dir.normalized() * PAN_SPEED / cam.zoom.x * delta
+		# 自分で動かしたら追いかけるのをやめる
+		if _follow:
+			_follow = false
+			hud.creature_panel._follow_btn.button_pressed = false
+	elif _follow and _pan_anchor == null:
+		var sp: Variant = _selected_pos()
+		if sp != null:
+			cam.position = cam.position.lerp((sp as Vector2) * CELL, minf(delta * 5.0, 1.0))
 	_clamp_camera()
 
 
@@ -717,13 +1878,15 @@ func _update_hud() -> void:
 	var text := ""
 	var warn := false
 	var prog := 0.0
-	if day == 1:
-		text = "きょうは おだやかな日"
-		prog = day_t / DAY_LENGTH
-	elif event_active:
+	if event_active:
 		text = "%s! のこり %d秒" % [EVENTS[event_id][0], ceili(event_left)]
+		if event_id == "heat":
+			text += "   水面 %d℃ / 底 %d℃" % [roundi(_surf_t), roundi(_deep_t)]
 		warn = true
 		prog = event_left / event_len
+	elif day == 1:
+		text = "きょうは おだやかな日"
+		prog = day_t / DAY_LENGTH
 	elif event_id != "":
 		text = "もうすぐ %s(あと %d秒)" % [EVENTS[event_id][0], ceili(EVENT_START - day_t)]
 		warn = true
@@ -731,9 +1894,14 @@ func _update_hud() -> void:
 	else:
 		text = "つぎの日まで %d秒" % ceili(DAY_LENGTH - day_t)
 		prog = day_t / DAY_LENGTH
+	var males := 0
+	for c in creatures.creatures:
+		if c.sex == Creature.Sex.MALE:
+			males += 1
 	hud.set_status({ "day": day, "pop": creatures.creatures.size(), "babies": babies, "happy": creatures.happy_count(),
-			"ink": ink, "ink_max": INK_MAX, "ink_rate": ink_rate(), "ink_lock": _ink_lock,
-			"event_text": text, "event_warn": warn, "event_progress": clampf(prog, 0.0, 1.0) })
+			"males": males, "females": creatures.creatures.size() - males,
+			"ink": ink, "ink_max": ink_max(), "ink_rate": ink_rate(), "ink_lock": _ink_lock,
+			"event_text": text, "event_warn": warn, "event_progress": clampf(prog, 0.0, 1.0), "wind": wind_text(), "seed": tank_seed, "theme": theme_name })
 
 
 ## 空から物がふってくる高さ:世界のいちばん上(画面の外の上から来る)。
@@ -742,8 +1910,17 @@ func sky_y() -> float:
 	return 2.0
 
 
-## かみなりの予告線、落ちた瞬間の光、気絶したくらげの「あぶない」表示
+## 風のすじ、かみなりの予告線、落ちた瞬間の光、気絶したくらげの「あぶない」表示
 func _draw_fx() -> void:
+	var wv := breeze + _wind_extra
+	var wl := wv.length()
+	if wl > 0.02:
+		var dir := wv / wl
+		var len := clampf(wl * 60.0, 3.0, 40.0)
+		var alpha := clampf(wl * 1.2, 0.08, 0.4)
+		for st in _streaks:
+			var p := Vector2(st.x, st.y) * CELL
+			_fx.draw_line(p, p - dir * len * (0.6 + st.z * 0.8) * CELL, Color(0.85, 0.95, 1.1, alpha * (0.5 + st.z * 0.5)), CELL * 0.5)
 	for st in _strikes:
 		var x: float = st["x"] * CELL
 		var a := 0.35 + 0.35 * sin(st["t"] * 30.0)
@@ -751,6 +1928,30 @@ func _draw_fx() -> void:
 		while y < floor_y * CELL:
 			_fx.draw_rect(Rect2(x - CELL * 0.5, y, CELL, CELL * 2), Color(1.2, 1.3, 2.0, a))
 			y += CELL * 5
+	for b in _bombs:
+		# 黒い丸い爆弾 + 導火線の火花(火がつくと赤く点滅)
+		var bp: Vector2 = (b["pos"] as Vector2).floor() * CELL
+		var lit: bool = b["landed"] or b["wet"] > 0.0
+		var blink := lit and fmod(Time.get_ticks_msec() / 1000.0, 0.2 if b["landed"] else 0.4) < 0.1
+		var body := Color(1.0, 0.3, 0.22) if blink else Color(0.16, 0.16, 0.22)
+		var rim := Color(0.6, 0.6, 0.75)
+		# 直径 6 セルの丸(ふちは明るい色。夜空でも見えるように)
+		for dy in range(-3, 3):
+			for dx in range(-3, 3):
+				var q := Vector2(dx + 0.5, dy + 0.5)
+				if q.length() > 3.1:
+					continue
+				var col := rim if q.length() > 2.2 else body
+				if dx == -2 and dy == -2:
+					col = Color(0.9, 0.9, 1.0)
+				_fx.draw_rect(Rect2(bp + Vector2(dx, dy) * CELL, Vector2(CELL, CELL)), col)
+		# 口金・導火線・火花
+		_fx.draw_rect(Rect2(bp + Vector2(-1, -4) * CELL, Vector2(CELL * 2, CELL)), Color(0.5, 0.5, 0.6))
+		_fx.draw_rect(Rect2(bp + Vector2(0, -5) * CELL, Vector2(CELL, CELL)), Color(0.6, 0.45, 0.3))
+		_fx.draw_rect(Rect2(bp + Vector2(1, -6) * CELL, Vector2(CELL, CELL)), Color(0.6, 0.45, 0.3))
+		var spark := Color(2.2, 1.6, 0.4) if fmod(Time.get_ticks_msec() / 70.0, 2.0) < 1.0 else Color(2.0, 0.7, 0.2)
+		_fx.draw_rect(Rect2(bp + Vector2(1, -7) * CELL, Vector2(CELL, CELL)), spark)
+		_fx.draw_rect(Rect2(bp + Vector2(2, -7) * CELL, Vector2(CELL, CELL)), spark * Color(1, 1, 1, 0.5))
 	for f in _flash.duplicate():
 		f["t"] -= get_process_delta_time()
 		if f["t"] <= 0.0:
@@ -808,7 +2009,7 @@ func _update_cursor() -> void:
 	cur.position = mouse
 	cur.kind = BrushCursor.Kind.BRUSH
 	cur.erase = _erasing or tool == Tool.ERASE or (_shape_anchor != null and _shape_erase)
-	cur.radius = (1.5 if tool == Tool.GRAB else sim.brush_radius) * CELL
+	cur.radius = (1.5 if tool == Tool.GRAB or tool == Tool.INSPECT else (CURRENT_RADIUS if tool == Tool.CURRENT else sim.brush_radius)) * CELL
 	cur.wind_dir = Vector2.ZERO
 	cur.anchor = null
 	if _shape_anchor != null:

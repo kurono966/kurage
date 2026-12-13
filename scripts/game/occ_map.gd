@@ -51,6 +51,12 @@ static func liquid(v: int) -> int:
 	return (v >> 15) & 31
 
 
+## 液体の平均温度(℃)。液体がなければ NAN
+static func liquid_temp(v: int) -> float:
+	var t8 := (v >> 24) & 255
+	return NAN if t8 == 0 else t8 / 255.0 * 140.0 - 20.0
+
+
 static func hot(v: int) -> bool:
 	return (v >> 20) & 1 != 0
 
@@ -61,3 +67,8 @@ static func food(v: int) -> bool:
 
 static func elec(v: int) -> bool:
 	return (v >> 21) & 1 != 0
+
+
+## 電気を通す固体(金属)が入っている
+static func metal(v: int) -> bool:
+	return (v >> 23) & 1 != 0
