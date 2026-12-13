@@ -84,6 +84,8 @@ const BRUSH_PAINT := 1
 const BRUSH_ERASE := 2
 ## 固体に傷をつける(stamp の material が強さ。かみなりなど)
 const BRUSH_DAMAGE := 3
+## 温める(ヒーター):SHAPE_RECT で使う。material = 1 回に 上げる ℃、radius = 上限の温度(℃)
+const BRUSH_HEAT := 4
 ## y オフセットが毎回交互になる順(落下が毎回途切れない)
 const MOVE_OFFSETS: Array[Vector2i] = [Vector2i(0, 0), Vector2i(1, 1), Vector2i(1, 0), Vector2i(0, 1)]
 const GROUP := 8
@@ -166,6 +168,9 @@ var creature_info: PackedFloat32Array = PackedFloat32Array()
 var occ_size: Vector2i
 
 var _stamps: Array[Dictionary] = []
+## セーブ用:セルを まるごと読む たのみ(読めたら Callable に data を渡す)と、ロードで 書きこむ セル
+var _cell_reqs: Array[Callable] = []
+var _pending_cells: PackedByteArray = PackedByteArray()
 var _explosions: Array[Dictionary] = []
 var _pushes: Array[Dictionary] = []
 
@@ -225,6 +230,20 @@ func _exit_tree() -> void:
 
 func reset() -> void:
 	_pending_reset = true
+
+
+## いまの世界の セル(width × height × 8 バイト)を 読む。読めたら cb(data) を メインのスレッドで呼ぶ(1〜2 フレーム後)
+func request_cells(cb: Callable) -> void:
+	_cell_reqs.append(cb)
+
+
+## セルを まるごと 書きかえる(セーブの ロード)。次のフレームで 書きこみ、粒子・あと・支えは 消す。
+## そのフレームに たまっていた スタンプ(置く・消す)は すてる(ロードの前に 置いた物で 上書きしないように)
+func load_cells(data: PackedByteArray) -> bool:
+	if data.size() != width * height * 8:
+		return false
+	_pending_cells = data
+	return true
 
 
 ## 直線・矩形などを一度だけ置く(確率を無視して隙間なく塗る)
@@ -287,6 +306,15 @@ func _process(delta: float) -> void:
 			_stamps.append({ "mode": BRUSH_ERASE, "shape": SHAPE_RECT, "pos": e[1], "prev": e[0], "radius": 1.0, "mat": 0, "flags": f })
 	var stamps := _stamps
 	_stamps = []
+	var load_data := _pending_cells
+	_pending_cells = PackedByteArray()
+	if load_data.size() > 0:
+		stamps = []
+		apply_brush = false
+		_explosions = []
+		_pushes = []
+	var cell_reqs := _cell_reqs
+	_cell_reqs = []
 	if apply_brush:
 		stamps.push_front({ "mode": brush_mode, "shape": SHAPE_ROUND, "pos": brush_pos, "prev": _stroke_from,
 				"radius": brush_radius, "mat": brush_material, "flags": brush_flags })
@@ -311,6 +339,8 @@ func _process(delta: float) -> void:
 		# 粒子は一時停止中は止め、スロー再生では遅くする
 		"dt": 0.0 if paused else minf(delta, 1.0 / 30.0) * speed,
 		"stats": _frame % 20 == 0,
+		"load_cells": load_data,
+		"cell_reqs": cell_reqs,
 		"mat_updates": _mat_updates,
 		"inspect": inspect_cell if inspect_cell.x >= 0 and inspect_cell.y >= 0 \
 				and inspect_cell.x < width and inspect_cell.y < height else Vector2i(-1, -1),
@@ -407,6 +437,14 @@ func _rt_frame(params: Dictionary) -> void:
 		_rd.buffer_clear(_part_buf, 0, particle_count * PARTICLE_STRIDE * 16)
 		var si := _support_init()
 		_rd.buffer_update(_sup_buf, 0, si.size(), si)
+		_rd.texture_clear(_trail, Color(0, 0, 0, 0), 0, 1, 0, 1)
+	var ld: PackedByteArray = params["load_cells"]
+	if ld.size() == width * height * 8:
+		for k in 2:
+			_rd.buffer_update(_cells[k], 0, ld.size(), ld)
+		_rd.buffer_clear(_part_buf, 0, particle_count * PARTICLE_STRIDE * 16)
+		var si2 := _support_init()
+		_rd.buffer_update(_sup_buf, 0, si2.size(), si2)
 		_rd.texture_clear(_trail, Color(0, 0, 0, 0), 0, 1, 0, 1)
 
 	var cur: PackedFloat32Array = params["current"]
@@ -524,6 +562,8 @@ func _rt_frame(params: Dictionary) -> void:
 
 	if params["stats"]:
 		_rd.buffer_get_data_async(_stat_buf, _on_stats_read)
+	for cb in params["cell_reqs"]:
+		_rd.buffer_get_data_async(_cells[_cur], _on_cells_read.bind(cb))
 
 	# 床さがし:四角の行ごとに、その幅だけ読む
 	for key in _floor_reqs:
@@ -636,6 +676,11 @@ func _dispatch(cl: int, pass_id: int, offset: Vector2i, frame: int, params: Dict
 	_rd.compute_list_set_push_constant(cl, b, b.size())
 	_rd.compute_list_dispatch(cl, x, y, 1)
 	_rd.compute_list_add_barrier(cl)
+
+
+func _on_cells_read(data: PackedByteArray, cb: Callable) -> void:
+	if is_inside_tree() and cb.is_valid():
+		cb.call_deferred(data)
 
 
 func _on_stats_read(data: PackedByteArray) -> void:

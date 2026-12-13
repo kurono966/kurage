@@ -9,6 +9,7 @@ const DAY_KEEP := 400
 const MUT_KEEP := 60
 
 var births: int = 0
+var rescued: int = 0                 # 海から流れついた数(繁殖の救済)
 var deaths: Dictionary = {}          # 理由 → 数("old" / "shark" / "" = そのほか)
 var mutation_log: Array = []         # [{day, name, gen, locus, from, to, kind}](新しいものが先)
 var mutation_count: int = 0
@@ -18,6 +19,7 @@ var day_hist: Array = []             # [{ "day": d, "n": 数, 形質: [平均, �
 
 func reset() -> void:
 	births = 0
+	rescued = 0
 	deaths = {}
 	mutation_log = []
 	mutation_count = 0
@@ -25,7 +27,32 @@ func reset() -> void:
 	day_hist = []
 
 
+const SAVE_KEYS := ["births", "rescued", "deaths", "mutation_log", "mutation_count", "gen_stats", "day_hist"]
+
+
+## セーブ・ロード
+func to_dict() -> Dictionary:
+	var d := {}
+	for k in SAVE_KEYS:
+		d[k] = get(k)
+	return d.duplicate(true)
+
+
+func from_dict(d: Dictionary) -> void:
+	reset()
+	for k in SAVE_KEYS:
+		if d.has(k):
+			set(k, (d[k] as Variant).duplicate(true) if d[k] is Array or d[k] is Dictionary else d[k])
+
+
 ## はじめから いる くらげ(1 代目)を 世代の記録に入れる
+## 海から流れついた子(繁殖の救済)
+func add_rescued(c, day: int) -> void:
+	rescued += 1
+	on_born(c, day)
+	births -= 1      # 水そうで 生まれた数には 入れない
+
+
 func add_founder(c) -> void:
 	_add_gen(c)
 

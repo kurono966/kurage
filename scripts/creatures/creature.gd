@@ -117,6 +117,10 @@ var _breed_t: float = 0.0
 var _doom: float = 0.0
 var _food_target: Variant = null
 var _food_search_t: float = 0.0
+var _seek_pw: float = 1.0       # このひと かきの 強さの倍率(エサへ 向かう時)
+## つまみ食い:おなかが これより 空いていれば、SNACK_RANGE セル以内の エサを 食べに行く
+const SNACK_BELOW := 0.9
+const SNACK_RANGE := 45.0
 var _hungry_say_t: float = 0.0
 
 # 個体差
@@ -160,6 +164,8 @@ var born_day: int = 0            # 生まれた日(0 = はじめから いた)
 var children: int = 0            # 子どもの数(父・母どちらとしても)
 var father_name: String = ""
 var mother_name: String = ""
+## どこから来たか:"" = 水そうで生まれた / はじめから いた、"sea" = 海から流れついた(繁殖の救済)
+var origin: String = ""
 var brooding: bool = false       # 雌:受精した卵を抱いている
 var _brood_t: float = 0.0
 var _mate_genes: Dictionary = {} # 受精した相手(雄)の遺伝子
@@ -444,6 +450,29 @@ func inherit(mother: Creature, f_genes: Dictionary, f_name: String, f_gen: int) 
 	father_name = f_name
 	mother_name = mother.nickname
 	generation = maxi(mother.generation, f_gen) + 1
+	look_seed = _rng.randi()
+	express()
+	life_t = 0.0
+
+
+## 海から流れついた子(繁殖の救済):水そうの くらげたち pool の 遺伝子から、形質ごとに 2 匹を えらんで 1 つずつ受け継ぐ
+## (同じ海で 暮らす なかまなので、まったく 関係のない 能力には ならない。突然変異も ふつうに 起きる)。性別は s
+func inherit_pool(pool: Array, s: int) -> void:
+	genes = {}
+	mutations = []
+	var top := 1
+	for p in pool:
+		p.ensure_genes()
+		top = maxi(top, p.generation)
+	for l in GENE_LOCI:
+		var a: Creature = pool[_rng.randi_range(0, pool.size() - 1)]
+		var b: Creature = pool[_rng.randi_range(0, pool.size() - 1)]
+		genes[l] = [_pass_allele(l, a.genes[l][_rng.randi_range(0, 1)]), _pass_allele(l, b.genes[l][_rng.randi_range(0, 1)])]
+	sex = s
+	father_name = ""
+	mother_name = ""
+	origin = "sea"
+	generation = top
 	look_seed = _rng.randi()
 	express()
 	life_t = 0.0
@@ -1198,17 +1227,42 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 				var tf := friend.pos - pos
 				if tf.length() > 18.0:
 					dir = tf.normalized() * 1.2 + dir * 0.5
-			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)
-			if food < (0.85 if personality == Trait.GLUTTON else 0.65) + (float(traits["appetite"]) - 1.0) * Genetics.APPETITE_SEEK:
+			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)。
+			# 少し空いているだけでも、近く(SNACK_RANGE)に エサが あれば つまみに行く
+			var seek_at := (0.85 if personality == Trait.GLUTTON else 0.65) + (float(traits["appetite"]) - 1.0) * Genetics.APPETITE_SEEK
+			var hungry := food < seek_at
+			var snack := not hungry and food < SNACK_BELOW
+			if hungry or snack:
 				_food_search_t -= _action_t
+				# いまの目あての エサが なくなったら すぐ 探しなおす
+				if _food_target != null and not world.food_at(_food_target):
+					_food_target = null
+					_food_search_t = 0.0
 				if _food_search_t <= 0.0:
-					_food_search_t = 1.5 / clampf(float(traits["appetite"]), 0.6, 1.6)
-					_food_target = world.nearest_food(pos)
+					_food_search_t = (1.0 if hungry else 2.5) / clampf(float(traits["appetite"]), 0.6, 1.6)
+					var found: Variant = world.nearest_food(pos, half_size.length() + 4.0, INF if hungry else SNACK_RANGE)
+					# 目あてが まだ あって、新しいほうが そんなに近くなければ 目あてを 変えない(あっちこっち しないように)
+					if found != null and (_food_target == null
+							or (found as Vector2).distance_to(pos) < (_food_target as Vector2).distance_to(pos) * 0.75):
+						_food_target = found
+					elif found == null:
+						_food_target = null
 				if _food_target != null:
 					var tf: Vector2 = (_food_target as Vector2) - pos
-					if tf.length() > 1.0:
-						dir = tf.normalized() * 1.5 + dir * 0.4
-						_action_t *= 0.7
+					var dist := tf.length()
+					if dist > 1.0:
+						# ほぼ まっすぐ エサへ。ひと かきの間を みじかく(はらぺこほど せかせか)
+						dir = tf.normalized() * 2.5 + dir * 0.25
+						_action_t = _rng.randf_range(0.4, 0.6) * sqrt(_act_mult()) * (0.8 if food < 0.25 else 1.0)
+						_seek_pw = 1.25 if food < 0.25 else 1.1
+						# エサの すぐそばでは 行きすぎないよう やさしく
+						if dist < half_size.x + 4.0:
+							_seek_pw = 0.45
+							_action_t *= 1.4
+					if emote_t <= 0.0 and hungry and food < 0.3 and _rng.randf() < 0.15:
+						say("ごはん!", 0.9)
+			else:
+				_food_target = null
 			# 暑い:まわりの水温をくらべて、涼しいほうへ(とても暑いと ごはんより優先)
 			var cool := _cool_dir(world)
 			if cool != Vector2.ZERO:
@@ -1220,7 +1274,8 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 					dir = tf.normalized() * 2.0 + dir * 0.2
 					_action_t *= 0.5
 			dir = _drunk_dir(dir.normalized())
-			var pw := swim_power * (1.0 if hydration > 0.3 else 0.6) * (0.6 if hangover_t > 0.0 else 1.0) * (0.8 if is_old() else 1.0)
+			var pw := swim_power * _seek_pw * (1.0 if hydration > 0.3 else 0.6)
+			_seek_pw = 1.0 * (0.6 if hangover_t > 0.0 else 1.0) * (0.8 if is_old() else 1.0)
 			# よっぱらいは せかせか ふらふら
 			if drunk > 0.25:
 				_action_t *= 1.0 - minf(drunk, 1.0) * 0.4
@@ -1321,7 +1376,32 @@ func _physics(dt: float, gv: Vector2, ext: Vector2, pr: PackedInt32Array) -> voi
 func to_dict() -> Dictionary:
 	return { "v": 2, "genes": genes.duplicate(true), "sex": sex, "nickname": nickname, "generation": generation,
 		"look_seed": look_seed, "life_t": life_t, "born_day": born_day, "children": children,
-		"father": father_name, "mother": mother_name, "baby": baby, "grow": grow, "mutations": mutations.duplicate(true) }
+		"father": father_name, "mother": mother_name, "baby": baby, "grow": grow, "mutations": mutations.duplicate(true),
+		"origin": origin }
+
+
+## セーブ・ロード用:to_dict(遺伝子・名前・家族)に くわえて いまの ようす(位置・おなか・元気・体温・卵 など)
+const STATE_KEYS := ["pos", "vel", "food", "hp", "temp", "hydration", "submerged", "snow_store", "state", "age",
+	"_breed_t", "brooding", "_brood_t", "_mate_genes", "_mate_name", "_mate_gen", "babies_due",
+	"drunk", "_drunk_peak", "hangover_t", "burning_t", "_faint_t", "env_oxygen"]
+
+
+func save_state() -> Dictionary:
+	var d := to_dict()
+	var s := {}
+	for k in STATE_KEYS:
+		var v: Variant = get(k)
+		s[k] = v.duplicate(true) if v is Dictionary else v
+	d["now"] = s
+	return d
+
+
+func load_state(d: Dictionary) -> void:
+	from_dict(d)
+	var s: Dictionary = d.get("now", {})
+	for k in s:
+		if k in STATE_KEYS:
+			set(k, s[k])
 
 
 ## 辞書から もどす。古い記録で 足りない遺伝子は ふつうの ばらつきで おぎなう(ensure_genes)
@@ -1335,6 +1415,7 @@ func from_dict(d: Dictionary) -> void:
 	children = int(d.get("children", 0))
 	father_name = String(d.get("father", ""))
 	mother_name = String(d.get("mother", ""))
+	origin = String(d.get("origin", ""))
 	mutations = (d.get("mutations", []) as Array).duplicate(true)
 	grow = float(d.get("grow", 0.0))
 	baby = bool(d.get("baby", false))

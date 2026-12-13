@@ -190,6 +190,32 @@ func sample(p: Vector2) -> Vector2:
 	return out
 
 
+## 水のマスだけから 読む流れ(くらげ用)。くらげの体は 粗い地図では 固い物に見えるので、体のある所の マスは 流れが 0 のまま。
+## まわりの 水のマスの 流れを 距離で 重みづけして 平均する(体の まわりを 流れる水に 運ばれる)
+func sample_water(p: Vector2) -> Vector2:
+	var q := p / CELL
+	var cx := floori(q.x)
+	var cy := floori(q.y)
+	var out := Vector2.ZERO
+	var tw := 0.0
+	for y in range(cy - 2, cy + 3):
+		if y < 0 or y >= gh:
+			continue
+		for x in range(cx - 2, cx + 3):
+			if x < 0 or x >= gw:
+				continue
+			var i := y * gw + x
+			if kind[i] != Kind.WATER:
+				continue
+			var d := (Vector2(x + 0.5, y + 0.5) - q).length()
+			if d > 2.6:
+				continue
+			var w := 1.0 / (0.6 + d * d)
+			out += Vector2(v[i * 2], v[i * 2 + 1]) * w
+			tw += w
+	return out / tw if tw > 0.0 else Vector2.ZERO
+
+
 ## 位置 p のまわり(半径 r セル)の流れに dv を足す(中心ほど強い)
 func add_velocity(p: Vector2, dv: Vector2, r: float) -> void:
 	_apply(p, r, func(k: int, w: float) -> void:

@@ -17,6 +17,9 @@ const CrabsScript := preload("res://scripts/creatures/crabs.gd")
 const EcosystemScript := preload("res://scripts/farm/ecosystem.gd")
 const PopulationScript := preload("res://scripts/farm/population.gd")
 const CurrentViewScript := preload("res://scripts/farm/current_view.gd")
+const PowerScript := preload("res://scripts/farm/power.gd")
+const FarmSave := preload("res://scripts/farm/farm_save.gd")
+const RescueScript := preload("res://scripts/farm/rescue.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
 ## 世界の広さ(セル)。画面(480×270)より広く、カメラで拡大縮小・移動して見る。
@@ -48,6 +51,8 @@ enum Tool { MATERIAL, ERASE, GRAB, INSPECT, CURRENT }
 const MATERIALS := [
 	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
 	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
+	# 装置は 1 台の値段(セルごとではない)
+	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
@@ -59,14 +64,18 @@ const CATEGORIES := [
 	{ "label": "植物", "items": ["plant", "plankton"] },
 	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
 	{ "label": "火", "items": ["fire", "oil"] },
+	# 装置:かみなり発電。発電機(避雷針つき)が かみなりを受けて ⚡ を 蓄電池に ためる。蓄電池をクリックして インクに変える
+	{ "label": "装置", "items": ["generator", "battery", "heater", "relay"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
 const ERASE_REFUND := 0.2
 ## 水流ツール:押している間のインク(毎秒)・流れの速さの上限(セル/秒)・届く半径
-const CURRENT_INK := 3.0
-const CURRENT_MAX := 45.0
-const CURRENT_RADIUS := 14.0
+const CURRENT_INK := 3.0       # 半径 25 セルの時。半径に比例
+const CURRENT_MAX := 50.0
+const CURRENT_RADIUS := 16.0    # ブラシの太さ × 3 を足す(ふつうの太さ 3 で 25 セル)
+const CURRENT_DRAG_MIN := 1.5   # これより ゆっくりのマウスの動きは 向きを変えない(手ぶれ)
+const CURRENT_GRIP := 30.0      # 押した所の流れが ねらいの速さに 近づく速さ(1 秒あたり)
 const INK_LOCK_TIME := 1.0     # インクが 0 になったら、この秒数は置くのも消すのもできない
 ## 置く音の高さ(物質ごと)
 const PLACE_PITCH := { "food": 1.3, "plankton": 1.5, "water": 0.85, "alcohol": 1.1, "leaf": 1.4, "plant": 1.25, "sand": 1.0, "wood": 0.9, "stone": 0.7,
@@ -133,6 +142,7 @@ var current_view: Node2D
 ## 水流ツール:ドラッグの向き(なめらかにしたもの)と、前のフレームのマウスの位置
 var _current_dir: Vector2 = Vector2.ZERO
 var _current_prev: Variant = null
+var _current_pushing: bool = false   # 水流ツールで 押している(矢印を出す)
 ## ステータスを出している生き物(Creature か サメの Dictionary。なければ null)と、カメラで追いかけるか
 var _selected: Variant = null
 ## 開発者モード(F1)をこの回で使ったか(使ったら記録を残さない)
@@ -193,6 +203,11 @@ var _food_t: float = 3.0
 ## プランクトン・ミジンコが自然に湧く(水そうの中の数が上限より少ないとき)
 ## 生態系(マリンスノーを まん中にした 食べものの めぐり。ecosystem.gd)
 var eco = EcosystemScript.new()
+## かみなり発電(発電機・蓄電池)。power.gd
+var power = PowerScript.new()
+## 雌雄の偏り・絶滅に対する 繁殖の救済。rescue.gd
+var rescue = RescueScript.new()
+var _power_bat: Dictionary = {}   # パネルで ひらいている装置(蓄電池・発電機・ヒーター)
 ## くらげ 集団の記録(世代・突然変異・日ごとの形質。進化の表示 G キー)
 var population = PopulationScript.new()
 var _last_event: String = ""
@@ -355,12 +370,14 @@ func _ready() -> void:
 	var mats := []
 	for m in MATERIALS:
 		var d: Dictionary = MaterialDB.all()[MaterialDB.id_of(m[0])]
-		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"] })
+		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"], "unit": "" if PowerScript.is_device(m[0]) else "/1" })
 	hud.build(mats, CATEGORIES)
 	hud.eco_panel.eco = eco
 	hud.evo_panel.population = population
 	hud.evo_panel.creatures = creatures
 	hud.speed_cycled.connect(_cycle_speed)
+	hud.power_panel.command.connect(_on_power_command)
+	hud.power_panel.heater_action.connect(_on_heater_action)
 	hud.dev_panel.build(EVENTS)
 	hud.dev_panel.event_requested.connect(_dev_event)
 	hud.dev_panel.action_requested.connect(_dev_action)
@@ -390,8 +407,23 @@ func _ready() -> void:
 	hud.new_tank_requested.connect(func(s: int) -> void:
 		sfx.play("click")
 		_new_game(s))
-	hud.title_requested.connect(func() -> void: get_tree().change_scene_to_file("res://scenes/title.tscn"))
+	hud.title_requested.connect(func() -> void:
+		# タイトルへ もどる前に オートセーブ(書きおわってから もどる)
+		if not over and FarmSave.path_of("auto") != "":
+			save_game("auto", true, func() -> void: get_tree().change_scene_to_file("res://scenes/title.tscn"))
+		else:
+			get_tree().change_scene_to_file("res://scenes/title.tscn"))
+	hud.save_requested.connect(func(slot: String) -> void:
+		sfx.play("click")
+		save_game(slot))
+	hud.load_requested.connect(func(slot: String) -> void:
+		sfx.play("click")
+		load_game(slot))
+	var start_slot := FarmSave.load_on_start
+	FarmSave.load_on_start = ""
 	_new_game()
+	if start_slot != "":
+		load_game(start_slot)
 
 
 # ---------------- 進行 ----------------
@@ -412,6 +444,10 @@ func _new_game(seed: int = -1) -> void:
 	event_active = false
 	_strikes.clear()
 	_bombs.clear()
+	power.reset()
+	_power_bat = {}
+	if hud.power_panel != null:
+		hud.power_panel.visible = false
 	_shape_test = {}
 	max_pop = 0
 	born_count = 0
@@ -441,6 +477,7 @@ func _new_game(seed: int = -1) -> void:
 	_air_stones = t["air_stones"]
 	_air_check_t = 2.0
 	reset_view()
+	rescue.reset()
 	# はじめの3匹:雄と雌が少なくとも1匹ずつ(3匹目はどちらか)
 	var first_sex := [Creature.Sex.MALE, Creature.Sex.FEMALE]
 	first_sex.shuffle()
@@ -552,6 +589,8 @@ func _process(delta: float) -> void:
 		_update_wind(dt)
 		_update_current(dt, cell)
 		_update_bombs(dt)
+		_update_power(dt)
+		_update_rescue(dt)
 		if _ink_lock > 0.0:
 			_ink_lock -= dt
 			if _ink_lock <= 0.0:
@@ -595,6 +634,7 @@ func _update_day(dt: float) -> void:
 		event_left = 0.0
 		hud.banner("%d日目" % day, "くらげ %d匹" % pop, Color(1.05, 0.62, 0.92), 2.0)
 		sfx.play("day")
+		save_game("auto", true)
 
 
 func _pick_event() -> String:
@@ -872,7 +912,7 @@ func _rod_network(occ: OccMap, start: Vector2i) -> Dictionary:
 			elif OccMap.metal(nv) and not seen.has(n):
 				seen[n] = true
 				queue.append(n)
-	return { "grounded": grounded, "wet": wet }
+	return { "grounded": grounded, "wet": wet, "seen": seen }
 
 
 ## かみなり:上から見て最初に当たる物(液体・固体・粉)に電気を流す。
@@ -887,11 +927,23 @@ func _strike(x: float) -> void:
 		if by >= 0:
 			hit = Vector2(x, by * FallingSandSim.OCC_BLOCK)
 		var rod: Variant = _find_rod(occ, hit)
+		# 発電機の 避雷針に まっすぐ 落ちた時も 避雷針に 落ちた あつかい(それより高い金属が ないので 上では 見つからない)
+		if rod == null:
+			for d in power.devices:
+				if d["kind"] == "gen" and PowerScript.rod_rect(d).grow(2.0).has_point(hit + Vector2(0, 2)):
+					rod = occ.block_of(hit + Vector2(0, 1))
+					break
 		if rod != null:
 			var rb: Vector2i = rod
 			x = OccMap.center_of(rb).x
 			hit = Vector2(x, rb.y * FallingSandSim.OCC_BLOCK)
 			var net := _rod_network(occ, rb)
+			# 発電機に つながった避雷針:水にふれていなければ 電気を ためる(発電機が電気を受けるので 地面への接地は いらない)
+			if not net["wet"] and power.count("gen") > 0:
+				var res: Dictionary = power.on_strike(net["seen"])
+				if not res["gen"].is_empty():
+					_on_power_strike(res, x, hit)
+					return
 			if net["grounded"]:
 				_flash.append({ "x": x, "y": hit.y + 2.0, "t": 0.25 })
 				_shake = minf(_shake + 0.3, 1.0)
@@ -919,6 +971,185 @@ func _strike(x: float) -> void:
 
 
 var _flash: Array[Dictionary] = []
+
+
+# ---------------- 繁殖の救済 ----------------
+
+## 片方の性別に 繁殖できる おとなが いない状態が 続くと、その性別の 赤ちゃんが 海から 流れつく(rescue.gd)
+func _update_rescue(dt: float) -> void:
+	var r: Dictionary = rescue.update(dt, creatures.creatures, ink, FallingSandSim.MAX_CREATURES - creatures.creatures.size())
+	if r.has("recovered"):
+		popup("%s が もどった(救済は とりやめ)" % RescueScript.sex_marks(r["recovered"]),
+				Vector2((tank_l + tank_r) / 2.0, water_top - 10.0), Color(0.8, 1.3, 1.0))
+	if r.has("spawn"):
+		_rescue_spawn(r["spawn"], r["cost"])
+
+
+## 海から 赤ちゃんくらげが 流れつく:水そうの はしの 水面に 波が立ち、内がわへ ただよってくる
+func _rescue_spawn(sexes: Array, cost: float) -> void:
+	var pool: Array = creatures.creatures.duplicate()
+	if pool.is_empty():
+		return
+	ink = maxf(ink - cost, 0.0)
+	var left := rng.randf() < 0.5
+	var got: Array = []
+	for k in sexes.size():
+		var x := (tank_l + 8.0 + k * 6.0) if left else (tank_r - 8.0 - k * 6.0)
+		var p := Vector2(x, water_top + 6.0 + k * 4.0)
+		var c := creatures.spawn(p, true)
+		if c == null:
+			break
+		c.inherit_pool(pool, sexes[k])
+		c.food = 0.7
+		c.born_day = day
+		c.vel = Vector2(14.0 if left else -14.0, 3.0)
+		c.say("ぷかぁ…", 1.6)
+		population.add_rescued(c, day)
+		sim.push(p, 10.0, 40.0)
+		got.append(c)
+	if got.is_empty():
+		return
+	sfx.play("born", 0.8, -2.0, 0.3)
+	var marks := ""
+	for c in got:
+		marks += RescueScript.sex_mark(c.sex)
+	var at: Vector2 = (got[0] as Creature).pos + Vector2(0, -10)
+	popup("海から 赤ちゃんが 流れついた %s" % marks, at, Color(0.7, 1.3, 1.6))
+	hud.banner("海から 赤ちゃんくらげが 流れついた", "%s %d匹%s。おとなに なれば 繁殖できる" % [marks, got.size(),
+			"(インク -%d)" % roundi(cost) if cost >= 1.0 else "(インクが なくても 1匹は 流れつく)"], Color(0.7, 1.2, 1.5), 1.6)
+
+
+## 繁殖の帯の文字
+func _breed_text() -> Array:
+	var base := "おとな ♂%d ♀%d" % [rescue.fertile_m, rescue.fertile_f]
+	var st: Dictionary = rescue.status()
+	match st["kind"]:
+		"grow":
+			return [base + "   %sの おとなが いない(赤ちゃんが 育つのを まっている)" % RescueScript.sex_marks(st["sexes"]), true]
+		"wait":
+			return [base + "   ⚠ %sの おとなが いない … 海から 流れつくまで %s" % [RescueScript.sex_marks(st["sexes"]), _mmss(st["left"])], true]
+		"cool":
+			return [base + "   ⚠ %sの おとなが いない … 次に 流れつけるまで %s" % [RescueScript.sex_marks(st["sexes"]), _mmss(st["left"])], true]
+	return [base, false]
+
+
+static func _mmss(t: float) -> String:
+	var s := ceili(t)
+	return "%d:%02d" % [s / 60, s % 60]
+
+
+# ---------------- かみなり発電 ----------------
+
+## 発電機に かみなりが落ちた
+func _on_power_strike(res: Dictionary, x: float, hit: Vector2) -> void:
+	_flash.append({ "x": x, "y": hit.y + 2.0, "t": 0.25 })
+	_shake = minf(_shake + 0.3, 1.0)
+	sfx.play("thunder", randf_range(0.85, 1.1), 0.0, 0.2)
+	sfx.play("zap", 0.8, -4.0, 0.2)
+	var gen: Dictionary = res["gen"]
+	var at: Vector2 = PowerScript.body_rect(gen).get_center() + Vector2(0, -8)
+	if res["stored"] > 0.0:
+		popup("発電! ⚡+%d" % roundi(res["stored"]), at, Color(0.7, 1.6, 0.9))
+	elif power.batteries_near(gen).is_empty():
+		popup("発電したけど 蓄電池に つながっていない!(%d セル以内に置くか、中継地点で つなごう)" % roundi(PowerScript.LINK_RANGE), at, Color(1.5, 1.1, 0.6))
+	else:
+		popup("蓄電池が いっぱい", at, Color(1.5, 1.1, 0.6))
+
+
+## 装置を置く(インクは 1 台分 先に払う)
+func _place_device(n: String, cell: Vector2) -> void:
+	var cost := PowerScript.cost_of(n)
+	if not can_use_ink() or ink < cost:
+		hud.flash_ink()
+		sfx.play("noink")
+		popup("インクが足りない(%d いる)" % roundi(cost), cell, Color(1.6, 0.6, 0.6))
+		return
+	ink -= cost
+	power.place(sim, n, cell)
+	sfx.play("place", 0.6, 0.0, 0.05)
+	popup("%s を置いた" % MaterialDB.all()[MaterialDB.id_of(n)]["label"], cell + Vector2(0, -10), Color(0.8, 1.3, 1.6))
+
+
+func _open_device(dev: Dictionary) -> void:
+	_open_battery(dev)
+
+
+func _open_battery(bat: Dictionary) -> void:
+	_power_bat = bat
+	hud.power_panel.visible = true
+	_refresh_power_panel()
+	sfx.play("grab", 1.3, -6.0)
+
+
+func _refresh_power_panel() -> void:
+	if _power_bat.is_empty():
+		return
+	match _power_bat["kind"]:
+		"relay":
+			var n: Dictionary = power.net_counts(_power_bat)
+			var all: Array = power.network(_power_bat)
+			var ch := 0.0
+			for d in all:
+				if d["kind"] == "bat":
+					ch += d["charge"]
+			hud.power_panel.show_relay(n, ch)
+			return
+		"gen":
+			var bats: Array = power.batteries_near(_power_bat)
+			hud.power_panel.show_generator(bats.size(), power.charge_near(_power_bat), PowerScript.BAT_CAP * bats.size(), int(_power_bat.get("strikes", 0)))
+			return
+		"heat":
+			var lv: Array = PowerScript.HEAT_LEVELS[_power_bat["level"]]
+			hud.power_panel.show_heater(_power_bat["on"], lv[0], _power_bat["target"], _power_bat["water_t"],
+					PowerScript.state_text(_power_bat), power.charge_near(_power_bat), lv[1])
+			return
+	hud.power_panel.show_state(_power_bat["charge"], PowerScript.BAT_CAP, power.total_charge(), power.total_capacity(),
+			power.gens_near(_power_bat), ink_max() - ink)
+
+
+## 蓄電池のコマンド:⚡ を インクに変える
+func _on_power_command(amount: float) -> void:
+	var got: float = power.convert(_power_bat, amount, ink_max() - ink)
+	if got <= 0.0:
+		return
+	ink = minf(ink + got, ink_max())
+	sfx.play("ready", 1.2, -2.0)
+	popup("インク +%d" % roundi(got), PowerScript.body_rect(_power_bat).get_center() + Vector2(0, -10), Color(1.5, 0.7, 1.3))
+	_refresh_power_panel()
+
+
+## ヒーターの パネルの操作:オン・オフ / 強さ / 設定水温
+func _on_heater_action(action: String) -> void:
+	var d := _power_bat
+	if d.is_empty() or d["kind"] != "heat":
+		return
+	match action:
+		"toggle":
+			d["on"] = not d["on"]
+			sfx.play("grab", 1.6 if d["on"] else 1.0, -4.0)
+		"level":
+			d["level"] = (int(d["level"]) + 1) % PowerScript.HEAT_LEVELS.size()
+			sfx.play("grab", 1.2 + 0.2 * d["level"], -6.0)
+		"up":
+			d["target"] = minf(d["target"] + PowerScript.TARGET_STEP, PowerScript.TARGET_MAX)
+			sfx.play("grab", 1.4, -8.0)
+		"down":
+			d["target"] = maxf(d["target"] - PowerScript.TARGET_STEP, PowerScript.TARGET_MIN)
+			sfx.play("grab", 1.1, -8.0)
+	_refresh_power_panel()
+
+
+## こわれた装置を見張り、ヒーターを動かし、パネルを書きかえる
+func _update_power(dt: float) -> void:
+	power.update_heaters(dt, sim, current)
+	for d in power.update(dt, creatures.occ):
+		var lost := " ⚡%d が きえた" % roundi(d["charge"]) if d["kind"] == "bat" and d["charge"] >= 1.0 else ""
+		popup(PowerScript.label_of(d["kind"]) + " が こわれた" + lost, PowerScript.body_rect(d).get_center(), Color(1.6, 0.7, 0.5))
+		if is_same(d, _power_bat):
+			_power_bat = {}
+			hud.power_panel.visible = false
+	if hud.power_panel.visible:
+		_refresh_power_panel()
 
 
 ## 大雨:水そうのまわりの広い範囲に、空から雨つぶ(水)をふらせる。始めと終わりは小雨。
@@ -1211,6 +1442,149 @@ func _game_over() -> void:
 	hud.show_over(day, max_pop, born_count, best_days, best_pop, record, _dev_used)
 
 
+# ---------------- セーブ・ロード ----------------
+
+## 牧場の 変数で そのまま 保存する物
+const SAVE_KEYS := ["day", "day_t", "ink", "_peak_pop", "tank_seed", "theme_name", "_base_ambient", "water_top",
+	"tank_l", "tank_r", "tank_top", "floor_y", "max_pop", "born_count", "tent_record", "event_id", "event_active",
+	"event_left", "event_len", "_event_timer", "_volcano_x", "_gale_dir", "_fire_side", "_crabs_dropped", "_last_event",
+	"_ambient_target", "_sun_target", "_dev_used", "_food_t", "_wind_time"]
+var _saving: bool = false
+
+
+## セーブ:世界の セルを 読んでから(1〜2 フレーム後)ファイルに書く。quiet:オートセーブ(小さく 知らせる)。done:書きおわったら 呼ぶ
+func save_game(slot: String, quiet: bool = false, done: Callable = Callable()) -> void:
+	if over or _saving or FarmSave.path_of(slot) == "":
+		if done.is_valid():
+			done.call()
+		return
+	_saving = true
+	sim.request_cells(_on_cells_for_save.bind(slot, quiet, done))
+
+
+func _on_cells_for_save(cells: PackedByteArray, slot: String, quiet: bool, done: Callable) -> void:
+	_saving = false
+	var f := {}
+	for k in SAVE_KEYS:
+		f[k] = get(k)
+	f["_air_stones"] = Array(_air_stones)
+	f["breeze_seed"] = _breeze_noise.seed
+	f["ambient"] = sim.ambient_temp
+	f["sun"] = sim.sun_power
+	var mats := []
+	for d in MaterialDB.all():
+		mats.append(d["name"])
+	var alive := creatures.creatures.filter(func(c: Creature) -> bool: return not c.dead)
+	var body := {
+		"w": sim.width, "h": sim.height, "cells": cells, "mats": mats, "farm": f,
+		"creatures": alive.map(func(c: Creature) -> Dictionary: return c.save_state()),
+		"crabs": FarmSave.plain(crabs.crabs), "sharks": FarmSave.plain(sharks.sharks),
+		"power": FarmSave.plain(power.devices),
+		"eco": { "nutrient": eco.nutrient, "microbes": eco.microbes, "oxygen": eco.oxygen, "history": eco.history.duplicate(true) },
+		"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v,
+	}
+	var header := { "time": Time.get_unix_time_from_system(), "day": day, "pop": alive.size(), "theme": theme_name, "seed": tank_seed }
+	var ok := FarmSave.write(slot, header, body)
+	if ok:
+		if quiet:
+			popup("オートセーブ", Vector2((tank_l + tank_r) / 2.0, tank_top - 6.0), Color(0.7, 0.9, 1.2, 0.8))
+		else:
+			hud.banner("セーブした", "%s(%d日目・くらげ %d匹)" % [FarmSave.slot_name(slot), day, alive.size()], Color(0.7, 1.3, 1.0), 1.6)
+			sfx.play("ready", 1.2, -4.0)
+	elif not quiet:
+		hud.banner("セーブできなかった", "", Color(1.5, 0.6, 0.5), 2.0)
+	if done.is_valid():
+		done.call()
+
+
+## ロード:ファイルから 牧場を もどす。いったん 新しい水そうを 作ってから、世界の セルと 状態を 上書きする
+func load_game(slot: String) -> bool:
+	var b := FarmSave.read_body(slot)
+	if b.is_empty() or int(b.get("w", 0)) != sim.width or int(b.get("h", 0)) != sim.height or not b.has("farm"):
+		hud.banner("ロードできなかった", "%s が 読めない" % FarmSave.slot_name(slot), Color(1.5, 0.6, 0.5), 2.0)
+		return false
+	var f: Dictionary = b["farm"]
+	_new_game(int(f.get("tank_seed", 0)))
+	hud.close_dialog()
+	_set_paused(false)
+	creatures.clear()
+	crabs.clear()
+	sharks.clear()
+	power.reset()
+	population.reset()
+	rescue.reset()
+	if not sim.load_cells(_remap_cells(b["cells"], b.get("mats", []))):
+		hud.banner("ロードできなかった", "世界の大きさが ちがう", Color(1.5, 0.6, 0.5), 2.0)
+		return false
+	for k in SAVE_KEYS:
+		if f.has(k):
+			set(k, f[k])
+	_air_stones.assign(f.get("_air_stones", []))
+	_breeze_noise.seed = int(f.get("breeze_seed", _breeze_noise.seed))
+	sim.ambient_temp = float(f.get("ambient", _base_ambient))
+	sim.sun_power = float(f.get("sun", 0.0))
+	if event_active and not EVENTS.has(event_id):
+		event_active = false
+		event_id = ""
+	for d in b.get("creatures", []):
+		var now: Dictionary = d.get("now", {})
+		var c := creatures.spawn(now.get("pos", Vector2((tank_l + tank_r) / 2.0, water_top + 20.0)), bool(d.get("baby", false)))
+		if c == null:
+			break
+		c.load_state(d)
+		c.emote = ""
+		c.emote_t = 0.0
+	crabs.crabs.assign(b.get("crabs", []))
+	for c in crabs.crabs:
+		c["qid"] = crabs._next_key()
+	sharks.sharks.assign(b.get("sharks", []))
+	for s in sharks.sharks:
+		s["qid"] = sharks._next_key()
+	power.devices.assign(b.get("power", []))
+	# 粗い地図が ロードした世界に かわるまで こわれたか 見ない(古い地図で こわれた あつかいに しない)
+	for d in power.devices:
+		d["t"] = 0.0
+	var e: Dictionary = b.get("eco", {})
+	eco.nutrient = float(e.get("nutrient", eco.nutrient))
+	eco.microbes = float(e.get("microbes", eco.microbes))
+	eco.oxygen = float(e.get("oxygen", eco.oxygen))
+	eco.history = (e.get("history", {}) as Dictionary).duplicate(true)
+	population.from_dict(b.get("pop", {}))
+	rescue.from_dict(b.get("rescue", {}))
+	var cv: PackedFloat32Array = b.get("current", PackedFloat32Array())
+	if cv.size() == current.v.size():
+		current.v = cv
+	material_name = "food"
+	_set_tool(Tool.MATERIAL)
+	hud.select_material(material_name)
+	hud.banner("ロードした", "%s ・ %d日目 ・ %s" % [FarmSave.slot_name(slot), day, theme_name], Color(0.7, 1.3, 1.0), 2.0)
+	return true
+
+
+## 物質の 並びが セーブの時と ちがえば、セルの 物質の番号を 名前で 付けかえる(なくなった物質は 空気)
+func _remap_cells(cells: PackedByteArray, names: Array) -> PackedByteArray:
+	var all := MaterialDB.all()
+	var same := names.size() == all.size()
+	if same:
+		for i in names.size():
+			if names[i] != all[i]["name"]:
+				same = false
+				break
+	if same or names.is_empty():
+		return cells
+	var map := PackedInt32Array()
+	map.resize(256)
+	for i in 256:
+		map[i] = i if i < all.size() else 0
+	for i in names.size():
+		map[i] = maxi(MaterialDB.id_of(names[i]), 0)
+	var a := cells.to_int32_array()
+	for i in range(0, a.size(), 2):
+		var x := a[i]
+		a[i] = (x & ~0xFF) | map[x & 0xFF]
+	return a.to_byte_array()
+
+
 # ---------------- 開発者モード ----------------
 
 ## 好きな出来事を いますぐ起こす(日数の条件は無視。起きている出来事は先に終わらせる)
@@ -1401,9 +1775,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				zoom_at(cam.zoom.x * (ZOOM_STEP if up else 1.0 / ZOOM_STEP), get_global_mouse_position())
 			return
 		if e.button_index == MOUSE_BUTTON_MIDDLE:
-			# 中ボタン:生き物の上なら つかむ(はなすと はなす)。何もない所ならドラッグで視点を動かす
+			# 中ボタン:装置の上なら パネルを開く。生き物の上なら つかむ(はなすと はなす)。何もない所ならドラッグで視点を動かす
 			if e.pressed:
-				if not (_paused or over) and not hud.mouse_over_ui() and _grab_at(_mouse_cell()):
+				var dev: Dictionary = {} if (_paused or over) or hud.mouse_over_ui() else power.device_at(_mouse_cell())
+				if not dev.is_empty():
+					_open_device(dev)
+				elif not (_paused or over) and not hud.mouse_over_ui() and _grab_at(_mouse_cell()):
 					_mid_grab = true
 				else:
 					_pan_anchor = get_global_mouse_position()
@@ -1418,6 +1795,17 @@ func _unhandled_input(event: InputEvent) -> void:
 	var mb := event as InputEventMouseButton
 	match mb.button_index:
 		MOUSE_BUTTON_LEFT:
+			# 蓄電池をクリック(置く・しらべるツールで。しらべるツールなら どの装置でも):パネルを開く
+			if mb.pressed and (tool == Tool.MATERIAL or tool == Tool.INSPECT):
+				var bat: Dictionary = power.device_at(_mouse_cell()) if tool == Tool.INSPECT else power.battery_at(_mouse_cell())
+				if not bat.is_empty():
+					_open_battery(bat)
+					return
+			# 装置は 1 クリックで 1 台置く(ぬったり ドラッグしたりは しない)
+			if tool == Tool.MATERIAL and PowerScript.is_device(material_name):
+				if mb.pressed:
+					_place_device(material_name, _mouse_cell())
+				return
 			if tool == Tool.GRAB:
 				if mb.pressed:
 					_grab_at(_mouse_cell())
@@ -1647,23 +2035,15 @@ func _update_current(dt: float, cell: Vector2) -> void:
 		_water_t_timer = 0.5
 		_measure_water_temp()
 	var using := tool == Tool.CURRENT and not hud.mouse_over_ui()
-	if using and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+	_current_pushing = using and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	if _current_pushing:
+		var mv := Vector2.ZERO
 		if _current_prev != null:
-			var mv: Vector2 = (cell - (_current_prev as Vector2)) / maxf(dt, 0.001)
-			if mv.length() > 4.0:
-				_current_dir = _current_dir.lerp(mv.limit_length(CURRENT_MAX * 2.0), minf(dt * 8.0, 1.0))
+			mv = (cell - (_current_prev as Vector2)) / maxf(dt, 0.001)
 		_current_prev = cell
-		if _current_dir.length() > 2.0:
-			if can_use_ink() and ink >= CURRENT_INK * dt:
-				ink -= CURRENT_INK * dt
-				current.drive_toward(cell, _current_dir.limit_length(CURRENT_MAX), CURRENT_RADIUS, dt * 6.0)
-			else:
-				_ink_warn -= dt
-				if _ink_warn <= 0.0:
-					_ink_warn = 0.6
-					_no_ink(cell)
+		_push_current(cell, mv, dt)
 	elif using and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
-		current.drive_toward(cell, Vector2.ZERO, CURRENT_RADIUS, dt * 8.0)
+		current.drive_toward(cell, Vector2.ZERO, current_radius(), dt * 10.0)
 		_current_prev = null
 	else:
 		_current_prev = null
@@ -1671,6 +2051,51 @@ func _update_current(dt: float, cell: Vector2) -> void:
 	current_view.show_arrows = tool == Tool.CURRENT
 	sim.current = current.v
 	sim.current_active = current.is_active()
+
+
+## 水流ツールで 押している向きを、カーソルの所に 大きな矢印で出す(押していない時は 出さない)
+func _draw_current_arrow() -> void:
+	if tool != Tool.CURRENT or not _current_pushing or _current_prev == null or _current_dir.length() <= 2.0:
+		return
+	var c := (_current_prev as Vector2) * CELL
+	var d := _current_dir.normalized()
+	var n := Vector2(-d.y, d.x)
+	var len := current_radius() * CELL * (0.6 + 0.4 * _current_dir.length() / CURRENT_MAX)
+	var tip := c + d * len
+	var col := Color(0.9, 1.6, 2.0, 0.9)
+	var dark := Color(0.02, 0.05, 0.1, 0.6)
+	var head := PackedVector2Array([tip, tip - d * CELL * 8.0 + n * CELL * 5.0, tip - d * CELL * 8.0 - n * CELL * 5.0])
+	# ふちどり(暗い色)の上に 明るい矢印。くらげや 泡に かくれないように
+	_fx.draw_line(c - d * len * 0.35, tip - d * CELL * 4.0, dark, CELL * 2.6)
+	_fx.draw_colored_polygon(PackedVector2Array([tip + d * CELL, head[1] - d * CELL + n * CELL, head[2] - d * CELL - n * CELL]), dark)
+	_fx.draw_line(c - d * len * 0.35, tip - d * CELL * 4.0, col, CELL * 1.4)
+	_fx.draw_colored_polygon(head, col)
+
+
+## 水流ツールの とどく半径(セル)。ブラシの太さ(Ctrl+ホイール)で 変わる
+func current_radius() -> float:
+	return clampf(CURRENT_RADIUS + sim.brush_radius * 3.0, CURRENT_RADIUS, 60.0)
+
+
+## 水流ツールで 押す。mv:このフレームの マウスの動き(セル/秒)。
+## 動かした向きに、ゆっくり動かしても しっかりした強さで 押す(止めても 同じ向きに 押しつづける)。
+## 半径が 大きいほど インクを使う
+func _push_current(cell: Vector2, mv: Vector2, dt: float) -> void:
+	if mv.length() > CURRENT_DRAG_MIN:
+		var want := mv.normalized() * clampf(mv.length() * 1.5, CURRENT_MAX * 0.7, CURRENT_MAX)
+		_current_dir = want if _current_dir.length() < 2.0 else _current_dir.lerp(want, minf(dt * 10.0, 1.0))
+	if _current_dir.length() <= 2.0:
+		return
+	var r := current_radius()
+	var cost := CURRENT_INK * (r / 25.0) * dt
+	if can_use_ink() and ink >= cost:
+		ink -= cost
+		current.drive_toward(cell, _current_dir, r, dt * CURRENT_GRIP)
+	else:
+		_ink_warn -= dt
+		if _ink_warn <= 0.0:
+			_ink_warn = 0.6
+			_no_ink(cell)
 
 
 ## 水そうの中の列ごとに、いちばん上と いちばん下の水のマスの水温を平均する
@@ -1898,6 +2323,8 @@ func _update_hud() -> void:
 	for c in creatures.creatures:
 		if c.sex == Creature.Sex.MALE:
 			males += 1
+	var bt: Array = _breed_text()
+	hud.set_breed(bt[0], bt[1])
 	hud.set_status({ "day": day, "pop": creatures.creatures.size(), "babies": babies, "happy": creatures.happy_count(),
 			"males": males, "females": creatures.creatures.size() - males,
 			"ink": ink, "ink_max": ink_max(), "ink_rate": ink_rate(), "ink_lock": _ink_lock,
@@ -1912,6 +2339,9 @@ func sky_y() -> float:
 
 ## 風のすじ、かみなりの予告線、落ちた瞬間の光、気絶したくらげの「あぶない」表示
 func _draw_fx() -> void:
+	_draw_current_arrow()
+	var ghost: String = material_name if tool == Tool.MATERIAL and not hud.mouse_over_ui() and not (_paused or over) else ""
+	power.draw(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ink >= PowerScript.cost_of(ghost))
 	var wv := breeze + _wind_extra
 	var wl := wv.length()
 	if wl > 0.02:
@@ -2009,7 +2439,7 @@ func _update_cursor() -> void:
 	cur.position = mouse
 	cur.kind = BrushCursor.Kind.BRUSH
 	cur.erase = _erasing or tool == Tool.ERASE or (_shape_anchor != null and _shape_erase)
-	cur.radius = (1.5 if tool == Tool.GRAB or tool == Tool.INSPECT else (CURRENT_RADIUS if tool == Tool.CURRENT else sim.brush_radius)) * CELL
+	cur.radius = (1.5 if tool == Tool.GRAB or tool == Tool.INSPECT else (current_radius() if tool == Tool.CURRENT else sim.brush_radius)) * CELL
 	cur.wind_dir = Vector2.ZERO
 	cur.anchor = null
 	if _shape_anchor != null:
