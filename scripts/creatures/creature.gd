@@ -939,10 +939,11 @@ func _update_condition(dt: float) -> void:
 		state = State.FROZEN
 		say("❄", 1.5)
 	if state == State.FROZEN:
-		_hurt(2.5 * dt)
-	elif state == State.FROZEN and temp > 4.0:
-		state = State.LAND
-		say("ぷはっ", 1.2)
+		if temp > 4.0:
+			state = State.LAND
+			say("ぷはっ", 1.2)
+		else:
+			_hurt(2.5 * dt)
 	# 電気
 	if _charge_n > 0:
 		if _shock_t <= 0.0:

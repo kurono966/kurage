@@ -1450,20 +1450,25 @@ const SAVE_KEYS := ["day", "day_t", "ink", "_peak_pop", "tank_seed", "theme_name
 	"event_left", "event_len", "_event_timer", "_volcano_x", "_gale_dir", "_fire_side", "_crabs_dropped", "_last_event",
 	"_ambient_target", "_sun_target", "_dev_used", "_food_t", "_wind_time"]
 var _saving: bool = false
+var _save_queue: Array = []
 
 
 ## セーブ:世界の セルを 読んでから(1〜2 フレーム後)ファイルに書く。quiet:オートセーブ(小さく 知らせる)。done:書きおわったら 呼ぶ
+## セル以外の状態は たのんだ時点で写し取る(待つ間に新規開始・ロードが起きても、別の状態を保存しないため)。
+## セーブ中に たのまれた分は順番待ちにして、書きおわってから処理する(done を先に呼ばない)。
 func save_game(slot: String, quiet: bool = false, done: Callable = Callable()) -> void:
-	if over or _saving or FarmSave.path_of(slot) == "":
+	if over or FarmSave.path_of(slot) == "":
 		if done.is_valid():
 			done.call()
 		return
+	if _saving:
+		_save_queue.append([slot, quiet, done])
+		return
+	_start_save(slot, quiet, done)
+
+
+func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 	_saving = true
-	sim.request_cells(_on_cells_for_save.bind(slot, quiet, done))
-
-
-func _on_cells_for_save(cells: PackedByteArray, slot: String, quiet: bool, done: Callable) -> void:
-	_saving = false
 	var f := {}
 	for k in SAVE_KEYS:
 		f[k] = get(k)
@@ -1475,32 +1480,72 @@ func _on_cells_for_save(cells: PackedByteArray, slot: String, quiet: bool, done:
 	for d in MaterialDB.all():
 		mats.append(d["name"])
 	var alive := creatures.creatures.filter(func(c: Creature) -> bool: return not c.dead)
-	var body := {
-		"w": sim.width, "h": sim.height, "cells": cells, "mats": mats, "farm": f,
-		"creatures": alive.map(func(c: Creature) -> Dictionary: return c.save_state()),
-		"crabs": FarmSave.plain(crabs.crabs), "sharks": FarmSave.plain(sharks.sharks),
-		"power": FarmSave.plain(power.devices),
-		"eco": { "nutrient": eco.nutrient, "microbes": eco.microbes, "oxygen": eco.oxygen, "history": eco.history.duplicate(true) },
-		"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v,
+	var snap := {
+		"slot": slot, "quiet": quiet, "done": done,
+		"day": day, "pop": alive.size(), "theme": theme_name, "seed": tank_seed,
+		"tank_l": tank_l, "tank_r": tank_r, "tank_top": tank_top,
+		"body": {
+			"w": sim.width, "h": sim.height, "mats": mats, "farm": f,
+			"creatures": alive.map(func(c: Creature) -> Dictionary: return c.save_state()),
+			"crabs": FarmSave.plain(crabs.crabs), "sharks": FarmSave.plain(sharks.sharks),
+			"power": FarmSave.plain(power.devices),
+			"eco": { "nutrient": eco.nutrient, "microbes": eco.microbes, "oxygen": eco.oxygen, "history": eco.history.duplicate(true) },
+			"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v.duplicate(),
+		},
 	}
-	var header := { "time": Time.get_unix_time_from_system(), "day": day, "pop": alive.size(), "theme": theme_name, "seed": tank_seed }
+	sim.request_cells(_on_cells_for_save.bind(snap))
+
+
+func _on_cells_for_save(cells: PackedByteArray, snap: Dictionary) -> void:
+	_saving = false
+	var slot: String = snap["slot"]
+	var quiet: bool = snap["quiet"]
+	var done: Callable = snap["done"]
+	var body: Dictionary = snap["body"]
+	body["cells"] = cells
+	var header := { "time": Time.get_unix_time_from_system(), "day": snap["day"], "pop": snap["pop"], "theme": snap["theme"], "seed": snap["seed"] }
 	var ok := FarmSave.write(slot, header, body)
 	if ok:
 		if quiet:
-			popup("オートセーブ", Vector2((tank_l + tank_r) / 2.0, tank_top - 6.0), Color(0.7, 0.9, 1.2, 0.8))
+			popup("オートセーブ", Vector2((snap["tank_l"] + snap["tank_r"]) / 2.0, snap["tank_top"] - 6.0), Color(0.7, 0.9, 1.2, 0.8))
 		else:
-			hud.banner("セーブした", "%s(%d日目・くらげ %d匹)" % [FarmSave.slot_name(slot), day, alive.size()], Color(0.7, 1.3, 1.0), 1.6)
+			hud.banner("セーブした", "%s(%d日目・くらげ %d匹)" % [FarmSave.slot_name(slot), snap["day"], snap["pop"]], Color(0.7, 1.3, 1.0), 1.6)
 			sfx.play("ready", 1.2, -4.0)
 	elif not quiet:
 		hud.banner("セーブできなかった", "", Color(1.5, 0.6, 0.5), 2.0)
 	if done.is_valid():
 		done.call()
+	if not _save_queue.is_empty():
+		var next: Array = _save_queue.pop_front()
+		_start_save(next[0], next[1], next[2])
+
+
+## セーブ本体の形の確認(大きさ・型)。ここを通らない物はロードを始めない
+func _valid_save_body(b: Dictionary) -> bool:
+	if b.is_empty() or int(b.get("w", 0)) != sim.width or int(b.get("h", 0)) != sim.height:
+		return false
+	if not (b.get("farm") is Dictionary):
+		return false
+	var cells: Variant = b.get("cells")
+	if not (cells is PackedByteArray) or (cells as PackedByteArray).size() != sim.width * sim.height * 8:
+		return false
+	for k in ["mats", "creatures", "crabs", "sharks", "power"]:
+		if b.has(k) and not (b[k] is Array):
+			return false
+	for k in ["eco", "pop", "rescue"]:
+		if b.has(k) and not (b[k] is Dictionary):
+			return false
+	for d in b.get("creatures", []):
+		if not (d is Dictionary):
+			return false
+	return true
 
 
 ## ロード:ファイルから 牧場を もどす。いったん 新しい水そうを 作ってから、世界の セルと 状態を 上書きする
 func load_game(slot: String) -> bool:
 	var b := FarmSave.read_body(slot)
-	if b.is_empty() or int(b.get("w", 0)) != sim.width or int(b.get("h", 0)) != sim.height or not b.has("farm"):
+	# 現在の世界を壊す前に、中身の形を確かめる(失敗したら今の進行をそのまま残す)
+	if not _valid_save_body(b):
 		hud.banner("ロードできなかった", "%s が 読めない" % FarmSave.slot_name(slot), Color(1.5, 0.6, 0.5), 2.0)
 		return false
 	var f: Dictionary = b["farm"]

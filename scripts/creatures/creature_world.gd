@@ -107,6 +107,12 @@ func clear() -> void:
 	creatures.clear()
 	_sperm.clear()
 	_grabbed = null
+	hovered = null
+	inspected = null
+	selected = null
+	inspect_lines = PackedStringArray()
+	# probe は番号順なので、並びが変わったら今の分は捨てる(remove と同じ)
+	_probe = PackedInt32Array()
 
 
 func creature_at(cell: Vector2, margin: float = 2.0) -> Creature:

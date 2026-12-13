@@ -58,6 +58,7 @@ func _init(world: Vector2i) -> void:
 func clear() -> void:
 	v.fill(0.0)
 	max_speed = 0.0
+	_poked = false
 
 
 func is_active() -> bool:
@@ -125,6 +126,9 @@ func _commit_mask() -> void:
 			v[i * 2] = 0.0
 			v[i * 2 + 1] = 0.0
 	water = list
+	if water.is_empty():
+		max_speed = 0.0
+		_poked = false
 	_nb.resize(list.size() * 4)
 	for wi in list.size():
 		var i := list[wi]
@@ -258,6 +262,8 @@ func step(dt: float) -> void:
 	var h := minf(_acc, STEP * 3.0)
 	_acc = 0.0
 	if water.is_empty():
+		max_speed = 0.0
+		_poked = false
 		return
 	# 対流:下の水が上の水より温かいと、下は上がり上は下がる
 	for wi in water.size():

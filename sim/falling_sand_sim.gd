@@ -47,14 +47,19 @@ const PASS_SUN := 20
 const SUPPORT_PASSES := 24
 ## 体のドットを body_pixels に積む:位置(x 12bit | y 9bit)と、色番号(6bit)| 生き物番号(6bit)の2つ
 static func encode_pix(out: PackedInt32Array, p: Vector2i, col: int, slot: int) -> void:
+	# 範囲外は折り返さず捨てる(slot が上限以上だと GPU 側で確保範囲外を指す)
+	if slot < 0 or slot >= MAX_BODY_SLOTS or p.x < 0 or p.x > 4095 or p.y < 0 or p.y > 511:
+		return
 	out.append(p.x | (p.y << 12))
-	out.append(col | (slot << 6))
+	out.append((col & 63) | (slot << 6))
 
 
 ## 体の原点からの ずれで積む(位置は GPU が creature_info の原点を足す。-512〜511)
 static func encode_rel(out: PackedInt32Array, d: Vector2i, col: int, slot: int) -> void:
+	if slot < 0 or slot >= MAX_BODY_SLOTS or d.x < -512 or d.x > 511 or d.y < -512 or d.y > 511:
+		return
 	out.append(-2147483648 | ((d.x + 512) & 1023) | (((d.y + 512) & 1023) << 10))
-	out.append(col | (slot << 6))
+	out.append((col & 63) | (slot << 6))
 
 
 ## くらげ の数の上限(sand_sim.glsl の CREATURE_SLOTS と同じにする)
@@ -125,8 +130,10 @@ var brush_mode: int = BRUSH_NONE
 ## マウスのブラシに付ける stamp の flags(ゲームでは STAMP_KEEP_WALLS で壁を消せなくする)
 var brush_flags: int = 0
 ## 床さがし(セル単位):request_floor でたのんだ四角の中で、いちばん高い「床になるセル」の行。1フレーム遅れで届く
-var _floor_reqs: Dictionary = {}    # key → Rect2i(このフレームに読む)
-var _floor_res: Dictionary = {}     # key → 行(なければ -1)
+var _floor_reqs: Dictionary = {}    # key → Rect2i(このフレームに読む。メインスレッドだけが触る)
+var _floor_res: Dictionary = {}     # key → 行(なければ -1。メインスレッドだけが触る)
+var _floor_gen: Dictionary = {}     # key → 依頼の世代(古い結果で新しい結果を上書きしないため)
+var _floor_done_gen: Dictionary = {}
 ## 世界全体のフラグ(ブラシ以外のパスの brush_flags に入る)。WORLD_* の組み合わせ
 var world_flags: int = 0
 ## 水草のそばの水が ときどきプランクトンになる(牧場が数の上限を見て切りかえる)
@@ -242,12 +249,23 @@ func request_cells(cb: Callable) -> void:
 func load_cells(data: PackedByteArray) -> bool:
 	if data.size() != width * height * 8:
 		return false
-	_pending_cells = data
+	# 壊れたセーブの物質番号が GPU 側の範囲外アクセスにならないよう、知らない物質は空気にする
+	var a := data.to_int32_array()
+	var n := MaterialDB.all().size()
+	for i in range(0, a.size(), 2):
+		if (a[i] & 0xFF) >= n:
+			a[i] = a[i] & ~0xFF
+	_pending_cells = a.to_byte_array()
 	return true
 
 
 ## 直線・矩形などを一度だけ置く(確率を無視して隙間なく塗る)
 func stamp(mode: int, shape: int, from: Vector2, to: Vector2, radius: float, material: int, flags: int = STAMP_SOLID) -> void:
+	# 置く物質(と「同じ物質だけ消す」の対象)は実在する番号だけ受ける。
+	# BRUSH_DAMAGE / BRUSH_HEAT では material は強さ・温度なので対象外
+	if (mode == BRUSH_PAINT or (mode == BRUSH_ERASE and (flags & STAMP_ONLY_MAT) != 0)) \
+			and (material < 0 or material >= MaterialDB.all().size()):
+		return
 	_stamps.append({ "mode": mode, "shape": shape, "pos": to, "prev": from, "radius": radius, "mat": material, "flags": flags })
 
 
@@ -315,9 +333,19 @@ func _process(delta: float) -> void:
 		_pushes = []
 	var cell_reqs := _cell_reqs
 	_cell_reqs = []
+	# レンダースレッドへ渡す物はここで写し取る(共有状態を直接触らせない)
+	var floor_reqs := _floor_reqs.duplicate()
+	_floor_reqs.clear()
+	var floor_gens := _floor_gen.duplicate()
+	var do_reset := _pending_reset
+	_pending_reset = false
+	var safe_brush_mat := brush_material
+	if (brush_mode == BRUSH_PAINT or (brush_mode == BRUSH_ERASE and (brush_flags & STAMP_ONLY_MAT) != 0)) \
+			and (safe_brush_mat < 0 or safe_brush_mat >= MaterialDB.all().size()):
+		safe_brush_mat = 0
 	if apply_brush:
 		stamps.push_front({ "mode": brush_mode, "shape": SHAPE_ROUND, "pos": brush_pos, "prev": _stroke_from,
-				"radius": brush_radius, "mat": brush_material, "flags": brush_flags })
+				"radius": brush_radius, "mat": safe_brush_mat, "flags": brush_flags })
 	var params := {
 		"steps": steps, "stamps": stamps, "explosions": _explosions, "pushes": _pushes if not paused else [],
 		"occ": occupancy_enabled,
@@ -330,7 +358,11 @@ func _process(delta: float) -> void:
 		"current_on": current_active,
 		"current_clear": _current_was_on and not current_active,
 		"sun": sun_power,
-		"mode": BRUSH_NONE, "mat": brush_material, "shape": SHAPE_ROUND, "flags": world_flags,
+		"ambient": ambient_temp, "particle_count": particle_count,
+		"move_iterations": move_iterations, "flow_passes": flow_passes,
+		"elec_passes": elec_passes, "light_blur_rounds": light_blur_rounds,
+		"reset": do_reset, "floor_reqs": floor_reqs, "floor_gens": floor_gens,
+		"mode": BRUSH_NONE, "mat": safe_brush_mat, "shape": SHAPE_ROUND, "flags": world_flags,
 		"radius": brush_radius, "pos": brush_pos, "prev": _stroke_from,
 		"fx_mode": tool_mode if not paused or tool_mode == FX_NONE else FX_NONE,
 		"fx_pos": tool_pos, "fx_radius": tool_radius, "fx_dir": tool_dir, "wind": wind,
@@ -375,7 +407,7 @@ func _rt_init() -> void:
 	_shader = _rd.shader_create_from_spirv(spirv)
 	_pipeline = _rd.compute_pipeline_create(_shader)
 
-	var init := _initial_cells()
+	var init := _initial_cells(ambient_temp)
 	for k in 2:
 		_cells[k] = _rd.storage_buffer_create(init.size(), init)
 
@@ -429,12 +461,11 @@ func _rt_init() -> void:
 func _rt_frame(params: Dictionary) -> void:
 	if not _gpu_ready:
 		return
-	if _pending_reset:
-		_pending_reset = false
-		var init := _initial_cells()
+	if params["reset"]:
+		var init := _initial_cells(params["ambient"])
 		for k in 2:
 			_rd.buffer_update(_cells[k], 0, init.size(), init)
-		_rd.buffer_clear(_part_buf, 0, particle_count * PARTICLE_STRIDE * 16)
+		_rd.buffer_clear(_part_buf, 0, params["particle_count"] * PARTICLE_STRIDE * 16)
 		var si := _support_init()
 		_rd.buffer_update(_sup_buf, 0, si.size(), si)
 		_rd.texture_clear(_trail, Color(0, 0, 0, 0), 0, 1, 0, 1)
@@ -442,7 +473,7 @@ func _rt_frame(params: Dictionary) -> void:
 	if ld.size() == width * height * 8:
 		for k in 2:
 			_rd.buffer_update(_cells[k], 0, ld.size(), ld)
-		_rd.buffer_clear(_part_buf, 0, particle_count * PARTICLE_STRIDE * 16)
+		_rd.buffer_clear(_part_buf, 0, params["particle_count"] * PARTICLE_STRIDE * 16)
 		var si2 := _support_init()
 		_rd.buffer_update(_sup_buf, 0, si2.size(), si2)
 		_rd.texture_clear(_trail, Color(0, 0, 0, 0), 0, 1, 0, 1)
@@ -468,8 +499,10 @@ func _rt_frame(params: Dictionary) -> void:
 	if bodies:
 		_rd.buffer_clear(_probe_buf, 0, MAX_BODY_SLOTS * PROBE_FIELDS * 4)
 		if body_count > 0:
-			var bd: PackedByteArray = (params["body_data"] as PackedInt32Array).to_byte_array()
+			var bd: PackedByteArray = (params["body_data"] as PackedInt32Array).slice(0, body_count * 2).to_byte_array()
 			_rd.buffer_update(_body_buf, 0, body_count * 8, bd)
+		# 前フレームの生き物情報が空きスロットに残らないよう、毎回消してから書く
+		_rd.buffer_clear(_cr_buf, 0, MAX_BODY_SLOTS * INFO_STRIDE * 4)
 		var cd: PackedByteArray = (params["cr_data"] as PackedFloat32Array).to_byte_array()
 		if cd.size() > 0:
 			_rd.buffer_update(_cr_buf, 0, mini(cd.size(), MAX_BODY_SLOTS * INFO_STRIDE * 4), cd)
@@ -521,14 +554,14 @@ func _rt_frame(params: Dictionary) -> void:
 		if params["fx_mode"] == FX_SUCTION:
 			_dispatch(cl, PASS_SUCK, Vector2i.ZERO, f, params, gx, gy)
 		_dispatch(cl, PASS_REACT, Vector2i.ZERO, f, params, gx, gy)
-		for it in move_iterations:
+		for it in params["move_iterations"]:
 			var off := MOVE_OFFSETS[it % 4]
 			_dispatch(cl, PASS_MOVE, off, f * 64 + it * 8, params, bx, by)
 			if wind_active:
 				_dispatch(cl, PASS_WIND, MOVE_OFFSETS[(it + 1) % 4], f * 64 + it * 8 + 7, params, bx, by)
-			for fp in flow_passes:
+			for fp in params["flow_passes"]:
 				_dispatch(cl, PASS_FLOW, Vector2i((off.x + fp + 1) % 2, off.y), f * 64 + it * 8 + fp + 1, params, bx, by)
-		for e in elec_passes:
+		for e in params["elec_passes"]:
 			_dispatch(cl, PASS_ELEC, Vector2i.ZERO, f * 16 + e, params, gx, gy)
 		_cur = 1 - _cur
 
@@ -540,9 +573,9 @@ func _rt_frame(params: Dictionary) -> void:
 			_dispatch(cl, PASS_SUPPORT, Vector2i(1 if k == SUPPORT_PASSES - 1 else 0, 0), frame * 32 + k, params, gx, gy)
 	if bodies and body_count > 0:
 		_dispatch(cl, PASS_PROBE, Vector2i.ZERO, frame, params, ceili(body_count / 64.0), 1)
-	_dispatch(cl, PASS_PARTICLES, Vector2i.ZERO, frame, params, ceili(particle_count / 64.0), 1)
+	_dispatch(cl, PASS_PARTICLES, Vector2i.ZERO, frame, params, ceili(params["particle_count"] / 64.0), 1)
 	_dispatch(cl, PASS_LIGHT_SEED, Vector2i.ZERO, frame, params, lx, ly)
-	for r in light_blur_rounds:
+	for r in params["light_blur_rounds"]:
 		_dispatch(cl, PASS_BLUR_H, Vector2i.ZERO, frame, params, lx, ly)
 		_dispatch(cl, PASS_BLUR_V, Vector2i.ZERO, frame, params, lx, ly)
 	_dispatch(cl, PASS_RENDER, Vector2i.ZERO, frame, params, gx, gy)
@@ -565,23 +598,26 @@ func _rt_frame(params: Dictionary) -> void:
 	for cb in params["cell_reqs"]:
 		_rd.buffer_get_data_async(_cells[_cur], _on_cells_read.bind(cb))
 
-	# 床さがし:四角の行ごとに、その幅だけ読む
-	for key in _floor_reqs:
-		var r: Rect2i = (_floor_reqs[key] as Rect2i).intersection(Rect2i(0, 0, width, height))
+	# 床さがし:四角の行ごとに、その幅だけ読む(依頼はメインスレッドで写し取った分)
+	var floor_reqs: Dictionary = params["floor_reqs"]
+	var floor_gens: Dictionary = params["floor_gens"]
+	for key in floor_reqs:
+		var gen: int = floor_gens.get(key, 0)
+		var r: Rect2i = (floor_reqs[key] as Rect2i).intersection(Rect2i(0, 0, width, height))
 		if r.size.x <= 0 or r.size.y <= 0:
-			_floor_res[key] = -1
+			_set_floor_res.call_deferred(key, -1, gen)
 			continue
-		var acc := { "rows": {}, "left": r.size.y, "rect": r, "key": key }
+		var acc := { "rows": {}, "left": r.size.y, "rect": r, "key": key, "gen": gen }
 		for y in range(r.position.y, r.end.y):
 			# ラムダではなく このノードのメソッドを bind して渡す(ノードが消えた後に届いても呼ばれない)
 			_rd.buffer_get_data_async(_cells[_cur], _on_floor_row.bind(acc, y),
 					(y * width + r.position.x) * 8, r.size.x * 8)
-	_floor_reqs.clear()
 
 
 ## 物質の値を あとから書きかえる(field = MaterialDB の F_* の番号 0〜10、comp = 0..3 の x y z w)。次のフレームから効く
 func set_material_value(material: int, field: int, comp: int, value: float) -> void:
-	if material < 0:
+	if material < 0 or material >= MaterialDB.MAX_MATERIALS or field < 0 or field >= MaterialDB.STRIDE \
+			or comp < 0 or comp > 3:
 		return
 	_mat_updates.append([((material * MaterialDB.STRIDE + field) * 4 + comp) * 4, value])
 
@@ -592,6 +628,7 @@ var _mat_updates: Array = []
 ## 床さがしをたのむ(key ごとに1つ。毎フレームたのみ直す)。結果は次のフレームから floor_of(key)
 func request_floor(key: int, r: Rect2i) -> void:
 	_floor_reqs[key] = r
+	_floor_gen[key] = int(_floor_gen.get(key, 0)) + 1
 
 
 ## たのんだ四角の中で いちばん高い「床になるセル」の行(セル座標)。床がなければ -1、まだ届いていなければ -2
@@ -602,6 +639,16 @@ func floor_of(key: int) -> int:
 func forget_floor(key: int) -> void:
 	_floor_reqs.erase(key)
 	_floor_res.erase(key)
+	# 世代は残す(忘れる前に出した依頼の古い結果を、あとから受け取らないため)
+	_floor_done_gen[key] = int(_floor_gen.get(key, 0))
+
+
+## 床さがしの結果をメインスレッドで受け取る。古い世代の結果では上書きしない
+func _set_floor_res(key: int, row: int, gen: int) -> void:
+	if gen <= int(_floor_done_gen.get(key, 0)):
+		return
+	_floor_done_gen[key] = gen
+	_floor_res[key] = row
 
 
 func _on_floor_row(data: PackedByteArray, acc: Dictionary, y: int) -> void:
@@ -622,7 +669,7 @@ func _on_floor_row(data: PackedByteArray, acc: Dictionary, y: int) -> void:
 				break
 		if best >= 0:
 			break
-	_floor_res[acc["key"]] = best
+	_set_floor_res.call_deferred(acc["key"], best, acc["gen"])
 
 
 ## 支えの初期値:全部「支えなし」(浮いている物は崩れない)
@@ -653,9 +700,9 @@ func _dispatch(cl: int, pass_id: int, offset: Vector2i, frame: int, params: Dict
 	b.encode_float(48, params["radius"])
 	b.encode_s32(52, params["mode"])
 	b.encode_float(56, params["time"])
-	b.encode_float(60, ambient_temp)
+	b.encode_float(60, params["ambient"])
 	b.encode_float(64, params["dt"])
-	b.encode_s32(68, particle_count)
+	b.encode_s32(68, params["particle_count"])
 	b.encode_s32(72, _light_size.x)
 	b.encode_s32(76, _light_size.y)
 	var fx_pos: Vector2 = params["fx_pos"]
@@ -724,8 +771,8 @@ func _current_size() -> int:
 	return ceili(width / 8.0) * ceili(height / 8.0)
 
 
-func _initial_cells() -> PackedByteArray:
-	var temp_bits := PackedFloat32Array([ambient_temp]).to_byte_array().decode_s32(0)
+func _initial_cells(temp: float) -> PackedByteArray:
+	var temp_bits := PackedFloat32Array([temp]).to_byte_array().decode_s32(0)
 	var arr := PackedInt32Array()
 	arr.resize(width * height * 2)
 	for i in width * height:

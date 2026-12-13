@@ -46,9 +46,19 @@ static func write(slot: String, header: Dictionary, body: Dictionary) -> bool:
 	f.store_var(header)
 	f.store_var(body)
 	f.close()
+	# 入れ替えの途中で落ちても旧セーブが残るよう、いったん .bak へ退避する
+	# (本体がなければ _open が .bak を読む)
+	var bak := p + ".bak"
+	if FileAccess.file_exists(bak):
+		DirAccess.remove_absolute(bak)
 	if FileAccess.file_exists(p):
-		DirAccess.remove_absolute(p)
-	return DirAccess.rename_absolute(tmp, p) == OK
+		if DirAccess.rename_absolute(p, bak) != OK:
+			return false
+	if DirAccess.rename_absolute(tmp, p) != OK:
+		if FileAccess.file_exists(bak):
+			DirAccess.rename_absolute(bak, p)
+		return false
+	return true
 
 
 ## 見出しだけ 読む(なければ {})
@@ -74,8 +84,13 @@ static func read_body(slot: String) -> Dictionary:
 
 static func _open(slot: String) -> FileAccess:
 	var p := path_of(slot)
-	if p == "" or not FileAccess.file_exists(p):
+	if p == "":
 		return null
+	if not FileAccess.file_exists(p):
+		# 入れ替えの途中で落ちた場合の退避分
+		p += ".bak"
+		if not FileAccess.file_exists(p):
+			return null
 	return FileAccess.open_compressed(p, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
 
 
@@ -85,8 +100,11 @@ static func exists(slot: String) -> bool:
 
 static func delete(slot: String) -> void:
 	var p := path_of(slot)
-	if p != "" and FileAccess.file_exists(p):
-		DirAccess.remove_absolute(p)
+	if p == "":
+		return
+	for q in [p, p + ".bak", p + ".tmp"]:
+		if FileAccess.file_exists(q):
+			DirAccess.remove_absolute(q)
 
 
 ## いちばん新しい セーブの スロット(なければ "")
