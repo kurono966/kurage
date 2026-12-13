@@ -23,7 +23,13 @@ const SEX_MARKS := ["♂", "♀"]
 ## 性格の遺伝子の強さ(2つ違う遺伝子を持つと、強いほうの性格が出る。同じ強さなら母から来たほうが出る)
 const TRAIT_DOMINANCE := [3, 2, 2, 0, 1]
 ## 遺伝子:性質ごとに [父から, 母から] の2つ
-const GENE_LOCI := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing"]
+const GENE_LOCI := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing",
+		"swim", "appetite", "growth", "lifespan", "fertility", "heat", "cold", "starve"]
+## 量で表す形質の定義と効き方(genetics.gd。tough もここ)
+const Genetics := preload("res://scripts/creatures/genetics.gd")
+## テスト用:0 でなければ 乱数を この値から決まった順に作る(同じ結果を くりかえせる)
+static var test_seed: int = 0
+static var _seed_n: int = 0
 ## 見た目の遺伝子の強さ(大きいほうが出る。同じなら母から来たほう)
 const BELL_DOMINANCE := [2, 1, 1, 1]      # まる が強い。ほかの形は両方そろうと出る
 const PATTERN_DOMINANCE := [0, 2, 1, 1]   # 模様なし は弱い
@@ -101,6 +107,12 @@ var wants_baby: bool = false   # CreatureWorld が見て赤ちゃんを産ませ
 var wants_spawn: bool = false  # CreatureWorld が見て水に精子を出させる(雄)
 var just_grew: bool = false
 var eaten: int = 0             # このフレームに食べたエサのセル数
+## 生態系:体にためた有機物。1 以上たまると マリンスノーとして出す(ecosystem.gd)。食べると たまり、水の中で動いているだけでも少しずつ たまる
+var snow_store: float = 0.0
+## 生態系:まわりの水の酸素(0〜1。牧場が 水そう全体の値を入れる)。少ないと苦しい
+var env_oxygen: float = 1.0
+const SNOW_PER_EATEN := 0.7      # 食べたセル 1 つあたり(残りは体になる)
+const SNOW_BASAL := 0.06         # 1 秒あたり(ふつうの大きさ。大きいほど多い)
 var _breed_t: float = 0.0
 var _doom: float = 0.0
 var _food_target: Variant = null
@@ -118,6 +130,25 @@ var toughness: float = 1.0       # たくましさ(0.7..1.45)。受けるダメ�
 var sex: int = Sex.FEMALE
 var genes: Dictionary = {}       # 性質 → [父から, 母から]
 var generation: int = 1          # 何代目か(はじめの3匹が1代目)
+## 量で表す形質の 出ている値(表現型。1.0 が ふつう。genetics.gd の TRAITS)。年齢などで さらに ゆれる
+var traits: Dictionary = {}
+## 生まれる時に起きた 突然変異 [{locus, from, to, kind}]
+var mutations: Array = []
+## 年齢(生まれてからの秒。はじめの くらげ は 途中から)と 寿命(秒)
+var life_t: float = 0.0
+var life_max: float = 1080.0
+## 体の能力(express が traits から決める)
+var ph_speed: float = 1.0        # 泳ぐ力の倍率
+var ph_flow: float = 1.0         # 水流との つながり(小さいほど 流されにくい)
+var ph_hunger: float = 1.0       # おなかの減りの倍率
+var ph_gain: float = 1.0         # 1 セル食べて ふえる おなかの倍率
+var ph_grow: float = 1.0         # 育つ速さの倍率
+var ph_breed: float = 1.0        # 精子を出すまでの時間の倍率
+var ph_fert: float = 1.0         # 受精しやすさ
+var ph_twin: float = 0.0         # ふたごの確率
+var ph_hot: float = 29.0         # 平気な水温の上
+var ph_cold: float = 10.0        # 平気な水温の下
+var babies_due: int = 1          # 雌:次に放す赤ちゃんの数
 ## 見た目(遺伝子から決まる。CreatureArt が描く)
 var bell: int = 0                ## 傘の形 CreatureArt.Bell
 var pattern: int = 0             ## 模様 CreatureArt.Pattern
@@ -214,7 +245,11 @@ var _contact_powder: Array[int] = [0, 0, 0, 0]
 
 func _init(p: Vector2, is_baby: bool = false) -> void:
 	pos = p
-	_rng.randomize()
+	if test_seed != 0:
+		_seed_n += 1
+		_rng.seed = hash(test_seed * 1000003 + _seed_n)
+	else:
+		_rng.randomize()
 	randomize_traits()
 	set_baby(is_baby)
 	age = _rng.randf() * 10.0
@@ -225,7 +260,7 @@ func _init(p: Vector2, is_baby: bool = false) -> void:
 func set_baby(b: bool) -> void:
 	baby = b
 	half_size = BABY_SIZE if b else Vector2(body_w() / 2.0, size_height(size) / 2.0 + 0.5)
-	swim_power = (22.0 if b else 30.0 + (body_w() - 15.0) * 1.5) * _swim_mult()
+	swim_power = (22.0 if b else 30.0 + (body_w() - 15.0) * 1.5) * _swim_mult() * ph_speed
 
 
 # ---------------- 個体差 ----------------
@@ -239,6 +274,8 @@ func randomize_traits() -> void:
 		genes[l] = [_random_allele(l), _random_allele(l)]
 	look_seed = _rng.randi()
 	express()
+	# はじめの くらげ は 寿命の途中から(0〜40%)
+	life_t = _rng.randf() * life_max * 0.4
 
 
 func _random_allele(locus: String) -> Variant:
@@ -261,7 +298,7 @@ func _random_allele(locus: String) -> Variant:
 		"horn", "wing":
 			return _rng.randi_range(1, 2) if _rng.randf() < RARE_ALLELE else 0
 		_:
-			return clampf(_rng.randfn(1.0, 0.18), 0.7, 1.45)
+			return Genetics.random_allele(locus, _rng)
 
 
 ## 強いほうの遺伝子(同じ強さなら2つ目 = 母から来たほう)
@@ -271,8 +308,20 @@ static func _dominant(pair: Array, dominance: Array) -> int:
 	return a if dominance[a] > dominance[b] else b
 
 
+## 足りない遺伝子(前の版の くらげ・古い記録)を ふつうの ばらつきで おぎなう
+func ensure_genes() -> void:
+	for l in GENE_LOCI:
+		if not genes.has(l) or not (genes[l] is Array) or genes[l].size() != 2:
+			genes[l] = [_random_allele(l), _random_allele(l)]
+
+
 ## 遺伝子から見た目と性質を決める
 func express() -> void:
+	ensure_genes()
+	# 量で表す形質(表現型)
+	for l in Genetics.ORDER:
+		traits[l] = Genetics.express_value(l, genes[l], Genetics.is_strong(look_seed, l))
+	_derive_abilities()
 	var s0: int = genes["size"][0]
 	var s1: int = genes["size"][1]
 	# 大きさ:2つの まん中(ちょうど間なら大きいほうへ)
@@ -284,7 +333,7 @@ func express() -> void:
 	var t0: int = genes["trait"][0]
 	var t1: int = genes["trait"][1]
 	personality = t0 if TRAIT_DOMINANCE[t0] > TRAIT_DOMINANCE[t1] else t1
-	toughness = clampf((float(genes["tough"][0]) + float(genes["tough"][1])) / 2.0 + (body_w() - 15.0) * 0.04, 0.7, 1.45)
+	toughness = clampf(float(traits["tough"]) + (body_w() - 15.0) * 0.04, 0.7, 1.45)
 	# 見た目:形と模様は強いほう、触手は まん中、角と羽は「ある」が強い(片方でも持っていれば出る)
 	bell = _dominant(genes["bell"], BELL_DOMINANCE)
 	pattern = _dominant(genes["pattern"], PATTERN_DOMINANCE)
@@ -294,8 +343,63 @@ func express() -> void:
 	set_baby(baby)
 
 
-## 遺伝子を1つ子に渡す(ごくまれに少し変わる)
+## 形質(traits)から 体の能力を決める。良い面と悪い面が いっしょに出る(genetics.gd の定数)
+func _derive_abilities() -> void:
+	var G := Genetics
+	var sw: float = traits["swim"]
+	var ap: float = traits["appetite"]
+	var gr: float = traits["growth"]
+	var lf: float = traits["lifespan"]
+	var fe: float = traits["fertility"]
+	var ht: float = traits["heat"]
+	var cd: float = traits["cold"]
+	var sv: float = traits["starve"]
+	var tg: float = traits["tough"]
+	ph_speed = pow(sw, G.SWIM_SPEED) * (1.0 - (sv - 1.0) * G.STARVE_SWIM) * (1.0 - (tg - 1.0) * G.TOUGH_SWIM)
+	ph_flow = clampf(1.0 - (sw - 1.0) * G.SWIM_FLOW, 0.6, 1.3)
+	ph_hunger = (1.0 + (sw - 1.0) * G.SWIM_HUNGER) * pow(ap, G.APPETITE_HUNGER) \
+			* (1.0 + G.TEMP_HUNGER * (maxf(ht - 1.0, 0.0) + maxf(cd - 1.0, 0.0))) * (1.0 + maxf(tg - 1.0, 0.0) * G.TOUGH_HUNGER)
+	ph_gain = pow(ap, G.APPETITE_GAIN)
+	ph_grow = gr * pow(ap, G.APPETITE_GROW) / pow(sv, G.STARVE_GROW)
+	ph_breed = pow(lf, G.LIFE_BREED) / pow(fe, G.FERT_BREED)
+	ph_fert = pow(fe, G.FERT_CATCH)
+	ph_twin = clampf((fe - 1.0) * G.FERT_TWIN, 0.0, 0.45)
+	ph_hot = G.COMFORT_HI + (ht - 1.0) * G.HEAT_SHIFT - maxf(cd - 1.0, 0.0) * G.CROSS_SHIFT
+	ph_cold = G.COMFORT_LO - (cd - 1.0) * G.COLD_SHIFT + maxf(ht - 1.0, 0.0) * G.CROSS_SHIFT
+	# 寿命:遺伝子 × 成長の速さ・繁殖力の代償 × その子だけの ゆらぎ(look_seed から。遺伝しない)
+	var wob := 1.0 + G.LIFE_SPREAD * (float(absi(hash(look_seed + 77)) % 2001) / 1000.0 - 1.0)
+	life_max = G.LIFE_BASE * lf * (1.0 - (gr - 1.0) * G.GROWTH_LIFE) * (1.0 - maxf(fe - 1.0, 0.0) * G.FERT_LIFE) * wob
+	life_max = maxf(life_max, G.LIFE_BASE * 0.3)
+
+
+## 年を とった(寿命を こえた)
+func is_old() -> bool:
+	return lifecycle and not baby and life_t > life_max
+
+
+## 年齢(日。1 日 = 60 秒)
+func age_days() -> float:
+	return life_t / 60.0
+
+
+## とくに高い形質・低い形質 [[キー, 値], ...](1 から遠い順に 2 つまで)
+func standout_traits(high: bool) -> Array:
+	var out := []
+	for l in Genetics.ORDER:
+		var v: float = traits.get(l, 1.0)
+		if (high and v >= 1.12) or (not high and v <= 0.88):
+			out.append([l, v])
+	out.sort_custom(func(a: Array, b: Array) -> bool: return absf(a[1] - 1.0) > absf(b[1] - 1.0))
+	return out.slice(0, 2)
+
+
+## 遺伝子を1つ子に渡す(ごくまれに少し変わる)。量で表す形質の変わり方は genetics.gd。変われば mutations に残す
 func _pass_allele(locus: String, allele: Variant) -> Variant:
+	if Genetics.TRAITS.has(locus):
+		var r: Array = Genetics.pass_allele(locus, float(allele), _rng)
+		if r[1] != "":
+			mutations.append({ "locus": locus, "from": float(allele), "to": r[0], "kind": r[1] })
+		return r[0]
 	if _rng.randf() >= (TENT_MUTATION if locus == "tent" else MUTATION_RATE):
 		return allele
 	match locus:
@@ -318,16 +422,22 @@ func _pass_allele(locus: String, allele: Variant) -> Variant:
 		"horn", "wing":
 			# 突然変異で 角・羽が生えたり なくなったりする
 			var r := _rng.randf()
-			return 0 if r < 0.5 else (1 if r < 0.75 else 2)
-		_:
-			return clampf(float(allele) + _rng.randfn(0.0, 0.12), 0.7, 1.45)
+			var v := 0 if r < 0.5 else (1 if r < 0.75 else 2)
+			if v != int(allele):
+				mutations.append({ "locus": locus, "from": float(allele), "to": float(v), "kind": "見た目" })
+			return v
+	return allele
 
 
 ## 両親から遺伝子を1つずつ受け継ぐ(それぞれの2つのうち、どちらが来るかは半々)。性別も半々
 func inherit(mother: Creature, f_genes: Dictionary, f_name: String, f_gen: int) -> void:
 	genes = {}
+	mutations = []
+	mother.ensure_genes()
 	for l in GENE_LOCI:
-		var from_f: Variant = f_genes[l][_rng.randi_range(0, 1)]
+		# 古い くらげ の遺伝子に その形質が なければ ふつうの値
+		var fp: Array = f_genes[l] if f_genes.has(l) else [_random_allele(l), _random_allele(l)]
+		var from_f: Variant = fp[_rng.randi_range(0, 1)]
 		var from_m: Variant = mother.genes[l][_rng.randi_range(0, 1)]
 		genes[l] = [_pass_allele(l, from_f), _pass_allele(l, from_m)]
 	sex = Sex.MALE if _rng.randf() < 0.5 else Sex.FEMALE
@@ -336,6 +446,7 @@ func inherit(mother: Creature, f_genes: Dictionary, f_name: String, f_gen: int) 
 	generation = maxi(mother.generation, f_gen) + 1
 	look_seed = _rng.randi()
 	express()
+	life_t = 0.0
 
 
 ## 卵を受け取れる雌か(おとなで、卵を抱いていなくて、水の中で元気)
@@ -481,8 +592,15 @@ func lineage() -> String:
 
 
 ## シェーダーに渡す色の情報(あざやかさ×100 の整数部 + 色相のずれ 0..1)
+## 暑さに強い子は 少し あたたかい色、寒さに強い子は 少し つめたい色。お年よりは 色が うすい
 func color_code() -> float:
-	return floorf(sat * 100.0) + fposmod(hue, 1.0) * 0.999
+	var h := hue
+	if float(traits.get("heat", 1.0)) >= Genetics.LOOK_HI:
+		h += 0.035
+	if float(traits.get("cold", 1.0)) >= Genetics.LOOK_HI:
+		h -= 0.035
+	var sa := sat * (0.7 if is_old() else 1.0)
+	return floorf(sa * 100.0) + fposmod(h, 1.0) * 0.999
 
 
 func _swim_mult() -> float:
@@ -515,6 +633,14 @@ func _hunger_mult() -> float:
 			m *= 1.25
 		Trait.GLUTTON:
 			m *= 1.15
+	m *= ph_hunger
+	# おなかが少ない時は 空腹耐性が高いほど 減りが おそい
+	if food < 0.3:
+		m /= pow(float(traits.get("starve", 1.0)), Genetics.STARVE_SLOW)
+	# 速い水流の中では 流されないよう がんばって つかれる(泳ぎが うまいほど 楽)
+	var cur := current.length() * submerged
+	if cur > Genetics.CURRENT_STRESS:
+		m *= 1.0 + (cur / Genetics.CURRENT_STRESS - 1.0) * Genetics.CURRENT_HUNGER / maxf(ph_speed, 0.4)
 	return m
 
 
@@ -547,7 +673,8 @@ func quake(power: float) -> void:
 func is_happy() -> bool:
 	if hangover_t > 0.0 or burning_t > 0.0 or drunk > 0.8:
 		return false
-	return not dead and state == State.SWIM and food > 0.3 and hp > 60.0 and temp > 5.0 and temp < 35.0
+	# 水温は その子の 平気な はんい(暑さ耐性・寒さ耐性)の中で しあわせ
+	return not dead and state == State.SWIM and food > 0.3 and hp > 60.0 and temp > ph_cold - 1.0 and temp < ph_hot + 1.0 and env_oxygen >= 0.3
 
 
 func tint() -> int:
@@ -576,7 +703,7 @@ func face() -> String:
 		return "ouch"
 	if drunk >= 0.25:
 		return "drunk"
-	if hydration < 0.4 or hp < 40.0 or food <= 0.05 or hangover_t > 0.0:
+	if hydration < 0.4 or hp < 40.0 or food <= 0.05 or hangover_t > 0.0 or (submerged > 0.5 and env_oxygen < 0.3):
 		return "sad"
 	if eaten > 0 or (emote == "もぐもぐ" and emote_t > 0.0):
 		return "happy"
@@ -798,10 +925,25 @@ func _update_condition(dt: float) -> void:
 	if hydration <= 0.0:
 		_hurt(2.0 * dt)
 	if food <= 0.0 and lifecycle:
-		_hurt(1.5 * dt)
+		_hurt(1.5 * Genetics.STARVE_HURT * dt / pow(float(traits.get("starve", 1.0)), Genetics.STARVE_HURT))
+	# 水温:平気な はんい(暑さ耐性・寒さ耐性で決まる)の外では 体調を くずす
+	if submerged > 0.5 and lifecycle and state != State.FROZEN:
+		var over := maxf(temp - ph_hot, 0.0) + maxf(ph_cold - temp, 0.0)
+		if over > 0.0:
+			_hurt(over * Genetics.HEAT_HURT * dt)
+			if emote_t <= 0.0 and _rng.randf() < dt * 0.12:
+				say("あつくて ぐったり…" if temp > ph_hot else "さむい…", 1.3)
+	# マリンスノーのもと:食べた分と、水の中で生きている分
+	if submerged > 0.5 and state != State.FROZEN and state != State.FAINT:
+		snow_store += eaten * SNOW_PER_EATEN + dt * SNOW_BASAL * body_w() / 15.0 * (0.5 if baby else 1.0)
+	# 酸素不足:水の中で 酸素が少ないと苦しい(元気が減る)
+	if submerged > 0.5 and env_oxygen < 0.3:
+		_hurt((0.3 - env_oxygen) * 12.0 * dt)
+		if emote_t <= 0.0 and _rng.randf() < dt * 0.15:
+			say("くるしい…", 1.4)
 	# 水の中で落ち着いていると元気が戻る(おなかが空っぽだと戻らない)
-	if submerged > 0.5 and temp < 40.0 and temp > 0.0 and (food > 0.05 or not lifecycle) and hangover_t <= 0.0 and drunk < 0.8:
-		hp = minf(hp + 3.0 * dt * (1.2 if personality == Trait.CALM else 1.0), 100.0)
+	if submerged > 0.5 and temp < minf(40.0, ph_hot + 2.0) and temp > maxf(0.0, ph_cold - 2.0) and (food > 0.05 or not lifecycle) and hangover_t <= 0.0 and drunk < 0.8 and env_oxygen >= 0.3:
+		hp = minf(hp + 3.0 * dt * (1.2 if personality == Trait.CALM else 1.0) * (0.5 if is_old() else 1.0), 100.0)
 	if hp <= 0.0 and state != State.FAINT:
 		state = State.FAINT
 		_faint_t = 6.0
@@ -921,7 +1063,7 @@ func _update_life(dt: float) -> void:
 	# おなか
 	food = maxf(food - dt / (80.0 if baby else 100.0) * _hunger_mult(), 0.0)
 	if eaten > 0 and state != State.FAINT:
-		food = minf(food + eaten * (0.05 if personality == Trait.GLUTTON else 0.04), 1.0)
+		food = minf(food + eaten * (0.05 if personality == Trait.GLUTTON else 0.04) * ph_gain, 1.0)
 		if emote_t <= 0.2:
 			say("もぐもぐ", 0.8)
 	_hungry_say_t -= dt
@@ -930,7 +1072,7 @@ func _update_life(dt: float) -> void:
 		say("おなかすいた", 1.5)
 	# 成長
 	if baby and food > 0.25 and state != State.FAINT:
-		grow += dt / GROW_TIME
+		grow += dt / GROW_TIME * ph_grow
 		if grow >= 1.0:
 			set_baby(false)
 			just_grew = true
@@ -939,17 +1081,26 @@ func _update_life(dt: float) -> void:
 	if sex == Sex.MALE and not baby and is_happy() and food > 0.6 and submerged > 0.5:
 		var near := personality == Trait.SOCIAL and friend != null and friend.pos.distance_to(pos) < 30.0
 		_breed_t += dt * (1.35 if near else 1.0)
-		if _breed_t >= SPAWN_TIME:
+		if _breed_t >= SPAWN_TIME * ph_breed:
 			_breed_t = 0.0
 			wants_spawn = true
-			food -= 0.12
+			food -= 0.12 * pow(float(traits["fertility"]), Genetics.FERT_COST)
 	# 雌は受精した卵を抱いて育て、赤ちゃんを放す(気絶している間は育たない)
 	if brooding and state != State.FAINT:
 		_brood_t += dt
 		if _brood_t >= BROOD_TIME:
 			brooding = false
 			wants_baby = true
-			food = maxf(food - 0.3, 0.0)
+			babies_due = 2 if _rng.randf() < ph_twin else 1
+			food = maxf(food - 0.3 * babies_due * pow(float(traits["fertility"]), Genetics.FERT_COST), 0.0)
+	# 年を とる:寿命を こえると 少しずつ 弱り、いつか おほしさまになる(1 日ごとに なりやすい)
+	life_t += dt
+	if is_old() and state != State.GRABBED:
+		var over_days := (life_t - life_max) / 60.0
+		if _rng.randf() < dt * Genetics.OLD_DEATH * (1.0 + over_days):
+			cause = "old"
+			dead = true
+			return
 	# 気絶したまま、つらい状態が続くと死ぬ
 	if state == State.FAINT:
 		var harsh := temp > 50.0 or temp < -3.0 or (hydration <= 0.0 and submerged < 0.3) \
@@ -1048,10 +1199,10 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 				if tf.length() > 18.0:
 					dir = tf.normalized() * 1.2 + dir * 0.5
 			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)
-			if food < (0.85 if personality == Trait.GLUTTON else 0.65):
+			if food < (0.85 if personality == Trait.GLUTTON else 0.65) + (float(traits["appetite"]) - 1.0) * Genetics.APPETITE_SEEK:
 				_food_search_t -= _action_t
 				if _food_search_t <= 0.0:
-					_food_search_t = 1.5
+					_food_search_t = 1.5 / clampf(float(traits["appetite"]), 0.6, 1.6)
 					_food_target = world.nearest_food(pos)
 				if _food_target != null:
 					var tf: Vector2 = (_food_target as Vector2) - pos
@@ -1069,7 +1220,7 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 					dir = tf.normalized() * 2.0 + dir * 0.2
 					_action_t *= 0.5
 			dir = _drunk_dir(dir.normalized())
-			var pw := swim_power * (1.0 if hydration > 0.3 else 0.6) * (0.6 if hangover_t > 0.0 else 1.0)
+			var pw := swim_power * (1.0 if hydration > 0.3 else 0.6) * (0.6 if hangover_t > 0.0 else 1.0) * (0.8 if is_old() else 1.0)
 			# よっぱらいは せかせか ふらふら
 			if drunk > 0.25:
 				_action_t *= 1.0 - minf(drunk, 1.0) * 0.4
@@ -1121,7 +1272,7 @@ func _physics(dt: float, gv: Vector2, ext: Vector2, pr: PackedInt32Array) -> voi
 	# 上に積もった粉に押される
 	vel += gv * minf(load, 40) * 1.5 * dt
 	# 抵抗(水の中では まわりの水に対して。流れがあれば運ばれる)
-	var flow := current * submerged
+	var flow := current * submerged * ph_flow
 	vel = flow + (vel - flow) * exp(-(0.4 + 3.5 * submerged) * dt)
 
 	if grabbed:
@@ -1162,3 +1313,30 @@ func _physics(dt: float, gv: Vector2, ext: Vector2, pr: PackedInt32Array) -> voi
 
 	vel = vel.limit_length(MAX_SPEED)
 	pos += vel * dt
+
+
+# ---------------- 保存 ----------------
+
+## 遺伝情報と 個体の記録を 辞書にする(保存用)
+func to_dict() -> Dictionary:
+	return { "v": 2, "genes": genes.duplicate(true), "sex": sex, "nickname": nickname, "generation": generation,
+		"look_seed": look_seed, "life_t": life_t, "born_day": born_day, "children": children,
+		"father": father_name, "mother": mother_name, "baby": baby, "grow": grow, "mutations": mutations.duplicate(true) }
+
+
+## 辞書から もどす。古い記録で 足りない遺伝子は ふつうの ばらつきで おぎなう(ensure_genes)
+func from_dict(d: Dictionary) -> void:
+	genes = (d.get("genes", {}) as Dictionary).duplicate(true)
+	sex = int(d.get("sex", sex))
+	nickname = String(d.get("nickname", nickname))
+	generation = int(d.get("generation", 1))
+	look_seed = int(d.get("look_seed", look_seed))
+	born_day = int(d.get("born_day", 0))
+	children = int(d.get("children", 0))
+	father_name = String(d.get("father", ""))
+	mother_name = String(d.get("mother", ""))
+	mutations = (d.get("mutations", []) as Array).duplicate(true)
+	grow = float(d.get("grow", 0.0))
+	baby = bool(d.get("baby", false))
+	express()
+	life_t = float(d.get("life_t", life_max * 0.2))

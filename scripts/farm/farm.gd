@@ -14,6 +14,8 @@ const BrushCursor := preload("res://scripts/brush_cursor.gd")
 const TankGen := preload("res://scripts/farm/tank_gen.gd")
 const SharksScript := preload("res://scripts/creatures/sharks.gd")
 const CrabsScript := preload("res://scripts/creatures/crabs.gd")
+const EcosystemScript := preload("res://scripts/farm/ecosystem.gd")
+const PopulationScript := preload("res://scripts/farm/population.gd")
 const CurrentViewScript := preload("res://scripts/farm/current_view.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
@@ -44,17 +46,19 @@ enum Tool { MATERIAL, ERASE, GRAB, INSPECT, CURRENT }
 
 ## [物質名, 1セルあたりのインク]
 const MATERIALS := [
-	["food", 0.6], ["plankton", 0.5], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
-	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6],
+	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
+	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
-	{ "label": "エサ", "items": ["food", "plankton"] },
+	{ "label": "エサ", "items": ["food", "daphnia"] },
 	{ "label": "液体", "items": ["water", "alcohol", "lava"] },
 	# 粉体:落ちて積もる物(砂・石つぶ・落ち葉)。固体:その場から動かない物
 	{ "label": "粉体", "items": ["sand", "stone", "leaf"] },
 	{ "label": "固体", "items": ["wood", "bedrock", "ice", "metal", "glass"] },
-	{ "label": "植物", "items": ["plant"] },
+	{ "label": "植物", "items": ["plant", "plankton"] },
+	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
+	{ "label": "火", "items": ["fire", "oil"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
@@ -66,7 +70,7 @@ const CURRENT_RADIUS := 14.0
 const INK_LOCK_TIME := 1.0     # インクが 0 になったら、この秒数は置くのも消すのもできない
 ## 置く音の高さ(物質ごと)
 const PLACE_PITCH := { "food": 1.3, "plankton": 1.5, "water": 0.85, "alcohol": 1.1, "leaf": 1.4, "plant": 1.25, "sand": 1.0, "wood": 0.9, "stone": 0.7,
-		"ice": 1.5, "metal": 1.8, "glass": 1.65, "lava": 0.6, "bedrock": 0.55 }
+		"ice": 1.5, "metal": 1.8, "glass": 1.65, "lava": 0.6, "bedrock": 0.55, "fire": 0.75, "oil": 0.8 }
 ## ふきだし → 効果音
 const EMOTE_SFX := { "もぐもぐ": "eat", "ビリビリ": "zap", "あちち": "ouch", "!!": "ouch", "❄": "freeze",
 		"きゅう…": "faint", "むぎゅ": "squish", "…はっ": "ready", "ぷはっ": "ready",
@@ -98,6 +102,7 @@ const EVENTS := {
 	"shark": ["にわかサメ", "空からサメがふってくる! くらげを食べてしまう。屋根で受けるか、つかんで水から出そう(溶岩や電気も苦手)", Color(0.7, 0.85, 1.4), 3],
 	"bomb": ["爆弾低気圧", "空から爆弾がふってくる! 何かに当たると、少しして爆発する(水の中では ゆっくり しずむ)。屋根で受け止めよう(屋根は こわれる)。くらげは水草に隠れると やりすごせる", Color(1.7, 0.8, 0.5), 4],
 	"crab": ["蟹曜日", "空からカニが ふってくる! カニは そのまま水そうに住みつき、底に落ちたエサやプランクトンを横取りして食べる。数が多すぎたら つかんで外へ出そう(溶岩に落ちると ゆであがる)", Color(1.6, 0.6, 0.45), 2],
+	"wildfire": ["山火事", "風に のって 火の粉が とんでくる! 木の屋根・落ち葉・乾いた水草・油に燃えうつり、煙が水面を おおうと 水に酸素が とけにくくなる。金属・ガラス・石の屋根で受けるか、水をかけて消そう(火は 消すツールでも消せる)", Color(1.8, 0.7, 0.3), 3],
 	"quake": ["地震", "大きくゆれて、置いた物にひびが入る(金属はじょうぶ)。水そうにも穴があくかも", Color(1.5, 1.05, 0.7), 3],
 }
 
@@ -186,10 +191,10 @@ var _event_timer: float = 0.0
 var _volcano_x: float = 0.0
 var _food_t: float = 3.0
 ## プランクトン・ミジンコが自然に湧く(水そうの中の数が上限より少ないとき)
-const PLANKTON_INTERVAL := 7.0
-const PLANKTON_CAP := 260          # プランクトン + ミジンコ のセルの数の上限(自然に湧く分)
-var _plankton_t: float = 4.0
-var _plankton_n: int = 0           # 今の数(sim.stats_updated で 20 フレームごと)
+## 生態系(マリンスノーを まん中にした 食べものの めぐり。ecosystem.gd)
+var eco = EcosystemScript.new()
+## くらげ 集団の記録(世代・突然変異・日ごとの形質。進化の表示 G キー)
+var population = PopulationScript.new()
 var _last_event: String = ""
 var _paused: bool = false
 var _painting: bool = false
@@ -242,7 +247,7 @@ var _quake_cracked: bool = false
 var _pan_anchor: Variant = null   # 中ボタンでつかんだ世界の位置
 var _mid_grab: bool = false       # 中ボタンで生き物をつかんでいる
 ## スポイト:この物質の上で右クリックしたら、置ける物質のうち これをえらぶ(ぬれた落ち葉 → 落ち葉 など)
-const SPOIT_ALIAS := { "wet_leaf": "leaf", "daphnia": "plankton" }
+const SPOIT_ALIAS := { "wet_leaf": "leaf" }
 
 
 func _ready() -> void:
@@ -269,6 +274,7 @@ func _ready() -> void:
 		born_count += 1
 		sfx.play("born", 1.0, 0.0, 0.3)
 		c.born_day = day
+		population.on_born(c, day)
 		popup("赤ちゃん!(%s)" % ("男の子" if c.sex == Creature.Sex.MALE else "女の子"), c.pos, Color(1.5, 0.9, 1.3))
 		if c.rare_look() != "":
 			popup("めずらしい! %sの赤ちゃん" % c.rare_look(), c.pos + Vector2(0, -12), Color(1.6, 1.4, 0.6))
@@ -339,6 +345,7 @@ func _ready() -> void:
 	readout.setup(sim, func(screen: Vector2) -> bool: return over or hud.is_point_over_ui(screen))
 	sim.cell_inspected.connect(func(m: int, _t: float) -> void: _cursor_mat = m)
 	sim.stats_updated.connect(_on_sim_stats)
+	sim.eco_counted.connect(eco.on_counted)
 
 	_fx = Node2D.new()
 	_fx.z_index = 7
@@ -350,6 +357,10 @@ func _ready() -> void:
 		var d: Dictionary = MaterialDB.all()[MaterialDB.id_of(m[0])]
 		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"] })
 	hud.build(mats, CATEGORIES)
+	hud.eco_panel.eco = eco
+	hud.evo_panel.population = population
+	hud.evo_panel.creatures = creatures
+	hud.speed_cycled.connect(_cycle_speed)
 	hud.dev_panel.build(EVENTS)
 	hud.dev_panel.event_requested.connect(_dev_event)
 	hud.dev_panel.action_requested.connect(_dev_action)
@@ -424,6 +435,9 @@ func _new_game(seed: int = -1) -> void:
 	crabs.clear()
 	current.clear()
 	var t := _build_tank()
+	eco.reset()
+	population.reset()
+	_seed_plankton()
 	_air_stones = t["air_stones"]
 	_air_check_t = 2.0
 	reset_view()
@@ -436,6 +450,9 @@ func _new_game(seed: int = -1) -> void:
 		c.food = 0.6
 		if n < 2:
 			c.sex = first_sex[n]
+		# はじめの3匹は 若い
+		c.life_t = c.life_max * randf_range(0.0, 0.1)
+		population.add_founder(c)
 		n += 1
 	for c in creatures.creatures:
 		tent_record = maxf(tent_record, c.tent_len)
@@ -502,9 +519,11 @@ func _build_tank() -> Dictionary:
 
 
 func _process(delta: float) -> void:
-	_update_camera(delta)
+	# カメラと操作は 速さを上げても ふつうの速さ(Engine.time_scale で のびた分を もどす)
+	var real_delta := delta / maxf(Engine.time_scale, 0.01)
+	_update_camera(real_delta)
 	var cell := _mouse_cell()
-	_update_input(delta, cell)
+	_update_input(real_delta, cell)
 	creatures.set_grab_target(cell)
 	sharks.set_grab_target(cell)
 	crabs.set_grab_target(cell)
@@ -528,7 +547,8 @@ func _process(delta: float) -> void:
 		_update_day(dt)
 		_update_ink(dt)
 		_update_food(dt)
-		_update_plankton(dt)
+		eco.update(dt, sim, creatures.creatures, _air_stones.size(), rng,
+				Rect2(tank_l, water_top, tank_r - tank_l, floor_y - water_top))
 		_update_wind(dt)
 		_update_current(dt, cell)
 		_update_bombs(dt)
@@ -569,6 +589,7 @@ func _update_day(dt: float) -> void:
 
 	if day_t >= DAY_LENGTH:
 		day_t = 0.0
+		population.sample_day(creatures.creatures, day)
 		day += 1
 		event_id = ""
 		event_left = 0.0
@@ -616,6 +637,9 @@ func _start_event() -> void:
 			sfx.play("gust", 1.0, 0.0, 0.5)
 		"crab":
 			_crabs_dropped = 0
+		"wildfire":
+			# 火の粉は 風上から(ふだんの風の向き。なければ どちらか)
+			_fire_side = -signf(breeze.x) if absf(breeze.x) > 0.02 else (1.0 if rng.randf() < 0.5 else -1.0)
 		"quake":
 			_quake_amp = 0.0
 			_quake_burst = 0.0
@@ -657,6 +681,8 @@ func _tick_event(dt: float) -> void:
 						rng.randf_range(1.5, 2.5), MaterialDB.id_of("lava"), FallingSandSim.STAMP_SOLID)
 		"gale":
 			_tick_gale(dt, s)
+		"wildfire":
+			_tick_wildfire(s)
 		"rain":
 			_tick_rain(s)
 		"shark":
@@ -988,7 +1014,7 @@ func _update_wind(dt: float) -> void:
 	var gust := clampf(0.55 + _breeze_noise.get_noise_2d(_wind_time * BREEZE_GUST, 100.0) * 0.9, 0.0, 1.0)
 	var lift := _breeze_noise.get_noise_2d(_wind_time * 0.05, 200.0) * 0.06
 	breeze = Vector2(dir * BREEZE_MAX * gust, lift * gust)
-	if not event_active or event_id != "gale":
+	if not event_active or (event_id != "gale" and event_id != "wildfire"):
 		_wind_extra = _wind_extra.move_toward(Vector2.ZERO, dt * 0.5)
 	if not event_active or event_id != "quake":
 		_ground_accel = 0.0
@@ -1063,34 +1089,71 @@ func _end_event() -> void:
 	event_id = ""
 
 
-## プランクトンの群れ(ときどきミジンコ)が水の中の どこかに湧く。
-## これとは別に、水草のそばの水からも ぽつぽつ湧く(sand_sim.glsl。数が上限より少ない間だけ許す)
-func _update_plankton(dt: float) -> void:
-	_plankton_t -= dt
-	if _plankton_t > 0.0:
-		return
-	_plankton_t = PLANKTON_INTERVAL * rng.randf_range(0.7, 1.3)
-	if _plankton_n >= PLANKTON_CAP or floor_y - water_top < 12.0:
-		return
-	var p := Vector2(rng.randf_range(tank_l + 12, tank_r - 12), rng.randf_range(water_top + 6, floor_y - 10))
-	var daph := rng.randf() < 0.3
-	var m := MaterialDB.id_of("daphnia" if daph else "plankton")
-	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, 2.5 if daph else 4.5, m, 0)
+## はじめの水そうに 植物プランクトンと 動物プランクトンの群れを いくつか入れる(生態系の たね)
+func _seed_plankton() -> void:
+	for k in 5:
+		var p := Vector2(rng.randf_range(tank_l + 20, tank_r - 20), rng.randf_range(water_top + 8, floor_y - 14))
+		var zoo := k >= 3
+		sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, 3.0 if zoo else 5.0,
+				MaterialDB.id_of("daphnia" if zoo else "plankton"), 0)
 
 
 func _on_sim_stats(counts: PackedInt32Array) -> void:
-	var a := MaterialDB.id_of("plankton")
-	var b := MaterialDB.id_of("daphnia")
-	if counts.size() > maxi(a, b):
-		_plankton_n = counts[a] + counts[b]
-	sim.world_flags = FallingSandSim.WORLD_PLANT_PLANKTON if _plankton_n < PLANKTON_CAP else 0
+	eco.on_stats(counts)
+	_update_fire_watch(counts)
 
 
+# ---------------- 火事 ----------------
+
+## 山火事:火の粉が ふってくる側(-1 左 / 1 右)
+var _fire_side: float = 1.0
+## 燃えている(火・青い炎)セルの数と、火事の知らせ
+var fire_cells: int = 0
+var _fire_alarm: bool = false
+const FIRE_ALARM := 40          # 燃えている セルが これより多いと「火事だ!」
+const FIRE_CALM := 6            # これより少なくなると「火が消えた」
+
+
+## 山火事:風上の空から 火の粉が 風に のって ななめに ふってくる。風も 少し強まる
+func _tick_wildfire(s: float) -> void:
+	if _event_timer > 0.0:
+		return
+	_event_timer = 0.09 / s
+	var w := tank_r - tank_l
+	# 風上の はしから 水そうの まん中くらいまで
+	var x := (tank_l - 20.0 if _fire_side < 0.0 else tank_r + 20.0) - _fire_side * rng.randf_range(0.0, w * 0.75)
+	var p := Vector2(x, sky_y() + rng.randf_range(0.0, 10.0))
+	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, rng.randf_range(0.8, 1.6), MaterialDB.id_of("ember"),
+			FallingSandSim.STAMP_SOLID)
+	# 風下へ 少し強い風(火の粉を 水そうの上へ運ぶ)
+	_wind_extra = _wind_extra.move_toward(Vector2(-_fire_side * 0.18 * minf(s, 1.6), 0.0), 0.02)
+
+
+## 燃えている セルを数えて、火事を知らせる(出来事の 山火事でも、プレイヤーの火・かみなり・溶岩からの火でも)
+func _update_fire_watch(counts: PackedInt32Array) -> void:
+	var f_id := MaterialDB.id_of("fire")
+	var b_id := MaterialDB.id_of("blue_fire")
+	if counts.size() <= maxi(f_id, b_id):
+		return
+	fire_cells = counts[f_id] + counts[b_id]
+	if not _fire_alarm and fire_cells > FIRE_ALARM:
+		_fire_alarm = true
+		hud.banner("火事だ!", "水をかけるか、消すツールで火を消そう。煙が水面をおおうと 酸素が へる", Color(1.9, 0.6, 0.25), 2.0)
+		sfx.play("event", 1.3, -2.0)
+	elif _fire_alarm and fire_cells < FIRE_CALM:
+		_fire_alarm = false
+		hud.banner("火が消えた", "", Color(0.8, 1.2, 0.9), 1.2)
+
+
+## 自然に流れてくるエサ(従来の受け身の供給)。生態系が育つまでの 救済として、
+## はじめの 2 日と、動物プランクトンが少ない時だけ 流れてくる
 func _update_food(dt: float) -> void:
 	_food_t -= dt
 	if _food_t > 0.0:
 		return
 	_food_t = FOOD_INTERVAL
+	if day > 2 and eco.zoo >= eco.ZOO_LOW * 3:
+		return
 	var p := Vector2(rng.randf_range(tank_l + 10, tank_r - 10), water_top + rng.randf_range(2, 8))
 	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, 1.6, MaterialDB.id_of("food"), FallingSandSim.STAMP_SOLID)
 
@@ -1112,7 +1175,13 @@ func _check_fallen() -> void:
 
 
 func _on_died(c: Creature) -> void:
-	popup("サメに食べられた…" if c.cause == "shark" else "おほしさまに なった…", c.pos, Color(1.3, 1.2, 0.6))
+	var msg := "おほしさまに なった…"
+	if c.cause == "shark":
+		msg = "サメに食べられた…"
+	elif c.cause == "old":
+		msg = "%s は 寿命を まっとうした(%.1f 日)" % [c.nickname, c.age_days()]
+	popup(msg, c.pos, Color(1.3, 1.2, 0.6))
+	population.on_died(c, day)
 	sfx.play("died", 1.0, 0.0, 0.3)
 	var wave := Shockwave.new()
 	wave.radius = 30.0
@@ -1282,6 +1351,14 @@ func _unhandled_input(event: InputEvent) -> void:
 				sfx.play("click")
 			KEY_L:
 				hud.jelly_list.toggle()
+				sfx.play("click")
+			KEY_O:
+				hud.eco_panel.toggle()
+				sfx.play("click")
+			KEY_T:
+				_cycle_speed()
+			KEY_G:
+				hud.evo_panel.toggle()
 				sfx.play("click")
 			KEY_M:
 				var muted := Sfx.toggle_mute()
@@ -1680,6 +1757,28 @@ func _selected_pos() -> Variant:
 	if _selected is Dictionary:
 		return (_selected as Dictionary)["pos"]
 	return null
+
+
+## 時間の速さ ×1〜×4(Engine.time_scale。水そう・生き物・日の進みが まとめて速くなる)。
+## シミュレーションの 1 フレームに進める歩数の上限も 速さに合わせて広げる
+const SPEEDS := [1, 2, 3, 4]
+var speed_k: int = 1
+
+
+func _cycle_speed() -> void:
+	set_speed(SPEEDS[(SPEEDS.find(speed_k) + 1) % SPEEDS.size()])
+	sfx.play("click")
+
+
+func set_speed(k: int) -> void:
+	speed_k = clampi(k, 1, 4)
+	Engine.time_scale = float(speed_k)
+	sim.max_steps_per_frame = 4 + 2 * (speed_k - 1)
+	hud.set_speed(speed_k)
+
+
+func _exit_tree() -> void:
+	Engine.time_scale = 1.0
 
 
 func _set_paused(p: bool) -> void:

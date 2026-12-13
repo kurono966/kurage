@@ -20,7 +20,10 @@ const MAX_MATERIALS := 64
 const STRIDE := 11
 
 const BEHAVIORS := { "empty": 0, "static": 1, "powder": 2, "liquid": 3, "gas": 4, "heavy": 5 }
-const STYLES := { "flat": 0, "bevel": 1, "liquid": 2, "metal": 3, "fire": 4, "lava": 5, "gas": 6, "glass": 7, "crystal": 8, "spark": 9, "sprite": 10, "plant": 11, "airstone": 12, "rock": 13, "plankton": 14, "daphnia": 15 }
+const STYLES := { "flat": 0, "bevel": 1, "liquid": 2, "metal": 3, "fire": 4, "lava": 5, "gas": 6, "glass": 7, "crystal": 8, "spark": 9, "sprite": 10, "plant": 11, "airstone": 12, "rock": 13, "plankton": 14, "daphnia": 15, "snow": 16 }
+## pack_gpu の欄の番号(FallingSandSim.set_material_value で使う)
+const F_LO := 6
+const F_LIFE := 8
 
 ## 省略したキーはこの値になる
 const DEFAULTS := {
@@ -119,7 +122,7 @@ const DEFINITIONS: Array[Dictionary] = [
 	{ "name": "wood", "label": "木材", "palette": true, "toughness": 1.0, "break_to": "wood_chips",
 		"color_a": Color(0.45, 0.28, 0.14), "color_b": Color(0.36, 0.21, 0.10),
 		"conductivity": 0.08, "capacity": 2.0,
-		"ignite_temp": 260.0, "burn_prob": 0.03, "burn_residue": "ash", "residue_prob": 0.3 },
+		"ignite_temp": 260.0, "burn_prob": 0.012, "burn_residue": "ash", "residue_prob": 0.3 },
 	{ "name": "metal", "label": "金属", "palette": true, "style": "metal", "conductive": true, "blast_resist": true,
 		"toughness": 4.0, "break_to": "scrap",
 		"color_a": Color(0.55, 0.58, 0.64), "color_b": Color(0.62, 0.65, 0.70),
@@ -174,23 +177,27 @@ const DEFINITIONS: Array[Dictionary] = [
 		"emission": Color(0.12, 0.35, 0.1),
 		"density": 1.05, "dispersion": 0.6, "move_prob": 0.12, "conductivity": 0.2, "capacity": 1.0,
 		"ignite_temp": 200.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.5, "spawn_prob": 0.08 },
-	# 生きたプランクトン:水の中をふわふわ ただよう小さなつぶ(sand_sim.glsl の ST_PLANKTON)。くらげが食べる。
-	# 水から出ると しばらくして死んで エサ(food)になる。熱いと煮えて エサになる。ほのかに光る
-	{ "name": "plankton", "label": "プランクトン", "palette": true, "behavior": "powder", "style": "plankton", "edible": true,
+	# 植物プランクトン:水の中をふわふわ ただよう 青緑の小さなつぶ(sand_sim.glsl の ST_PLANKTON)。くらげは食べない(動物プランクトンが食べる)。
+	# 栄養塩と日ざしで となりの水に ふえる(1ステップの確率 = low_prob の欄。生態系 ecosystem.gd が書きかえる。低温の変化は -1000℃ で使わない)。
+	# 寿命:水の中で 1ステップに life_min の確率で死ぬ(life_max は 0)。死がい・水から出た・煮えた → マリンスノー
+	{ "name": "plankton", "label": "植物プランクトン", "palette": true, "behavior": "powder", "style": "plankton",
 		"color_a": Color(0.45, 1.0, 0.8), "color_b": Color(0.75, 1.0, 0.55),
 		"emission": Color(0.15, 0.45, 0.35),
 		"density": 1.0, "dispersion": 0.3, "move_prob": 0.03, "conductivity": 0.2, "capacity": 1.0,
-		"high_temp": 42.0, "high_to": "food", "high_prob": 0.01,
+		"high_temp": 42.0, "high_to": "marine_snow", "high_prob": 0.01,
+		"low_temp": -1000.0, "low_prob": 0.0,
 		"ignite_temp": 200.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.5,
-		"life_to": "food", "spawn_prob": 0.25 },
+		"life_min": 0.00012, "life_to": "marine_snow", "spawn_prob": 0.25 },
 	# ミジンコ:プランクトンより大きく、ぴょんぴょん はねるように泳ぐ(ST_DAPHNIA)。くらげが食べる
-	{ "name": "daphnia", "label": "ミジンコ", "behavior": "powder", "style": "daphnia", "edible": true,
+	# 動物プランクトン(ミジンコなど):植物プランクトンを食べて ふえる(反応 daphnia + plankton)。くらげ・カニのエサ。
+	# 寿命・死がいは 植物プランクトンと同じ(死ぬ確率 life_min は 生態系が 酸素不足の時に上げる)
+	{ "name": "daphnia", "label": "動物プランクトン", "palette": true, "behavior": "powder", "style": "daphnia", "edible": true,
 		"color_a": Color(1.0, 0.55, 0.35), "color_b": Color(1.0, 0.75, 0.45),
 		"emission": Color(0.25, 0.1, 0.05),
 		"density": 1.0, "dispersion": 0.3, "move_prob": 0.03, "conductivity": 0.2, "capacity": 1.0,
-		"high_temp": 42.0, "high_to": "food", "high_prob": 0.01,
+		"high_temp": 42.0, "high_to": "marine_snow", "high_prob": 0.01,
 		"ignite_temp": 200.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.5,
-		"life_to": "food", "spawn_prob": 0.35 },
+		"life_min": 0.00008, "life_to": "marine_snow", "spawn_prob": 0.35 },
 	# 水っぽい体なので電気を通し、熱は水と同じくらい伝わる。爆発では壊れず熱だけ受ける
 	{ "name": "body", "label": "いきもの", "palette": false, "style": "sprite", "blast_resist": true,
 		"color_a": Color(1.0, 0.6, 0.85), "color_b": Color(1.0, 0.6, 0.85),
@@ -280,6 +287,24 @@ const DEFINITIONS: Array[Dictionary] = [
 		"high_temp": 103.0, "high_to": "salt", "high_prob": 0.04,
 		"low_temp": -12.0, "low_to": "ice", "low_prob": 0.01,
 		"extinguishes": true, "spawn_prob": 0.15 },
+	# マリンスノー:生きものから出る 有機物の小さなつぶ。青白く ほのかに光り、水の中を ゆれながら ゆっくり沈む(ST_SNOW。水流に運ばれる)。
+	# 水にふれていると 微生物に分解されて 水にもどり、そのぶん 水の栄養塩がふえる(1ステップの確率 = low_prob の欄。生態系が書きかえる)
+	{ "name": "marine_snow", "label": "マリンスノー", "behavior": "powder", "style": "snow",
+		"color_a": Color(0.86, 0.93, 1.0), "color_b": Color(0.70, 0.84, 1.0),
+		"emission": Color(0.16, 0.24, 0.38),
+		"density": 1.0, "dispersion": 0.3, "move_prob": 0.02, "conductivity": 0.2, "capacity": 1.0,
+		"low_temp": -1000.0, "low_prob": 0.0004,
+		"ignite_temp": 200.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.5, "spawn_prob": 0.2 },
+	# 火の粉:山火事で 風に のって ふってくる、燃えている小さな かけら。軽い粉で ゆっくり落ちながら 熱を保ち(self_heat)、
+	# ふれた 木・落ち葉・乾いた水草に 燃えうつる(とても熱いので 1 つぶでも 木に火がつく)。数秒で 灰になる。水に ふれると じゅっと消えて 灰になる。
+	# 熱容量を 1 より小さくすると 熱の計算が ふきとぶ(伝わりやすさ × 0.25 × 4 / 熱容量 が 1 をこえると不安定)
+	{ "name": "ember", "label": "火の粉", "behavior": "powder", "style": "fire",
+		"color_a": Color(1.0, 0.55, 0.15), "color_b": Color(1.0, 0.75, 0.3),
+		"emission": Color(1.6, 0.6, 0.12),
+		"density": 0.35, "dispersion": 0.9, "move_prob": 0.3, "conductivity": 0.7, "capacity": 1.0,
+		"spawn_temp": 1000.0, "self_heat": 1000.0,
+		"life_min": 150.0, "life_max": 255.0, "life_to": "ash", "life_to_prob": 1.0,
+		"spawn_prob": 0.3 },
 ]
 
 ## 接触反応:a と b が隣り合うと、1 ステップあたり prob の確率で反応する。
@@ -316,6 +341,9 @@ const REACTIONS: Array[Dictionary] = [
 	# 底の砂・泥・石の上では 泥になる
 	{ "a": "leaf", "b": ["water", "brine", "dilute_alcohol"], "a_to": "wet_leaf", "b_to": "empty", "b_chance": 0.15, "prob": 0.004 },
 	{ "a": "wet_leaf", "b": "water", "a_to": "food", "prob": 0.0012 },
+	# 生態系:動物プランクトンが 植物プランクトンを食べて ふえる。食べ残しのエサは 水の中で くずれて マリンスノーになる
+	{ "a": "daphnia", "b": "plankton", "b_to": "daphnia", "prob": 0.06 },
+	{ "a": "food", "b": "water", "a_to": "marine_snow", "prob": 0.00015 },
 	{ "a": "wet_leaf", "b": ["sand", "mud", "stone"], "a_to": "mud", "prob": 0.003 },
 	# いきもの(くらげ・サメ)が うすいアルコールを飲む:触れていると少しずつ水にもどる
 	{ "a": "dilute_alcohol", "b": "body", "a_to": "water", "prob": 0.004 },

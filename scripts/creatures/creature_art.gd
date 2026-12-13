@@ -51,6 +51,8 @@ const WING_COLORS := { "F": C_FEATHER, "S": C_FEATHER_SHADE, "B": C_MEMBRANE, "1
 
 ## 作った傘の絵の置き場 { 鍵: [行の配列, 傘本体の行数] }
 static var _cache: Dictionary = {}
+## 傘と顔の ドットの作りおき(形・色・生き物番号・表情ごと)
+static var _px_cache: Dictionary = {}
 
 ## [色, 発光の強さ]
 const BASE := {
@@ -114,7 +116,8 @@ static func palette_floats() -> PackedFloat32Array:
 
 
 ## 生き物 c のドットを out に積む(sand_sim の BodyPixels の形)
-static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int) -> void:
+## 体のドットを out に積み、体の原点(傘の左上)を返す。傘と顔は 原点からの ずれで積む(作りおきを そのまま足せる)
+static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int) -> Vector2i:
 	var closed := c.pulse_t > 0.0
 	var wf := Creature.size_width(c.size)
 	var bell := bell_rows(c, closed)
@@ -134,19 +137,15 @@ static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int)
 		if c.idle_kind == "dance":
 			o.x += roundi(sin(c.age * 7.0) * 1.3)
 
-	for y in bh:
-		var row := rows[y]
-		for x in bw:
-			var ch := row.unicode_at(x)
-			var col := 0
-			if ch != 46:  # '.'
-				col = ch - 48
-			var key := Vector2i(x, y)
-			if face.has(key):
-				col = face[key]
-			if col == 0:
-				continue
-			_put(out, o + key, col + tint, slot, w, h)
+	# 傘と顔のドット:形・色・番号・表情が同じあいだは 作りおきを そのまま足す(位置は GPU が原点を足す)
+	var fkey := "%s|%d|%d|%s|%d" % [bell[3], tint, slot, c.face(), c.eye_dx()]
+	var cached: Variant = _px_cache.get(fkey)
+	if cached == null:
+		cached = _bell_px(bell[2], face, tint, slot)
+		if _px_cache.size() > 3000:
+			_px_cache.clear()
+		_px_cache[fkey] = cached
+	out.append_array(cached)
 
 	# 角:傘のてっぺんから上へ
 	if c.horn > 0:
@@ -208,9 +207,13 @@ static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int)
 			xs.append(xi)
 			xi += 2
 	length = maxi(2, roundi(length * c.tent_len))
+	# 泳ぎが とくいな子は 触手が 1 セル長く、流れるように なびく
+	var sleek := float(c.traits.get("swim", 1.0)) >= Creature.Genetics.LOOK_HI and not c.baby
+	if sleek:
+		length += 1
 	if c.whip_t > 0.0 and not c.baby:
 		_whip_tentacles(c, xs, length, bw, bh, o, tint, slot, out, w, h)
-		return
+		return o
 	var drift := c.vel.limit_length(40.0)
 	# しぐさで触手の動きが変わる:踊る=大きく速く / うとうと=ゆっくり / のび=まっすぐ長く
 	var amp := 0.22
@@ -238,17 +241,37 @@ static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int)
 			var a := PI * 0.5 - c.idle_side * (2.7 * lift * sqrt(f) + sin(t * 10.0) * 0.5 * lift * f * f)
 			p += Vector2(cos(a), sin(a))
 			_put(out, o + Vector2i(roundi(p.x), roundi(p.y)), (C_TIP if k == length else C_TENTACLE) + tint, slot, w, h)
+	# 触手は原点からの ずれで積む(GPU が原点を足す。はみ出しは GPU が捨てる)
+	var hi := slot << 6
+	var c_body := (C_TENTACLE + tint) | hi
+	var c_tip := (C_TIP + tint) | hi
+	var cx0 := bw / 2.0 - 0.5
+	var dk := -drift.x * (0.05 if sleek else 0.03)
 	for i in xs.size():
 		if i == wave_i:
 			continue
+		var base := t * spd + i * 1.7 + phase
+		var x0: float = cx0 + float(xs[i])
 		for k in range(1, length + 1):
-			var wave := sin(t * spd + i * 1.7 - k * 0.7 + phase) * k * amp - drift.x * k * 0.03
-			if still:
-				wave = 0.0
-			var px := roundi(bw / 2.0 - 0.5 + xs[i] + wave)
-			var py := bh - 1 + k
-			var col := C_TIP if k == length else C_TENTACLE
-			_put(out, o + Vector2i(px, py), col + tint, slot, w, h)
+			var wave := 0.0 if still else k * (sin(base - k * 0.7) * amp + dk)
+			out.append(-2147483648 | ((roundi(x0 + wave) + 512) & 1023) | (((bh - 1 + k + 512) & 1023) << 10))
+			out.append(c_tip if k == length else c_body)
+	return o
+
+
+## 傘(作りおき x | y<<8 | 色<<16)に顔を重ねて、原点からの ずれで積んだ ドットの列
+static func _bell_px(pix: PackedInt32Array, face: Dictionary, tint: int, slot: int) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	for v in pix:
+		var k := Vector2i(v & 255, (v >> 8) & 255)
+		if face.has(k):
+			continue
+		FallingSandSim.encode_rel(out, k, (v >> 16) + tint, slot)
+	for k in face:
+		var fc: int = face[k]
+		if fc != 0:
+			FallingSandSim.encode_rel(out, k, fc + tint, slot)
+	return out
 
 
 ## 触手ではたくアニメ:ふりかぶる(ねらいと反対へ反る)→ 打ちつける(ねらいの向きへ伸びきる)→ もどる(真下へ)。
@@ -306,7 +329,9 @@ static func _row_span(row: String) -> Vector2i:
 static func bell_dims(c: Creature) -> Vector2i:
 	var wf := Creature.size_width(c.size)
 	# 高さは 幅が変わる所の ちょうど あいだで 1 ふえる(幅と高さが 交互に のびて、見た目の段が細かくなる)
-	return Vector2i(roundi((wf - 1.0) / 2.0) * 2 + 1, floori(Creature.size_height(c.size) + 0.001))
+	# 空腹耐性が高い子は ぽっちゃり(傘が 1 セル高い)
+	var plump := 1 if float(c.traits.get("starve", 1.0)) >= Creature.Genetics.LOOK_HI else 0
+	return Vector2i(roundi((wf - 1.0) / 2.0) * 2 + 1, floori(Creature.size_height(c.size) + 0.001) + plump)
 
 
 ## 傘の絵 [行の配列, 傘本体の行数(すそ を除く)]。遺伝子(形・模様)ごとに一度だけ作って取っておく
@@ -331,7 +356,14 @@ static func bell_rows(c: Creature, closed: bool) -> Array:
 				rows = _gen_bell(bw, bh, c.bell)
 	var body_h := rows.size() - (2 if c.bell == Bell.FRILL else 1)
 	rows = _apply_pattern(rows, body_h, c.pattern, c.look_seed + dims.x * 7)
-	var res := [rows, body_h]
+	var pix := PackedInt32Array()
+	for y in rows.size():
+		var row: String = rows[y]
+		for x in row.length():
+			var ch := row.unicode_at(x)
+			if ch != 46 and ch != 48:  # '.' と '0' は描かない
+				pix.append(x | (y << 8) | ((ch - 48) << 16))
+	var res := [rows, body_h, pix, key]
 	_cache[key] = res
 	return res
 

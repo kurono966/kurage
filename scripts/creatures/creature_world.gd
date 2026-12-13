@@ -206,7 +206,7 @@ func _update_sperm(dt: float) -> void:
 				continue
 			if c.pos.distance_to(sp["pos"]) > r + c.half_size.x:
 				continue
-			if randf() < 0.9 * (1.0 - life) * dt:
+			if randf() < 0.9 * (1.0 - life) * dt * c.ph_fert:
 				c.fertilize(sp["genes"], sp["name"], sp["gen"])
 				_sperm.erase(sp)
 				break
@@ -372,9 +372,10 @@ func _process(delta: float) -> void:
 				_release_sperm(c)
 			if c.wants_baby and not c.dead:
 				c.wants_baby = false
-				if is_full():
-					c.say("せまいよ…", 1.5)
-				else:
+				for k in c.babies_due:
+					if is_full():
+						c.say("せまいよ…", 1.5)
+						break
 					var m: Array = c.mate_info()
 					var b := spawn(_birth_spot(c), true)
 					b.inherit(c, m[0], m[1], m[2])
@@ -384,7 +385,7 @@ func _process(delta: float) -> void:
 							o.children += 1
 							break
 					b.say("ぷかっ", 1.5)
-					c.say("うまれた!", 1.5)
+					c.say("うまれた!" if c.babies_due == 1 else "ふたごだ!", 1.5)
 					born.emit(b)
 					changed = true
 		_update_sperm(dt)
@@ -393,11 +394,13 @@ func _process(delta: float) -> void:
 
 	var px := PackedInt32Array()
 	var info := PackedFloat32Array()
-	info.resize(FallingSandSim.MAX_BODY_SLOTS * 8)
+	info.resize(FallingSandSim.MAX_BODY_SLOTS * FallingSandSim.INFO_STRIDE)
 	for i in creatures.size():
 		var c := creatures[i]
-		CreatureArt.build(c, i, px, w, h)
-		var o := i * 8
+		var org := CreatureArt.build(c, i, px, w, h)
+		var o := i * FallingSandSim.INFO_STRIDE
+		info[o + 8] = org.x
+		info[o + 9] = org.y
 		info[o] = c.pos.x
 		info[o + 1] = c.pos.y
 		info[o + 2] = c.vel.x

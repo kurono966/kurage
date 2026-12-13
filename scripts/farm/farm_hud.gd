@@ -6,6 +6,8 @@ extends CanvasLayer
 
 signal material_selected(name: String)
 signal tool_selected(id: int)
+## 速さのボタン(押すたびに ×1 → ×2 → ×3 → ×4 → ×1)
+signal speed_cycled
 signal resume_requested
 signal retry_requested
 signal title_requested
@@ -16,6 +18,8 @@ const TankGen := preload("res://scripts/farm/tank_gen.gd")
 const CreaturePanel := preload("res://scripts/farm/creature_panel.gd")
 const DevPanel := preload("res://scripts/farm/dev_panel.gd")
 const JellyList := preload("res://scripts/farm/jelly_list.gd")
+const EcoPanel := preload("res://scripts/farm/eco_panel.gd")
+const EvoPanel := preload("res://scripts/farm/evo_panel.gd")
 const PANEL_BG := Color(0.04, 0.05, 0.08, 0.82)
 const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
@@ -26,6 +30,8 @@ const TOOLS := [["消す", "+0.2  [E]"], ["つかむ", "[F]"], ["しらべる", 
 var panel: PanelContainer
 var _day_label: Label
 var _pop_label: Label
+## 「しあわせ ○」は 切れないよう 別のラベル(くらげの数の文字が長くなっても いつも見える)
+var _happy_label: Label
 var _event_label: Label
 var _event_bar: ProgressBar
 var _ink_bar: ProgressBar
@@ -38,6 +44,7 @@ var _cat_drops: Array[PanelContainer] = []
 var _cat_choice: Array[String] = []     # 分類ごとの、いま えらんでいる物質
 var _cat_labels: Array[String] = []
 var _tool_buttons: Array[Button] = []
+var _speed_btn: Button
 var _banner: Label
 var _banner_sub: Label
 var _hint: Label
@@ -55,6 +62,10 @@ var creature_panel: Control
 var dev_panel: PanelContainer
 ## くらげ一覧(jelly_list.gd。L キー / 「くらげ ○匹」をクリック)
 var jelly_list: PanelContainer
+## 生態系の表示(eco_panel.gd。右上の帯 / O キー)
+var eco_panel: Control
+## 進化の表示(evo_panel.gd。G キー)
+var evo_panel: Control
 
 
 func _ready() -> void:
@@ -80,7 +91,7 @@ func build(materials: Array, categories: Array) -> void:
 
 	# 左:日・数・天気
 	var left := VBoxContainer.new()
-	# 区画の幅は固定(いちばん長い文字「123日目 くらげ 30匹(♂15 ♀15) しあわせ 30」が入る幅)
+	# 区画の幅は固定(くらげの数の文字が長い時は 文字を小さくする。しあわせ は別のラベルで いつも見える)
 	left.custom_minimum_size = Vector2(445, 0)
 	left.add_theme_constant_override("separation", 2)
 	bar.add_child(left)
@@ -102,6 +113,10 @@ func build(materials: Array, categories: Array) -> void:
 		if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT and jelly_list != null:
 			jelly_list.toggle())
 	row.add_child(_pop_label)
+	_pop_label.resized.connect(_fit_pop_label)
+	_happy_label = _label("", 20, ACCENT)
+	_happy_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(_happy_label)
 	_event_label = _label("", 18, TEXT_DIM)
 	_event_label.clip_text = true
 	left.add_child(_event_label)
@@ -171,6 +186,13 @@ func build(materials: Array, categories: Array) -> void:
 		b.pressed.connect(func() -> void: tool_selected.emit(id))
 		mats.add_child(b)
 		_tool_buttons.append(b)
+	mats.add_child(VSeparator.new())
+	_speed_btn = _swatch_button("速さ\n×1  [T]", Color(1.0, 0.85, 0.4))
+	_speed_btn.toggle_mode = false
+	_speed_btn.custom_minimum_size = Vector2(78, 64)
+	_speed_btn.tooltip_text = "時間の速さ(×1〜×4)"
+	_speed_btn.pressed.connect(func() -> void: speed_cycled.emit())
+	mats.add_child(_speed_btn)
 
 	bar.add_child(VSeparator.new())
 
@@ -214,7 +236,7 @@ func build(materials: Array, categories: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜5:物質  R:しらべる  L:くらげ一覧  C:水流(左ドラッグで流す・右で しずめる)  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜5:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	_hint.position = Vector2(24, 1050)
 	add_child(_hint)
 	# 風の向きと強さ(右下)
@@ -237,7 +259,13 @@ func build(materials: Array, categories: Array) -> void:
 	dev_panel = DevPanel.new()
 	add_child(dev_panel)
 	jelly_list = JellyList.new()
+	jelly_list.pin_items = creature_panel.creature_pin_items
+	jelly_list.pin_count = creature_panel.pin_count
 	add_child(jelly_list)
+	eco_panel = EcoPanel.new()
+	add_child(eco_panel)
+	evo_panel = EvoPanel.new()
+	add_child(evo_panel)
 	move_child(_overlay, get_child_count() - 1)
 
 
@@ -247,13 +275,49 @@ func _cost_text(c: float) -> String:
 
 # ---------------- 表示の更新 ----------------
 
+## くらげの数の文字が入りきらない時は 文字を小さくする(20 → 12)
+## 入らなければ まず 16 まで小さくし、それでも入らなければ ♂♀ の数を はずす(はずした分は マウスを乗せると出る)
+var _pop_full: String = ""
+var _pop_short: String = ""
+
+
+func _fit_pop_label() -> void:
+	var avail := _pop_label.size.x
+	var font := _pop_label.get_theme_font("font")
+	var text := _pop_full
+	var fs := 20
+	if avail > 0.0:
+		while fs > 16 and font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > avail:
+			fs -= 1
+		if font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > avail:
+			text = _pop_short
+			fs = 20
+			while fs > 14 and font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > avail:
+				fs -= 1
+	_pop_label.text = text
+	_pop_label.tooltip_text = ("" if text == _pop_full else _pop_full + "\n") + "クリック(L キー)で くらげ一覧"
+	_pop_label.add_theme_font_size_override("font_size", fs)
+
+
+## 速さのボタンの表示(×2 以上は明るく)
+func set_speed(k: int) -> void:
+	_speed_btn.text = "速さ\n×%d  [T]" % k
+	_speed_btn.add_theme_color_override("font_color", Color(1.0, 0.85, 0.4) if k > 1 else TEXT_DIM)
+
+
 func set_status(s: Dictionary) -> void:
 	_day_label.text = "%d日目" % s["day"]
 	var pop := "くらげ %d匹(♂%d ♀%d)" % [s["pop"], s.get("males", 0), s.get("females", 0)]
 	if s["babies"] > 0:
-		pop += " 赤ちゃん %d" % s["babies"]
-	pop += "   しあわせ %d" % s["happy"]
-	_pop_label.text = pop
+		pop += " 赤ちゃん%d" % s["babies"]
+	_happy_label.text = "しあわせ %d" % s["happy"]
+	var short := "くらげ %d匹" % s["pop"]
+	if s["babies"] > 0:
+		short += " 赤ちゃん%d" % s["babies"]
+	if _pop_full != pop:
+		_pop_full = pop
+		_pop_short = short
+		_fit_pop_label.call_deferred()
 	_event_label.text = s["event_text"]
 	_event_label.add_theme_color_override("font_color", WARN if s["event_warn"] else TEXT_DIM)
 	_event_bar.value = s["event_progress"] * 100.0
@@ -371,6 +435,10 @@ func is_point_over_ui(p: Vector2) -> bool:
 	if dev_panel != null and dev_panel.is_point_over(p):
 		return true
 	if jelly_list != null and jelly_list.is_point_over(p):
+		return true
+	if eco_panel != null and eco_panel.is_point_over(p):
+		return true
+	if evo_panel != null and evo_panel.is_point_over(p):
 		return true
 	for d in _cat_drops:
 		if d.visible and d.get_global_rect().has_point(p):

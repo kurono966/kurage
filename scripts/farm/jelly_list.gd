@@ -1,6 +1,7 @@
 extends PanelContainer
 ## いま水そうにいる くらげの一覧(L キー、または左上の「くらげ ○匹」をクリックで開く)。
-## 1 匹 1 行:性別・名前・性格と大きさ・いまの様子・元気・おなか・しあわせ。行をクリックすると その子を選んで カメラが追いかける
+## 1 匹 1 行:性別・名前・性格と大きさ・いまの様子・元気・おなか・しあわせ。行をクリックすると その子を選んで カメラが追いかける。
+## しらべる画面(くわしく)で ☑ を付けた項目は、各行の下に 色つきの札で ならべる(pin_items で もらう)
 
 signal picked(c: Creature)
 
@@ -20,6 +21,13 @@ var _sort: int = 0
 var _rows: Array = []           # [{ "c": Creature, "btn", "name", "info", "state", "hp", "food", "happy" }]
 var _shown: Array = []          # いま並んでいる くらげ(並び順)
 var _refresh_t: float = 0.0
+## チェックした項目:Callable(c: Creature) -> Array[[キー, 文]] と、チェックの数(0 の時は 案内を出す)
+var pin_items: Callable
+var pin_count: Callable
+var _pin_hint: Label
+const ROW_BG := Color(1, 1, 1, 0.04)
+const ROW_HOVER := Color(1, 1, 1, 0.14)
+const ROW_SEL := Color(1.0, 0.62, 0.85, 0.25)
 
 
 func _ready() -> void:
@@ -40,6 +48,8 @@ func _ready() -> void:
 		_refresh_t = 0.0)
 	head.add_child(_sort_btn)
 	head.add_child(_button("×", func() -> void: visible = false))
+	_pin_hint = _label("", 14, DIM)
+	vb.add_child(_pin_hint)
 	_scroll = ScrollContainer.new()
 	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	vb.add_child(_scroll)
@@ -81,6 +91,9 @@ func refresh(list: Array[Creature], selected: Variant, dt: float, bottom: float 
 			happy += 1
 	_title.text = "くらげ一覧  %d匹  (しあわせ %d)" % [list.size(), happy]
 	_sort_btn.text = "並び:" + SORTS[_sort]
+	var n: int = pin_count.call() if pin_count.is_valid() else 0
+	_pin_hint.text = "☑ チェックした項目 %d こを 下に表示中(しらべる画面の「くわしく」で えらぶ)" % n if n > 0 \
+			else "しらべる画面の「くわしく」で ☑ を付けた項目は、ここにも 1 匹ずつ表示されます"
 	if order != _shown:
 		_rebuild(order)
 	for r in _rows:
@@ -100,22 +113,27 @@ func _rebuild(order: Array) -> void:
 	_rows.clear()
 	_shown = order.duplicate()
 	for c in order:
-		var btn := Button.new()
-		btn.focus_mode = Control.FOCUS_NONE
-		btn.custom_minimum_size = Vector2(0, 36)
-		btn.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.04), 5, 4))
-		btn.add_theme_stylebox_override("hover", _box(Color(1, 1, 1, 0.14), 5, 4))
-		btn.add_theme_stylebox_override("pressed", _box(Color(1, 1, 1, 0.2), 5, 4))
+		# 行:上の段(名前・様子・元気・おなか)と、下の段(チェックした項目の札)。クリックで その子を選ぶ
+		var btn := PanelContainer.new()
+		btn.mouse_filter = Control.MOUSE_FILTER_PASS    # ホイールは スクロールへ通す
+		btn.add_theme_stylebox_override("panel", _box(ROW_BG, 5, 4))
 		var cc: Creature = c
-		btn.pressed.connect(func() -> void: picked.emit(cc))
+		btn.gui_input.connect(func(e: InputEvent) -> void:
+			if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+				picked.emit(cc)
+				btn.accept_event())
+		btn.mouse_entered.connect(func() -> void: btn.set_meta("hover", true); _restyle(btn))
+		btn.mouse_exited.connect(func() -> void: btn.set_meta("hover", false); _restyle(btn))
 		_rows_box.add_child(btn)
+		var rv := VBoxContainer.new()
+		rv.add_theme_constant_override("separation", 3)
+		rv.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		btn.add_child(rv)
 		var hb := HBoxContainer.new()
 		hb.add_theme_constant_override("separation", 10)
-		hb.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		hb.offset_left = 8
-		hb.offset_right = -20
+		hb.custom_minimum_size = Vector2(0, 28)
 		hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		btn.add_child(hb)
+		rv.add_child(hb)
 		var name_l := _label("", 18, TEXT)
 		name_l.custom_minimum_size = Vector2(150, 0)
 		name_l.clip_text = true
@@ -132,7 +150,13 @@ func _rebuild(order: Array) -> void:
 		for n in [name_l, info, st, hp, food, hap]:
 			(n as Control).size_flags_vertical = Control.SIZE_SHRINK_CENTER
 			hb.add_child(n)
-		_rows.append({ "c": c, "btn": btn, "name": name_l, "info": info, "state": st, "hp": hp, "food": food, "happy": hap })
+		var flow := HFlowContainer.new()
+		flow.add_theme_constant_override("h_separation", 6)
+		flow.add_theme_constant_override("v_separation", 4)
+		flow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		flow.visible = false
+		rv.add_child(flow)
+		_rows.append({ "c": c, "btn": btn, "name": name_l, "info": info, "state": st, "hp": hp, "food": food, "happy": hap, "flow": flow, "chips": [] })
 
 
 func _fill(r: Dictionary, sel: bool) -> void:
@@ -149,8 +173,70 @@ func _fill(r: Dictionary, sel: bool) -> void:
 	(r["hp"] as ProgressBar).value = c.hp
 	(r["food"] as ProgressBar).value = c.food * 100.0
 	(r["happy"] as Label).text = "♪" if c.is_happy() else ""
-	(r["btn"] as Button).add_theme_stylebox_override("normal",
-			_box(Color(1.0, 0.62, 0.85, 0.25) if sel else Color(1, 1, 1, 0.04), 5, 4))
+	var btn: PanelContainer = r["btn"]
+	if btn.get_meta("sel", false) != sel:
+		btn.set_meta("sel", sel)
+		_restyle(btn)
+	_fill_chips(r, pin_items.call(c) if pin_items.is_valid() else [])
+
+
+func _restyle(btn: PanelContainer) -> void:
+	var col := ROW_SEL if btn.get_meta("sel", false) else (ROW_HOVER if btn.get_meta("hover", false) else ROW_BG)
+	btn.add_theme_stylebox_override("panel", _box(col, 5, 4))
+
+
+## チェックした項目を 札にして ならべる(札は 使いまわす)
+func _fill_chips(r: Dictionary, items: Array) -> void:
+	var flow: HFlowContainer = r["flow"]
+	var chips: Array = r["chips"]
+	while chips.size() < items.size():
+		var chip := PanelContainer.new()
+		chip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var l := _label("", 14, TEXT)
+		chip.add_child(l)
+		flow.add_child(chip)
+		chips.append(chip)
+	for i in chips.size():
+		var chip: PanelContainer = chips[i]
+		chip.visible = i < items.size()
+		if not chip.visible:
+			continue
+		var key: String = items[i][0]
+		var l: Label = chip.get_child(0)
+		var text: String = items[i][1]
+		if l.text != text:
+			l.text = text
+		if chip.get_meta("key", "") != key:
+			chip.set_meta("key", key)
+			var col := _chip_color(key)
+			var sb := _box(Color(col, 0.16), 4, 0)
+			sb.content_margin_left = 7
+			sb.content_margin_right = 7
+			sb.content_margin_top = 1
+			sb.content_margin_bottom = 1
+			sb.border_color = Color(col, 0.55)
+			sb.set_border_width_all(1)
+			chip.add_theme_stylebox_override("panel", sb)
+			l.add_theme_color_override("font_color", col.lerp(Color.WHITE, 0.45))
+	flow.visible = not items.is_empty()
+
+
+## 項目の なかまごとの 札の色
+static func _chip_color(key: String) -> Color:
+	if key.begins_with("gene_"):
+		return Color(0.75, 0.6, 1.0)
+	match key:
+		"body", "water":
+			return Color(0.45, 0.8, 1.0)
+		"age":
+			return Color(1.0, 0.75, 0.45)
+		"standout":
+			return Color(0.55, 1.0, 0.6)
+		"fight":
+			return Color(1.0, 0.5, 0.45)
+		"family", "children":
+			return Color(1.0, 0.62, 0.85)
+	return Color(0.85, 0.9, 1.0)
 
 
 func _bar(col: Color) -> ProgressBar:

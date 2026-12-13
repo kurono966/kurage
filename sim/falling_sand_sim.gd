@@ -14,6 +14,8 @@ signal occupancy_updated(occ: PackedInt32Array)
 signal probe_updated(data: PackedInt32Array)
 ## ブラシ(マウス・stamp)で実際に置いた / 消したセルの数。毎フレーム届く(インクの計算用)
 signal brush_counted(placed: int, erased: int)
+## 生態系:このフレームに 分解された マリンスノー と 増えた 植物プランクトン のセル数(どちらかが 1 以上の時だけ)
+signal eco_counted(decomposed: int, grown: int)
 ## STAMP_TEST で試し置きした stamp が、置けるはずだったセルの数(そのフレームの試し置きの合計)
 signal stamp_tested(count: int)
 ## inspect_cell のセルの中身(物質ID と温度)。毎フレーム届く(1フレーム遅れ)
@@ -49,12 +51,21 @@ static func encode_pix(out: PackedInt32Array, p: Vector2i, col: int, slot: int) 
 	out.append(col | (slot << 6))
 
 
+## 体の原点からの ずれで積む(位置は GPU が creature_info の原点を足す。-512〜511)
+static func encode_rel(out: PackedInt32Array, d: Vector2i, col: int, slot: int) -> void:
+	out.append(-2147483648 | ((d.x + 512) & 1023) | (((d.y + 512) & 1023) << 10))
+	out.append(col | (slot << 6))
+
+
 ## くらげ の数の上限(sand_sim.glsl の CREATURE_SLOTS と同じにする)
-const MAX_CREATURES := 30
-## 格子に体を書きこめる数(くらげ 30 + サメ 8 + カニ 10)。MAX_CREATURES 番からは くらげ以外(色を染めない)
-const MAX_BODY_SLOTS := 48
+const MAX_CREATURES := 100
+## 格子に体を書きこめる数(くらげ 100 + サメ 8 + カニ 10)。MAX_CREATURES 番からは くらげ以外(色を染めない)。
+## 生き物番号はセルの寿命の欄(8bit)に 番号+1 で入るので 254 まで
+const MAX_BODY_SLOTS := 118
+## 生き物ごとの情報(creature_info)の数:位置 x,y / 速さ x,y / 温度 / 半分の大きさ x,y / 色 / 体の原点 x,y / (空き 2)
+const INFO_STRIDE := 12
 ## 体のドットの数の上限。1ドット = 2つの整数(位置 / 色と生き物番号。encode_pix)
-const MAX_BODY_PIXELS := 16384
+const MAX_BODY_PIXELS := 65536
 const PROBE_FIELDS := 32
 const OCC_BLOCK := 4
 ## stamp の flags
@@ -300,10 +311,12 @@ func _process(delta: float) -> void:
 		# 粒子は一時停止中は止め、スロー再生では遅くする
 		"dt": 0.0 if paused else minf(delta, 1.0 / 30.0) * speed,
 		"stats": _frame % 20 == 0,
+		"mat_updates": _mat_updates,
 		"inspect": inspect_cell if inspect_cell.x >= 0 and inspect_cell.y >= 0 \
 				and inspect_cell.x < width and inspect_cell.y < height else Vector2i(-1, -1),
 	}
 	_current_was_on = current_active
+	_mat_updates = []
 	_explosions = []
 	_pushes = []
 	if apply_brush:
@@ -349,9 +362,9 @@ func _rt_init() -> void:
 	_light_b = _create_image(_light_size, false)
 	_occ_buf = _zero_buffer(occ_size.x * occ_size.y * 4)
 	_body_buf = _zero_buffer(MAX_BODY_PIXELS * 8)
-	_cr_buf = _zero_buffer(MAX_BODY_SLOTS * 2 * 16)
+	_cr_buf = _zero_buffer(MAX_BODY_SLOTS * INFO_STRIDE * 4)
 	_probe_buf = _zero_buffer(MAX_BODY_SLOTS * PROBE_FIELDS * 4)
-	_blog_buf = _zero_buffer(16)
+	_blog_buf = _zero_buffer(32)
 	_sup_buf = _rd.storage_buffer_create(width * height * 4, _support_init())
 	_cur_buf = _zero_buffer(_current_size() * 8)
 	_sun_buf = _zero_buffer(16 + width * 4)
@@ -408,7 +421,10 @@ func _rt_frame(params: Dictionary) -> void:
 		var sb := PackedFloat32Array([sun, 0.0, 0.0, 0.0]).to_byte_array()
 		_rd.buffer_update(_sun_buf, 0, sb.size(), sb)
 	_rd.buffer_clear(_stat_buf, 0, MaterialDB.MAX_MATERIALS * 4)
-	_rd.buffer_clear(_blog_buf, 0, 16)
+	# 物質の値の書きかえ(生態系が 確率を変える。set_material_value)
+	for u in params["mat_updates"]:
+		_rd.buffer_update(_mat_buf, u[0], 4, PackedFloat32Array([u[1]]).to_byte_array())
+	_rd.buffer_clear(_blog_buf, 0, 32)
 	var bodies: bool = params["bodies"]
 	var body_count: int = params["body_count"]
 	if bodies:
@@ -418,7 +434,7 @@ func _rt_frame(params: Dictionary) -> void:
 			_rd.buffer_update(_body_buf, 0, body_count * 8, bd)
 		var cd: PackedByteArray = (params["cr_data"] as PackedFloat32Array).to_byte_array()
 		if cd.size() > 0:
-			_rd.buffer_update(_cr_buf, 0, mini(cd.size(), MAX_BODY_SLOTS * 2 * 16), cd)
+			_rd.buffer_update(_cr_buf, 0, mini(cd.size(), MAX_BODY_SLOTS * INFO_STRIDE * 4), cd)
 
 	var gx := ceili(width / float(GROUP))
 	var gy := ceili(height / float(GROUP))
@@ -521,6 +537,16 @@ func _rt_frame(params: Dictionary) -> void:
 			_rd.buffer_get_data_async(_cells[_cur], _on_floor_row.bind(acc, y),
 					(y * width + r.position.x) * 8, r.size.x * 8)
 	_floor_reqs.clear()
+
+
+## 物質の値を あとから書きかえる(field = MaterialDB の F_* の番号 0〜10、comp = 0..3 の x y z w)。次のフレームから効く
+func set_material_value(material: int, field: int, comp: int, value: float) -> void:
+	if material < 0:
+		return
+	_mat_updates.append([((material * MaterialDB.STRIDE + field) * 4 + comp) * 4, value])
+
+
+var _mat_updates: Array = []
 
 
 ## 床さがしをたのむ(key ごとに1つ。毎フレームたのみ直す)。結果は次のフレームから floor_of(key)
@@ -631,6 +657,11 @@ func _on_blog_read(data: PackedByteArray) -> void:
 		brush_counted.emit.call_deferred(placed, erased)
 	if data.decode_u32(12) != 0:
 		stamp_tested.emit.call_deferred(data.decode_u32(8))
+	if data.size() >= 24:
+		var dec := data.decode_u32(16)
+		var gro := data.decode_u32(20)
+		if dec > 0 or gro > 0:
+			eco_counted.emit.call_deferred(dec, gro)
 
 
 func _on_inspect_read(data: PackedByteArray) -> void:

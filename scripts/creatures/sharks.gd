@@ -1,6 +1,6 @@
 extends Node2D
 ## サメたち(出来事「にわかサメ」で空から降ってくる)。KurageFarm が preload して使う。
-## サメの体は くらげと同じように、シミュレーションの格子に 1ドット = 1セル で書きこむ(CreatureWorld.extra_bodies。生き物番号 MAX_CREATURES(30)から)。
+## サメの体は くらげと同じように、シミュレーションの格子に 1ドット = 1セル で書きこむ(CreatureWorld.extra_bodies。生き物番号 MAX_CREATURES(100)から)。
 ## まわりと同じ光で照らされ、水を押しのけ、砂が積もる。このノードが描くのは ふきだしと選んだ時の枠だけ。
 ## まわりの様子は OccMap(4セル単位の要約)で見る(サメの体は OccMap に数えられないので、自分の体を壁と思わない)。
 ##   落ちる:空から重力で落ちる。水に飛びこむと しぶきが上がる。屋根や地面に落ちると陸でばたばたする
@@ -60,7 +60,7 @@ const ART: Array[String] = [
 	"..........OO..............",
 ]
 ## 色番号(CreatureArt のパレット)。サメの背中は専用の色、ほかは くらげの色の「凍った時」の色を借りる
-## (凍った色は 16 + 色。目 → 紺、ふち → 青灰色、天使の羽 → 青白)。生き物番号 MAX_CREATURES(30)からは その子の色に染めない
+## (凍った色は 16 + 色。目 → 紺、ふち → 青灰色、天使の羽 → 青白)。生き物番号 MAX_CREATURES(100)からは その子の色に染めない
 ## 死骸の絵:目を × にする(上下さかさまに描く = おなかを上にして ひっくり返る)
 static var DEAD_ART: Array[String] = _make_dead_art()
 
@@ -622,7 +622,7 @@ func _leave(s: Dictionary, text: String) -> void:
 
 # ---------------- 体(格子に書きこむ) ----------------
 
-## CreatureWorld が毎フレーム呼ぶ。サメの体のドットを px に、位置・速さなどを info に積む(生き物番号 MAX_CREATURES(30)から)
+## CreatureWorld が毎フレーム呼ぶ。サメの体のドットを px に、位置・速さなどを info に積む(生き物番号 MAX_CREATURES(100)から)
 func append_body(px: PackedInt32Array, info: PackedFloat32Array, w: int, h: int) -> void:
 	var bw: int = ART[0].length()
 	var bh: int = ART.size()
@@ -659,7 +659,7 @@ func append_body(px: PackedInt32Array, info: PackedFloat32Array, w: int, h: int)
 				if p.x < 0 or p.y < 0 or p.x >= w or p.y >= h:
 					continue
 				FallingSandSim.encode_pix(px, p, int(PAL[ch]), slot)
-		var k := slot * 8
+		var k := slot * FallingSandSim.INFO_STRIDE
 		var v: Vector2 = s["vel"]
 		info[k] = pos.x
 		info[k + 1] = pos.y

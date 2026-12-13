@@ -36,7 +36,9 @@ var _pins_label: Label
 const PINS_PATH := "user://panel.cfg"
 const CARD_BOTTOM := 1020.0
 ## 遺伝子の行のキーと名前(_gene_rows と同じ並び)
-const GENE_KEYS := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing"]
+const GENE_KEYS := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing",
+		"swim", "appetite", "growth", "lifespan", "fertility", "heat", "cold", "starve"]
+const Genetics := preload("res://scripts/creatures/genetics.gd")
 
 
 func _ready() -> void:
@@ -112,7 +114,7 @@ func show_creature(c: Creature, day: int) -> void:
 	_title.text = "%s  %s" % [c.nickname, Creature.SEX_MARKS[c.sex]]
 	_title.add_theme_color_override("font_color", Color(0.6, 0.8, 1.0) if c.sex == Creature.Sex.MALE else Color(1.0, 0.65, 0.85))
 	var kind: String = "赤ちゃん(育ち %d%%)" % roundi(c.grow * 100.0) if c.baby else c.size_name()
-	_sub.text = "%s・%s   たくましさ %s" % [Creature.TRAIT_NAMES[c.personality], kind, _stars(c.toughness_stars())]
+	_sub.text = "%s・%s   %d代目  %.1f日%s   たくましさ %s" % [Creature.TRAIT_NAMES[c.personality], kind, c.generation, c.age_days(), "(お年より)" if c.is_old() else "", _stars(c.toughness_stars())]
 	var look := "傘:%s" % CreatureArt.BELL_NAMES[c.bell]
 	if c.pattern != 0:
 		look += "  模様:%s" % CreatureArt.PATTERN_NAMES[c.pattern]
@@ -152,6 +154,31 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	_pin_line("water", "うるおい %d%%    水の中 %d%%    たくましさ %.2f(ダメージ ×%.2f)" % [roundi(c.hydration * 100.0), roundi(c.submerged * 100.0), c.toughness, 1.0 / c.toughness])
 	if c.state == Creature.State.FAINT:
 		_line("つらさ %d%%(100%% で おほしさまになる)" % roundi(c.doom_ratio() * 100.0), Color(1.0, 0.6, 0.5))
+	_section("年齢")
+	var life_line := "%.1f 日 / 寿命 およそ %.1f 日" % [c.age_days(), c.life_max / 60.0]
+	if c.is_old():
+		life_line += "(お年より:元気が もどりにくく、泳ぎが ゆっくり)"
+	_pin_line("age", life_line, Color(1.0, 0.8, 0.6) if c.is_old() else TEXT)
+	_section("とくい・にがて")
+	var hi: Array = c.standout_traits(true)
+	var lo: Array = c.standout_traits(false)
+	if hi.is_empty() and lo.is_empty():
+		_pin_line("standout", "どの形質も ふつう(へいきんてきな子)")
+	else:
+		var parts := PackedStringArray()
+		for e in hi:
+			parts.append("◎%s %.2f(%s)" % [Genetics.TRAITS[e[0]]["name"], e[1], Genetics.TRAITS[e[0]]["good"]])
+		for e in lo:
+			parts.append("△%s %.2f" % [Genetics.TRAITS[e[0]]["name"], e[1]])
+		_pin_line("standout", "  ".join(parts))
+	_line("いまの能力:泳ぐ力 ×%.2f  おなかの減り ×%.2f  食べた時 ×%.2f  育つ速さ ×%.2f  恋の早さ ×%.2f  ふたご %d%%  平気な水温 %d〜%d℃" % [
+		c.ph_speed * (0.8 if c.is_old() else 1.0), c.ph_hunger, c.ph_gain, c.ph_grow, 1.0 / c.ph_breed, roundi(c.ph_twin * 100.0), roundi(c.ph_cold), roundi(c.ph_hot)], DIM, 14)
+	if not c.mutations.is_empty():
+		var mt := PackedStringArray()
+		for m in c.mutations:
+			var nm: String = Genetics.TRAITS[m["locus"]]["name"] if Genetics.TRAITS.has(m["locus"]) else {"horn": "角", "wing": "羽"}.get(m["locus"], m["locus"])
+			mt.append("%s %.2f→%.2f" % [nm, m["from"], m["to"]] if m["kind"] != "見た目" else nm)
+		_line("生まれつきの突然変異:" + "、".join(mt), Color(1.0, 0.9, 0.5), 15)
 	_section("遺伝子(父から / 母から → 出ている性質)")
 	var grid := GridContainer.new()
 	grid.columns = 5
@@ -163,6 +190,7 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	for r in _gene_rows(c):
 		_gene_row(grid, "gene_" + str(r[0]), r[1], r[2], r[3], r[4])
 	_line("大きさ・色・たくましさ・触手は2つの まん中、性格・形・模様は強いほう(強)が出る。角と羽は片方でも持っていれば生える。赤ちゃんには それぞれ どちらか1つが渡る", DIM, 14)
+	_line("遊泳〜空腹耐性は 1.00 が ふつう。まん中が出るもの・高いほう(食欲・暑さ・寒さ)や 低いほう(寿命)が出やすいものがある。★は 片方の親の遺伝子が そのまま強く出ている", DIM, 14)
 	if c.horn > 0:
 		_line("角:サメに かまれても つついて身を守り、食べられにくい", Color(1.0, 0.9, 0.6), 15)
 	var fp := c.fight_power()
@@ -192,20 +220,35 @@ func _gene_rows(c: Creature) -> Array:
 		["hue", "色", _hue_name(float(g["hue"][0])), _hue_name(float(g["hue"][1])), _hue_name(c.hue)],
 		["sat", "あざやかさ", "%d%%" % roundi(float(g["sat"][0]) * 100.0), "%d%%" % roundi(float(g["sat"][1]) * 100.0), "%d%%" % roundi(c.sat * 100.0)],
 		["trait", "性格", _trait_text(int(g["trait"][0])), _trait_text(int(g["trait"][1])), Creature.TRAIT_NAMES[c.personality]],
-		["tough", "たくましさ", "%.2f" % float(g["tough"][0]), "%.2f" % float(g["tough"][1]), "%.2f" % c.toughness],
+		["tough", "耐久力(たくましさ)", "%.2f" % float(g["tough"][0]), "%.2f" % float(g["tough"][1]), "%.2f" % c.toughness],
 		["bell", "傘の形", _named(CreatureArt.BELL_NAMES, g["bell"][0], Creature.BELL_DOMINANCE), _named(CreatureArt.BELL_NAMES, g["bell"][1], Creature.BELL_DOMINANCE), CreatureArt.BELL_NAMES[c.bell]],
 		["pattern", "模様", _named(CreatureArt.PATTERN_NAMES, g["pattern"][0], Creature.PATTERN_DOMINANCE), _named(CreatureArt.PATTERN_NAMES, g["pattern"][1], Creature.PATTERN_DOMINANCE), CreatureArt.PATTERN_NAMES[c.pattern]],
 		["tent", "触手の長さ", "×%.2f" % float(g["tent"][0]), "×%.2f" % float(g["tent"][1]), "×%.2f" % c.tent_len],
 		["horn", "角", CreatureArt.HORN_NAMES[int(g["horn"][0])], CreatureArt.HORN_NAMES[int(g["horn"][1])], CreatureArt.HORN_NAMES[c.horn]],
 		["wing", "羽", CreatureArt.WING_NAMES[int(g["wing"][0])], CreatureArt.WING_NAMES[int(g["wing"][1])], CreatureArt.WING_NAMES[c.wing]],
-	]
+	] + _trait_rows(c)
 
 
-## カードに出す1行(キーごと)。出すものがなければ ""
-func _creature_pin(c: Creature, key: String) -> String:
+## 量で表す形質の行(★ = 片方の親の遺伝子が 強く出ている)
+func _trait_rows(c: Creature) -> Array:
+	var out := []
+	for l in Genetics.ORDER:
+		if l == "tough":
+			continue
+		var pr: Array = c.genes[l]
+		var v: float = c.traits[l]
+		var strong := "★" if Genetics.is_strong(c.look_seed, l) else ""
+		out.append([l, Genetics.TRAITS[l]["name"], "%.2f" % float(pr[0]), "%.2f" % float(pr[1]), "%.2f %s%s" % [v, Genetics.grade(v), strong]])
+	return out
+
+
+## カードに出す1行(キーごと)。出すものがなければ ""。short:一覧用の 短い形(遺伝子の 父母の値を はぶく)
+func _creature_pin(c: Creature, key: String, short: bool = false) -> String:
 	if key.begins_with("gene_"):
 		for r in _gene_rows(c):
 			if "gene_" + str(r[0]) == key:
+				if short:
+					return "%s %s" % [r[1], r[4]]
 				return "%s %s(父 %s / 母 %s)" % [r[1], r[4], r[2], r[3]]
 		return ""
 	match key:
@@ -222,6 +265,15 @@ func _creature_pin(c: Creature, key: String) -> String:
 			return "1代目(はじめから)" if c.father_name == "" and c.mother_name == "" else "%d代目  パパ %s  ママ %s" % [c.generation, c.father_name, c.mother_name]
 		"children":
 			return "子ども %d匹" % c.children
+		"age":
+			return "年齢 %.1f / %.1f 日%s" % [c.age_days(), c.life_max / 60.0, "(お年より)" if c.is_old() else ""]
+		"standout":
+			var parts := PackedStringArray()
+			for e in c.standout_traits(true):
+				parts.append("◎" + Genetics.TRAITS[e[0]]["short"])
+			for e in c.standout_traits(false):
+				parts.append("△" + Genetics.TRAITS[e[0]]["short"])
+			return "とくい・にがて " + (" ".join(parts) if parts.size() > 0 else "なし")
 	return ""
 
 
@@ -242,6 +294,20 @@ func creature_pin_lines(c: Creature) -> PackedStringArray:
 		if v != "":
 			out.append(v)
 	return out
+
+
+## くらげ一覧の 各行に出す [キー, 短い文] の並び(チェックした項目)
+func creature_pin_items(c: Creature) -> Array:
+	var out: Array = []
+	for k in _pins:
+		var v := _creature_pin(c, k, true)
+		if v != "":
+			out.append([k, v])
+	return out
+
+
+func pin_count() -> int:
+	return _pins.size()
 
 
 func shark_pin_lines(s: Dictionary) -> PackedStringArray:

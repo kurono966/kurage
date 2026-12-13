@@ -14,7 +14,7 @@ signal left(crab: Dictionary, text: String)
 signal splashed(pos: Vector2)
 
 const MAX_CRABS := 10
-## カニの生き物番号のはじめ(くらげ 30 匹 + サメ SHARK_SLOTS 匹の後)
+## カニの生き物番号のはじめ(くらげ 100 匹 + サメ 8 匹の後)
 const SLOT_BASE := FallingSandSim.MAX_CREATURES + 8
 const G := 110.0
 const SINK_SPEED := 22.0        # 水の中で しずむ速さ
@@ -373,7 +373,7 @@ func append_body(px: PackedInt32Array, info: PackedFloat32Array, w: int, h: int)
 				if p.x < 0 or p.y < 0 or p.x >= w or p.y >= h:
 					continue
 				FallingSandSim.encode_pix(px, p, int(PAL[ch]), slot)
-		var k := slot * 8
+		var k := slot * FallingSandSim.INFO_STRIDE
 		var v: Vector2 = c["vel"]
 		info[k] = pos.x
 		info[k + 1] = pos.y
