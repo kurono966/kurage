@@ -203,7 +203,9 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	if c.wing > 0:
 		_line("羽:水の外では羽ばたいて ふわりと落ちる", Color(0.85, 0.9, 1.0), 15)
 	_section("家系")
-	if c.father_name == "" and c.mother_name == "":
+	if c.origin == "sea":
+		_pin_line("family", "海から流れついた くらげ(%d代目のころ。水そうの なかまの 遺伝子を 受け継いでいる)" % c.generation)
+	elif c.father_name == "" and c.mother_name == "":
 		_pin_line("family", "はじめから水そうにいた くらげ(1代目)")
 	else:
 		_pin_line("family", "%d代目    パパ %s    ママ %s" % [c.generation, c.father_name, c.mother_name])
@@ -262,6 +264,8 @@ func _creature_pin(c: Creature, key: String, short: bool = false) -> String:
 				return "反撃 %.2f(触手で はたく・届く %d セル)" % [fp, roundi(c.whip_reach())]
 			return "反撃 %.2f(%.2f 以上で 反撃)" % [fp, c.fight_need()]
 		"family":
+			if c.origin == "sea":
+				return "海から流れついた子"
 			return "1代目(はじめから)" if c.father_name == "" and c.mother_name == "" else "%d代目  パパ %s  ママ %s" % [c.generation, c.father_name, c.mother_name]
 		"children":
 			return "子ども %d匹" % c.children
@@ -304,6 +308,73 @@ func creature_pin_items(c: Creature) -> Array:
 		if v != "":
 			out.append([k, v])
 	return out
+
+
+## 一覧の並びかえに使える チェック項目:[キー, 並びの名前] の並び(サメの項目は のぞく)
+func pin_sorts() -> Array:
+	var out: Array = []
+	for k in _pins:
+		var nm := _pin_sort_name(k)
+		if nm != "":
+			out.append([k, nm])
+	return out
+
+
+static func _pin_sort_name(key: String) -> String:
+	if key.begins_with("gene_"):
+		var l := key.substr(5)
+		if Genetics.TRAITS.has(l):
+			return Genetics.TRAITS[l]["name"]
+		match l:
+			"size": return "大きさ"
+			"hue": return "色"
+			"sat": return "あざやかさ"
+			"trait": return "性格"
+			"tough": return "耐久力"
+			"bell": return "傘の形"
+			"pattern": return "模様"
+			"tent": return "触手の長さ"
+			"horn": return "角"
+			"wing": return "羽"
+		return ""
+	match key:
+		"body": return "体温"
+		"water": return "うるおい"
+		"fight": return "反撃の強さ"
+		"family": return "世代"
+		"children": return "子どもの数"
+		"age": return "年齢"
+		"standout": return "とくい(◎ - △)"
+	return ""
+
+
+## 並びかえに使う 値(大きいほど 上。数で くらべる)
+static func pin_sort_value(c: Creature, key: String) -> float:
+	if key.begins_with("gene_"):
+		var l := key.substr(5)
+		if c.traits.has(l):
+			return float(c.traits[l])
+		match l:
+			"size": return float(c.size)
+			"hue": return c.hue
+			"sat": return c.sat
+			"trait": return float(c.personality)
+			"tough": return c.toughness
+			"bell": return float(c.bell)
+			"pattern": return float(c.pattern)
+			"tent": return c.tent_len
+			"horn": return float(c.horn)
+			"wing": return float(c.wing)
+		return 0.0
+	match key:
+		"body": return c.temp
+		"water": return c.hydration
+		"fight": return c.fight_power()
+		"family": return float(c.generation)
+		"children": return float(c.children)
+		"age": return c.age_days()
+		"standout": return float(c.standout_traits(true).size() - c.standout_traits(false).size())
+	return 0.0
 
 
 func pin_count() -> int:

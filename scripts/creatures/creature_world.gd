@@ -344,7 +344,7 @@ func _process(delta: float) -> void:
 			if _probe.size() >= base + FallingSandSim.PROBE_FIELDS:
 				pr = _probe.slice(base, base + FallingSandSim.PROBE_FIELDS)
 			if current_field != null:
-				c.current = current_field.sample(c.pos)
+				c.current = current_field.sample_water(c.pos)
 			c.update(dt, pr, gv, external_force(c), self)
 			if current_field != null and not c.dead:
 				# ひと漕ぎ:体の後ろへ水を押し出す

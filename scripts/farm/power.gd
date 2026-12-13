@@ -1,0 +1,403 @@
+extends RefCounted
+## かみなり発電:発電機(避雷針つき)と蓄電池。
+## - 発電機:銅色の箱の上に 金属の避雷針が立った ひとそろい。避雷針(またはそれに金属でつながった所)に かみなりが落ちると、
+##   電気を 蓄電池へ ためる(避雷針や発電機が 水にふれていると 電気が水へもれて 発電できない)。
+## - 蓄電池:電気(⚡)を ためておく箱。発電機の まわり LINK_RANGE セル以内(本体の まん中どうし)にある蓄電池だけが 受け取る。クリックすると コマンドで ⚡ を インクに変えられる。
+## - ヒーター:近く(LINK_RANGE)の蓄電池の ⚡ を使って まわりの水を温める。オン・オフ、強さ(弱・中・強)、設定水温(まわりの水が
+##   この温度に なったら 休む=電気を使わない)を 装置のパネル(中クリック)で 変えられる。
+## どれも 置いた後は ふつうの物質(セル)なので、こわれたり 消したりすると 使えなくなる(粗い地図で見張る)。
+
+const GEN_COST := 500.0
+const BAT_COST := 100.0
+const HEAT_COST := 200.0
+## ヒーターの強さ:名前・使う ⚡/秒・0.1 秒ごとに まわりを 温める ℃
+const HEAT_LEVELS := [["弱", 0.5, 3], ["中", 1.0, 6], ["強", 2.0, 12]]
+const HEAT_TICK := 0.1
+const HEAT_SIZE := Vector2(12, 5)
+const HEAT_REACH := 5.0          # 本体の まわり これだけ(セル)を 温める
+const TARGET_MIN := 10.0
+const TARGET_MAX := 40.0
+const TARGET_STEP := 1.0
+## ヒーターの表面は 設定水温 + これ(℃)より 熱くならない(やけど・沸とうしないように)
+const SURFACE_OVER := 30.0
+const BAT_CAP := 500.0          # 蓄電池 1 つに ためられる ⚡
+const STRIKE_CHARGE := 120.0    # かみなり 1 回の ⚡
+## 発電機から 電気が届く 距離(セル。本体の まん中どうし)。これより遠い蓄電池には ためられない
+const LINK_RANGE := 60.0
+const INK_PER_CHARGE := 1.0     # ⚡ 1 → インク
+## 形(セル)。発電機の本体と 避雷針、蓄電池の本体。置く位置 = 本体の下はしの まん中
+const GEN_SIZE := Vector2(12, 8)
+const ROD_W := 2.0
+const ROD_H := 34.0
+const BAT_SIZE := Vector2(8, 12)
+## 置いてから この秒数は 見張らない(粗い地図に 反映されるまで)
+const GRACE := 1.0
+## 本体のブロックの これより少ない割合しか 残っていなければ こわれた
+const BROKEN_FRAC := 0.4
+
+## {kind: "gen"/"bat"/"heat", pos: Vector2(下はしの まん中), charge: float, t: 置いてからの秒数, glow: 光る残り秒,
+##  発電機:strikes(発電した回数)、ヒーター:on, level(0..2), target(℃), state("off"/"nopower"/"rest"/"heat"), water_t(℃), _tick}
+var devices: Array[Dictionary] = []
+var _check_t: float = 0.0
+
+
+func reset() -> void:
+	devices.clear()
+
+
+static func is_device(name: String) -> bool:
+	return name == "generator" or name == "battery" or name == "heater"
+
+
+static func cost_of(name: String) -> float:
+	match name:
+		"generator": return GEN_COST
+		"heater": return HEAT_COST
+	return BAT_COST
+
+
+static func kind_of(name: String) -> String:
+	match name:
+		"generator": return "gen"
+		"heater": return "heat"
+	return "bat"
+
+
+static func size_of(kind: String) -> Vector2:
+	match kind:
+		"gen": return GEN_SIZE
+		"heat": return HEAT_SIZE
+	return BAT_SIZE
+
+
+static func label_of(kind: String) -> String:
+	match kind:
+		"gen": return "発電機"
+		"heat": return "ヒーター"
+	return "蓄電池"
+
+
+static func body_rect(d: Dictionary) -> Rect2:
+	var s: Vector2 = size_of(d["kind"])
+	var p: Vector2 = d["pos"]
+	return Rect2(Vector2(p.x - s.x / 2.0, p.y - s.y), s)
+
+
+static func rod_rect(d: Dictionary) -> Rect2:
+	var b := body_rect(d)
+	return Rect2(Vector2(b.get_center().x - ROD_W / 2.0, b.position.y - ROD_H), Vector2(ROD_W, ROD_H))
+
+
+## 置く。cell = マウスの位置(本体の まん中)。まわりの物は どかして(こわれない壁は残す)置く
+func place(sim: FallingSandSim, name: String, cell: Vector2) -> Dictionary:
+	var kind := kind_of(name)
+	var s: Vector2 = size_of(kind)
+	var d := { "kind": kind, "pos": (cell + Vector2(0, s.y / 2.0)).floor(), "charge": 0.0, "t": 0.0, "glow": 0.0,
+		"strikes": 0, "on": true, "level": 1, "target": 26.0, "state": "off", "water_t": NAN, "_tick": 0.0 }
+	var rects: Array[Rect2] = [body_rect(d)]
+	if kind == "gen":
+		rects.append(rod_rect(d))
+	var keep := FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_KEEP_WALLS
+	for r in rects:
+		sim.stamp(FallingSandSim.BRUSH_ERASE, FallingSandSim.SHAPE_RECT, r.position, r.end - Vector2.ONE, 1.0, 0, keep)
+	var body_mat := MaterialDB.id_of(name)
+	var rb: Rect2 = rects[0]
+	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_RECT, rb.position, rb.end - Vector2.ONE, 1.0, body_mat, FallingSandSim.STAMP_SOLID)
+	if kind == "gen":
+		var rr: Rect2 = rects[1]
+		sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_RECT, rr.position, rr.end - Vector2.ONE, 1.0,
+				MaterialDB.id_of("metal"), FallingSandSim.STAMP_SOLID)
+	devices.append(d)
+	return d
+
+
+func count(kind: String) -> int:
+	var n := 0
+	for d in devices:
+		if d["kind"] == kind:
+			n += 1
+	return n
+
+
+func total_charge() -> float:
+	var t := 0.0
+	for d in devices:
+		if d["kind"] == "bat":
+			t += d["charge"]
+	return t
+
+
+func total_capacity() -> float:
+	return BAT_CAP * count("bat")
+
+
+## マウスの下の蓄電池(なければ {})
+func battery_at(cell: Vector2) -> Dictionary:
+	var d := device_at(cell)
+	return d if not d.is_empty() and d["kind"] == "bat" else {}
+
+
+## マウスの下の装置(発電機は 避雷針も ふくむ。なければ {})
+func device_at(cell: Vector2) -> Dictionary:
+	for d in devices:
+		if body_rect(d).grow(1.0).has_point(cell):
+			return d
+		if d["kind"] == "gen" and rod_rect(d).grow(1.0).has_point(cell):
+			return d
+	return {}
+
+
+## 毎フレーム:こわれていないか 粗い地図で見張る。こわれた物の一覧を返す
+func update(dt: float, occ: OccMap) -> Array[Dictionary]:
+	var broken: Array[Dictionary] = []
+	for d in devices:
+		d["t"] += dt
+		d["glow"] = maxf(d["glow"] - dt, 0.0)
+	_check_t -= dt
+	if _check_t > 0.0 or occ == null:
+		return broken
+	_check_t = 0.5
+	for d in devices.duplicate():
+		if d["t"] < GRACE:
+			continue
+		if _intact_frac(occ, body_rect(d)) < BROKEN_FRAC:
+			devices.erase(d)
+			broken.append(d)
+	return broken
+
+
+## 本体の中の(4 セル単位の)ブロックのうち、金属(電気を通す固体)が入っている割合
+static func _intact_frac(occ: OccMap, r: Rect2) -> float:
+	var a := occ.block_of(r.position)
+	var b := occ.block_of(r.end - Vector2.ONE)
+	var n := 0
+	var ok := 0
+	for by in range(a.y, b.y + 1):
+		for bx in range(a.x, b.x + 1):
+			n += 1
+			if OccMap.metal(occ.raw(Vector2i(bx, by))):
+				ok += 1
+	return float(ok) / float(maxi(n, 1))
+
+
+## かみなりが 金属のあみ(seen:4 セル単位のブロック)に落ちた。発電機の本体が そのあみの中にあれば 発電する。
+## 返り値:{ "gen": 発電機(なければ {}), "stored": 蓄電池に入った ⚡, "lost": 入りきらなかった ⚡ }
+func on_strike(seen: Dictionary) -> Dictionary:
+	var gen: Dictionary = {}
+	for d in devices:
+		if d["kind"] != "gen":
+			continue
+		var r := body_rect(d)
+		var a := Vector2i(floori(r.position.x / OccMap.B), floori(r.position.y / OccMap.B))
+		var b := Vector2i(floori((r.end.x - 1.0) / OccMap.B), floori((r.end.y - 1.0) / OccMap.B))
+		for by in range(a.y, b.y + 1):
+			for bx in range(a.x, b.x + 1):
+				if seen.has(Vector2i(bx, by)):
+					gen = d
+					break
+			if not gen.is_empty():
+				break
+		if not gen.is_empty():
+			break
+	if gen.is_empty():
+		return { "gen": {}, "stored": 0.0, "lost": 0.0 }
+	gen["glow"] = 1.2
+	gen["strikes"] = int(gen.get("strikes", 0)) + 1
+	var left := STRIKE_CHARGE
+	# 空きの多い蓄電池から 順に ためる
+	var bats: Array = batteries_near(gen)
+	bats.sort_custom(func(x: Dictionary, y: Dictionary) -> bool: return x["charge"] < y["charge"])
+	for d in bats:
+		var room: float = BAT_CAP - d["charge"]
+		var put := minf(room, left)
+		if put > 0.0:
+			d["charge"] += put
+			d["glow"] = 1.2
+			left -= put
+	return { "gen": gen, "stored": STRIKE_CHARGE - left, "lost": left }
+
+
+## 装置 dev(発電機・ヒーター)と 電気を やりとりできる 蓄電池
+func batteries_near(dev: Dictionary) -> Array:
+	var c := body_rect(dev).get_center()
+	return devices.filter(func(d: Dictionary) -> bool:
+		return d["kind"] == "bat" and body_rect(d).get_center().distance_to(c) <= LINK_RANGE)
+
+
+## 蓄電池 bat に 電気を届けられる 発電機の数
+func gens_near(bat: Dictionary) -> int:
+	var c := body_rect(bat).get_center()
+	var n := 0
+	for d in devices:
+		if d["kind"] == "gen" and body_rect(d).get_center().distance_to(c) <= LINK_RANGE:
+			n += 1
+	return n
+
+
+## ヒーターが 使える ⚡(近くの蓄電池の合計)
+func charge_near(dev: Dictionary) -> float:
+	var t := 0.0
+	for b in batteries_near(dev):
+		t += b["charge"]
+	return t
+
+
+## 近くの蓄電池から ⚡ を amount 使う(多い蓄電池から)。足りなければ 使わずに false
+func _draw_charge(dev: Dictionary, amount: float) -> bool:
+	var bats := batteries_near(dev)
+	var have := 0.0
+	for b in bats:
+		have += b["charge"]
+	if have < amount:
+		return false
+	bats.sort_custom(func(x: Dictionary, y: Dictionary) -> bool: return x["charge"] > y["charge"])
+	var left := amount
+	for b in bats:
+		var take := minf(b["charge"], left)
+		b["charge"] -= take
+		left -= take
+		if left <= 0.0:
+			break
+	return true
+
+
+## ヒーターを動かす(毎フレーム)。まわりの水温を見て、設定水温より低ければ ⚡ を使って 温める
+func update_heaters(dt: float, sim: FallingSandSim, field: CurrentField) -> void:
+	for d in devices:
+		if d["kind"] != "heat":
+			continue
+		var r := body_rect(d)
+		if field != null:
+			# まわりの水温:本体の上と横の 水のマスの へいきん(本体や砂の マスは 水ではないので とばす)
+			var sum := 0.0
+			var n := 0
+			var c := r.get_center()
+			for dy in [-20.0, -12.0, -4.0]:
+				for dx in [-20.0, -10.0, 0.0, 10.0, 20.0]:
+					var v: float = field.temp_at(c + Vector2(dx, dy))
+					if not is_nan(v):
+						sum += v
+						n += 1
+			d["water_t"] = sum / n if n > 0 else NAN
+		if not d["on"]:
+			d["state"] = "off"
+			continue
+		var wt: float = d["water_t"]
+		if not is_nan(wt) and wt >= d["target"]:
+			d["state"] = "rest"
+			continue
+		var lv: Array = HEAT_LEVELS[d["level"]]
+		if not _draw_charge(d, float(lv[1]) * dt):
+			d["state"] = "nopower"
+			continue
+		d["state"] = "heat"
+		d["_tick"] += dt
+		while d["_tick"] >= HEAT_TICK:
+			d["_tick"] -= HEAT_TICK
+			var hr := r.grow(HEAT_REACH)
+			sim.stamp(FallingSandSim.BRUSH_HEAT, FallingSandSim.SHAPE_RECT, hr.position, hr.end - Vector2.ONE,
+					minf(float(d["target"]) + SURFACE_OVER, 70.0), int(lv[2]), 0)
+
+
+static func state_text(d: Dictionary) -> String:
+	match d.get("state", "off"):
+		"off": return "オフ"
+		"nopower": return "電気がない"
+		"rest": return "設定水温に なったので 休んでいる"
+		"heat": return "温めている"
+	return ""
+
+
+## 蓄電池 bat の ⚡ を インクに変える。amount < 0 なら できるだけ。room = インクの空き。変えたインクの量を返す
+func convert(bat: Dictionary, amount: float, room: float) -> float:
+	if bat.is_empty() or not devices.has(bat):
+		return 0.0
+	var want: float = bat["charge"] if amount < 0.0 else minf(amount, bat["charge"])
+	var use := minf(want, room / INK_PER_CHARGE)
+	if use <= 0.0:
+		return 0.0
+	bat["charge"] -= use
+	return use * INK_PER_CHARGE
+
+
+## 絵:蓄電池の目もり・発電機の光・置く前の かげ(ghost_name が装置なら)
+func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector2, can_afford: bool) -> void:
+	var font := ThemeDB.fallback_font
+	# 発電機・ヒーターと 電気を やりとりできる蓄電池を 細い線で つなぐ
+	for g in devices:
+		if g["kind"] == "bat":
+			continue
+		var gc := body_rect(g).get_center() * cell_px
+		for b in batteries_near(g):
+			ci.draw_dashed_line(gc, body_rect(b).get_center() * cell_px, Color(0.5, 1.4, 0.9, 0.35 + 0.4 * minf(b["glow"], 1.0)), cell_px * 0.4, cell_px * 2.0)
+	for d in devices:
+		var r := body_rect(d)
+		var px := Rect2(r.position * cell_px, r.size * cell_px)
+		if d["kind"] == "bat":
+			var f: float = d["charge"] / BAT_CAP
+			# 中の目もり(下から たまる)
+			var inner := px.grow(-cell_px * 1.5)
+			var h := inner.size.y * f
+			ci.draw_rect(Rect2(inner.position.x, inner.end.y - h, inner.size.x, h), Color(0.5, 1.6, 0.9, 0.55 + 0.4 * d["glow"]))
+			ci.draw_rect(inner, Color(0.8, 1.0, 0.9, 0.5), false, cell_px * 0.3)
+			# 上の ふた(端子)
+			ci.draw_rect(Rect2(px.get_center().x - cell_px, px.position.y - cell_px, cell_px * 2.0, cell_px), Color(0.75, 0.8, 0.85))
+			# 字は 横に はみだしてよい(幅を広めに とって まん中に)
+			var w := 120.0
+			ci.draw_string(font, Vector2(px.get_center().x - w / 2.0, px.position.y - cell_px * 2.0),
+					"⚡%d" % roundi(d["charge"]), HORIZONTAL_ALIGNMENT_CENTER, w, 18, Color(0.7, 1.5, 0.9))
+		elif d["kind"] == "heat":
+			# ヒーター:温めている時は 赤く光る しま。上に 状態と 水温
+			var on: bool = d["state"] == "heat"
+			var pulse := 0.75 + 0.25 * sin(Time.get_ticks_msec() / 250.0)
+			for k in 2:
+				var y := px.position.y + px.size.y * (0.35 + 0.3 * k)
+				var col := Color(2.0 * pulse, 0.6 * pulse, 0.2, 0.95) if on else Color(0.45, 0.32, 0.3, 0.8)
+				ci.draw_line(Vector2(px.position.x + cell_px * 1.5, y), Vector2(px.end.x - cell_px * 1.5, y), col, cell_px * 0.7)
+			var wt: float = d["water_t"]
+			var label := "OFF"
+			var lc := Color(0.7, 0.72, 0.8)
+			match d["state"]:
+				"heat":
+					label = "%s %s→%d℃" % [HEAT_LEVELS[d["level"]][0], "--" if is_nan(wt) else str(roundi(wt)), roundi(d["target"])]
+					lc = Color(1.6, 0.8, 0.4)
+				"rest":
+					label = "休み %d℃" % roundi(d["target"])
+					lc = Color(0.8, 1.2, 0.9)
+				"nopower":
+					label = "⚡なし"
+					lc = Color(1.5, 0.6, 0.5)
+			var w2 := 160.0
+			ci.draw_string(font, Vector2(px.get_center().x - w2 / 2.0, px.position.y - cell_px * 1.5),
+					label, HORIZONTAL_ALIGNMENT_CENTER, w2, 17, lc)
+		else:
+			# 発電機:正面の コイルの しま。かみなりを受けると 光る
+			var g: float = d["glow"]
+			for k in 3:
+				var y := px.position.y + px.size.y * (0.3 + 0.2 * k)
+				ci.draw_line(Vector2(px.position.x + cell_px * 2.0, y), Vector2(px.end.x - cell_px * 2.0, y),
+						Color(1.0 + g, 0.7 + g, 0.35 + g * 1.2, 0.6 + 0.4 * minf(g, 1.0)), cell_px * 0.6)
+			if g > 0.0:
+				ci.draw_rect(px.grow(cell_px * g), Color(0.8, 1.0, 2.0, 0.25 * g), false, cell_px * 0.5)
+	if is_device(ghost_name):
+		var kind := kind_of(ghost_name)
+		var s: Vector2 = size_of(kind)
+		var d := { "kind": kind, "pos": (ghost_cell + Vector2(0, s.y / 2.0)).floor() }
+		var col := Color(0.7, 1.0, 1.4, 0.8) if can_afford else Color(1.5, 0.5, 0.5, 0.8)
+		var rs: Array[Rect2] = [body_rect(d)]
+		if kind == "gen":
+			rs.append(rod_rect(d))
+		for r in rs:
+			ci.draw_rect(Rect2(r.position * cell_px, r.size * cell_px), col, false, cell_px * 0.4)
+		# 電気が届く はんい:発電機なら まわりの円、蓄電池なら 届く発電機への線
+		var cc := body_rect(d).get_center()
+		if kind != "bat":
+			ci.draw_arc(cc * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.45), cell_px * 0.4)
+		else:
+			for g in devices:
+				if g["kind"] != "bat":
+					var gc := body_rect(g).get_center()
+					var ok := gc.distance_to(cc) <= LINK_RANGE
+					ci.draw_arc(gc * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.3), cell_px * 0.3)
+					if ok:
+						ci.draw_dashed_line(gc * cell_px, cc * cell_px, Color(0.5, 1.4, 0.9, 0.7), cell_px * 0.4, cell_px * 2.0)

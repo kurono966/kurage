@@ -84,6 +84,8 @@ const BRUSH_PAINT := 1
 const BRUSH_ERASE := 2
 ## 固体に傷をつける(stamp の material が強さ。かみなりなど)
 const BRUSH_DAMAGE := 3
+## 温める(ヒーター):SHAPE_RECT で使う。material = 1 回に 上げる ℃、radius = 上限の温度(℃)
+const BRUSH_HEAT := 4
 ## y オフセットが毎回交互になる順(落下が毎回途切れない)
 const MOVE_OFFSETS: Array[Vector2i] = [Vector2i(0, 0), Vector2i(1, 1), Vector2i(1, 0), Vector2i(0, 1)]
 const GROUP := 8

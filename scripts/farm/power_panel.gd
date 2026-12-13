@@ -1,0 +1,184 @@
+extends PanelContainer
+## 装置の パネル(装置を 中クリック。蓄電池は 左クリックでも)。
+## - 蓄電池:ためた ⚡ と、⚡ を インクに変える コマンド
+## - 発電機:つながっている蓄電池・発電した回数
+## - ヒーター:オン・オフ、強さ(弱・中・強)、設定水温(− / +)、いまの水温と 電気
+
+signal command(amount: float)   # インクに変える ⚡ の量(-1 = ぜんぶ)
+signal heater_action(action: String)   # "toggle" / "level" / "up" / "down"
+
+const BG := Color(0.04, 0.05, 0.08, 0.94)
+const TEXT := Color(0.92, 0.94, 1.0)
+const DIM := Color(0.66, 0.7, 0.8)
+const VOLT := Color(0.55, 1.0, 0.7)
+const COMMANDS := [[50.0, "⚡50 → インク +50"], [200.0, "⚡200 → インク +200"], [-1.0, "ぜんぶ インクに変える"]]
+
+var _title: Label
+var _charge: Label
+var _bar: ProgressBar
+var _total: Label
+var _note: Label
+var _buttons: Array[Button] = []
+## ヒーターの 操作
+var _heat_box: VBoxContainer
+var _power_btn: Button
+var _level_btn: Button
+var _target_label: Label
+var _bat_box: Control
+
+
+func _ready() -> void:
+	add_theme_stylebox_override("panel", _box(BG, 8, 14))
+	custom_minimum_size = Vector2(360, 0)
+	position = Vector2(1520, 300)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 8)
+	add_child(vb)
+	var head := HBoxContainer.new()
+	vb.add_child(head)
+	_title = _label("蓄電池", 22, TEXT)
+	_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	head.add_child(_title)
+	head.add_child(_button("×", func() -> void: visible = false))
+	_charge = _label("", 18, VOLT)
+	vb.add_child(_charge)
+	_bar = ProgressBar.new()
+	_bar.custom_minimum_size = Vector2(0, 12)
+	_bar.show_percentage = false
+	var bg := StyleBoxFlat.new()
+	bg.bg_color = Color(1, 1, 1, 0.08)
+	bg.set_corner_radius_all(4)
+	var fg := StyleBoxFlat.new()
+	fg.bg_color = VOLT
+	fg.set_corner_radius_all(4)
+	_bar.add_theme_stylebox_override("background", bg)
+	_bar.add_theme_stylebox_override("fill", fg)
+	vb.add_child(_bar)
+	_total = _label("", 15, DIM)
+	vb.add_child(_total)
+	var bat_box := VBoxContainer.new()
+	bat_box.add_theme_constant_override("separation", 8)
+	vb.add_child(bat_box)
+	_bat_box = bat_box
+	for c in COMMANDS:
+		var amount: float = c[0]
+		var b := _button(c[1], func() -> void: command.emit(amount))
+		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		bat_box.add_child(b)
+		_buttons.append(b)
+	# ヒーター:[オン/オフ] [強さ] / 設定水温 [−] 26℃ [+]
+	_heat_box = VBoxContainer.new()
+	_heat_box.add_theme_constant_override("separation", 8)
+	vb.add_child(_heat_box)
+	var row1 := HBoxContainer.new()
+	row1.add_theme_constant_override("separation", 8)
+	_heat_box.add_child(row1)
+	_power_btn = _button("", func() -> void: heater_action.emit("toggle"))
+	_power_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row1.add_child(_power_btn)
+	_level_btn = _button("", func() -> void: heater_action.emit("level"))
+	_level_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row1.add_child(_level_btn)
+	var row2 := HBoxContainer.new()
+	row2.add_theme_constant_override("separation", 8)
+	_heat_box.add_child(row2)
+	row2.add_child(_label("設定水温", 17, DIM))
+	row2.add_child(_button("−", func() -> void: heater_action.emit("down")))
+	_target_label = _label("", 20, TEXT)
+	_target_label.custom_minimum_size = Vector2(64, 0)
+	_target_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	row2.add_child(_target_label)
+	row2.add_child(_button("+", func() -> void: heater_action.emit("up")))
+	_note = _label("", 14, DIM)
+	_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_note.custom_minimum_size = Vector2(330, 0)
+	vb.add_child(_note)
+	visible = false
+
+
+func _mode(kind: String) -> void:
+	_bat_box.visible = kind == "bat"
+	_heat_box.visible = kind == "heat"
+	_bar.visible = kind != "gen"
+	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター" }[kind]
+
+
+## 発電機:近くの蓄電池の数・その ⚡・発電した回数
+func show_generator(bats: int, charge: float, cap: float, strikes: int) -> void:
+	_mode("gen")
+	_charge.text = "発電した回数 %d 回" % strikes
+	_total.text = "つながっている蓄電池 %d こ    ⚡ %d / %d" % [bats, roundi(charge), roundi(cap)]
+	_note.text = "かみなりが 避雷針に落ちると ⚡120 を 近く(60 セル以内)の蓄電池に ためる。" + \
+			("蓄電池を 近くに 置こう" if bats == 0 else "避雷針や発電機が 水にふれていると 電気がもれる")
+
+
+## ヒーター:on, level(名前), target, water_t, state(文), 使える ⚡, 使う ⚡/秒
+func show_heater(on: bool, level_name: String, target: float, water_t: float, state: String, charge: float, use: float) -> void:
+	_mode("heat")
+	_charge.text = "まわりの水温 %s    いま:%s" % ["--" if is_nan(water_t) else "%.1f℃" % water_t, state]
+	_bar.max_value = 1000.0
+	_bar.value = minf(charge, 1000.0)
+	_total.text = "近くの蓄電池の ⚡ %d    使う電気 ⚡%.1f / 秒(温めている時だけ)" % [roundi(charge), use]
+	_power_btn.text = "● オン" if on else "○ オフ"
+	_level_btn.text = "強さ:%s" % level_name
+	_target_label.text = "%d℃" % roundi(target)
+	_note.text = "まわりの水が 設定水温に なると 休む(電気を使わない)。近く(60 セル以内)の蓄電池の電気で動く" if charge >= 1.0 \
+			else "近く(60 セル以内)の蓄電池に ⚡ が ない。発電機と蓄電池を そばに置こう"
+
+
+## 中身を書きかえる。charge/cap:この蓄電池、total/total_cap:ぜんぶの蓄電池、gens:この蓄電池に 電気が届く 発電機の数、ink_room:インクの空き
+func show_state(charge: float, cap: float, total: float, total_cap: float, gens: int, ink_room: float) -> void:
+	_mode("bat")
+	_charge.text = "⚡ %d / %d" % [roundi(charge), roundi(cap)]
+	_bar.max_value = cap
+	_bar.value = charge
+	_total.text = "蓄電池ぜんぶで ⚡ %d / %d    つながっている発電機 %d台" % [roundi(total), roundi(total_cap), gens]
+	for k in COMMANDS.size():
+		var need: float = COMMANDS[k][0]
+		_buttons[k].disabled = charge < 1.0 or ink_room < 1.0 or (need > 0.0 and charge < need)
+	if gens == 0:
+		_note.text = "近く(60 セル以内)に 発電機(避雷針つき)を置くと、かみなりの電気を ここに ためられる"
+	elif ink_room < 1.0:
+		_note.text = "インクが いっぱい"
+	else:
+		_note.text = "かみなり 1 回で ⚡%d(近くの蓄電池で 分ける)。避雷針や発電機が 水にふれていると 電気がもれる" % 120
+
+
+func is_point_over(p: Vector2) -> bool:
+	return visible and get_global_rect().has_point(p)
+
+
+func _button(text: String, cb: Callable) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.focus_mode = Control.FOCUS_NONE
+	b.add_theme_font_size_override("font_size", 17)
+	b.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.08), 6, 8))
+	b.add_theme_stylebox_override("hover", _box(Color(1, 1, 1, 0.16), 6, 8))
+	b.add_theme_stylebox_override("pressed", _box(Color(0.55, 1.0, 0.7, 0.35), 6, 8))
+	b.add_theme_stylebox_override("disabled", _box(Color(1, 1, 1, 0.03), 6, 8))
+	b.add_theme_color_override("font_color", TEXT)
+	b.add_theme_color_override("font_hover_color", TEXT)
+	b.add_theme_color_override("font_disabled_color", Color(DIM, 0.5))
+	b.pressed.connect(cb)
+	return b
+
+
+func _label(text: String, size: int, col: Color) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_size_override("font_size", size)
+	l.add_theme_color_override("font_color", col)
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return l
+
+
+func _box(bg: Color, radius: int, margin: float) -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = bg
+	s.set_corner_radius_all(radius)
+	s.content_margin_left = margin
+	s.content_margin_right = margin
+	s.content_margin_top = margin
+	s.content_margin_bottom = margin
+	return s

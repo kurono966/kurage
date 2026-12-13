@@ -20,6 +20,7 @@ const DevPanel := preload("res://scripts/farm/dev_panel.gd")
 const JellyList := preload("res://scripts/farm/jelly_list.gd")
 const EcoPanel := preload("res://scripts/farm/eco_panel.gd")
 const EvoPanel := preload("res://scripts/farm/evo_panel.gd")
+const PowerPanel := preload("res://scripts/farm/power_panel.gd")
 const PANEL_BG := Color(0.04, 0.05, 0.08, 0.82)
 const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
@@ -66,6 +67,11 @@ var jelly_list: PanelContainer
 var eco_panel: Control
 ## 進化の表示(evo_panel.gd。G キー)
 var evo_panel: Control
+## 繁殖の帯(左上、上の帯の下):おとなの ♂♀ の数と、繁殖できない時の 警告・流れつくまでの 残り時間
+var breed_strip: PanelContainer
+var _breed_label: Label
+## 装置のパネル(power_panel.gd。装置を中クリック、蓄電池は左クリックでも)
+var power_panel: PanelContainer
 
 
 func _ready() -> void:
@@ -138,7 +144,11 @@ func build(materials: Array, categories: Array) -> void:
 		var cat: Dictionary = categories[ci]
 		var items: Array = cat["items"]
 		var b := _swatch_button("", Color.WHITE)
-		b.custom_minimum_size = Vector2(122, 64)
+		# 分類が多い時は せまくする(上の帯が 画面の幅 1920 に おさまるように)
+		b.custom_minimum_size = Vector2(122 if categories.size() <= 5 else 94, 64)
+		if categories.size() > 5:
+			b.add_theme_font_size_override("font_size", 15)
+			b.clip_text = true
 		b.tooltip_text = "%s  [%d]" % [cat["label"], ci + 1]
 		mats.add_child(b)
 		_cat_buttons.append(b)
@@ -163,7 +173,7 @@ func build(materials: Array, categories: Array) -> void:
 			var m: Dictionary = _mat_info[n]
 			var branch := "└" if k == items.size() - 1 else "├"
 			var row_b := Button.new()
-			row_b.text = "%s %s   %s/1" % [branch, m["label"], _cost_text(m["cost"])]
+			row_b.text = "%s %s   %s%s" % [branch, m["label"], _cost_text(m["cost"]), m.get("unit", "/1")]
 			row_b.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			row_b.focus_mode = Control.FOCUS_NONE
 			row_b.custom_minimum_size = Vector2(190, 40)
@@ -198,7 +208,7 @@ func build(materials: Array, categories: Array) -> void:
 
 	# 右:インク
 	var right := VBoxContainer.new()
-	right.custom_minimum_size = Vector2(280, 0)
+	right.custom_minimum_size = Vector2(256, 0)
 	right.add_theme_constant_override("separation", 4)
 	right.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	bar.add_child(right)
@@ -212,7 +222,7 @@ func build(materials: Array, categories: Array) -> void:
 	_ink_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	_ink_label.clip_text = true
 	head.add_child(_ink_label)
-	_ink_bar = _bar(Color(0.95, 0.55, 0.85), Vector2(280, 16))
+	_ink_bar = _bar(Color(0.95, 0.55, 0.85), Vector2(256, 16))
 	right.add_child(_ink_bar)
 	_ink_rate = _label("", 15, TEXT_DIM)
 	_ink_rate.clip_text = true
@@ -236,7 +246,7 @@ func build(materials: Array, categories: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜5:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜7:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフなど)  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	_hint.position = Vector2(24, 1050)
 	add_child(_hint)
 	# 風の向きと強さ(右下)
@@ -261,11 +271,23 @@ func build(materials: Array, categories: Array) -> void:
 	jelly_list = JellyList.new()
 	jelly_list.pin_items = creature_panel.creature_pin_items
 	jelly_list.pin_count = creature_panel.pin_count
+	jelly_list.pin_sorts = creature_panel.pin_sorts
+	jelly_list.pin_value = CreaturePanel.pin_sort_value
 	add_child(jelly_list)
 	eco_panel = EcoPanel.new()
 	add_child(eco_panel)
 	evo_panel = EvoPanel.new()
 	add_child(evo_panel)
+	power_panel = PowerPanel.new()
+	add_child(power_panel)
+	breed_strip = PanelContainer.new()
+	breed_strip.add_theme_stylebox_override("panel", _box(Color(0.04, 0.05, 0.08, 0.75), 6, 6))
+	breed_strip.position = Vector2(24, 112)
+	breed_strip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_breed_label = _label("", 17, TEXT_DIM)
+	breed_strip.add_child(_breed_label)
+	add_child(breed_strip)
+	move_child(breed_strip, 1)
 	move_child(_overlay, get_child_count() - 1)
 
 
@@ -358,7 +380,7 @@ func _refresh_category(ci: int) -> void:
 	var b := _cat_buttons[ci]
 	var m: Dictionary = _mat_info[_cat_choice[ci]]
 	var more := " ▾" if _mat_cat.values().count(ci) > 1 else ""
-	b.text = "%s%s\n%s %s/1" % [_cat_labels[ci], more, m["label"], _cost_text(m["cost"])]
+	b.text = "%s%s\n%s %s%s" % [_cat_labels[ci], more, m["label"], _cost_text(m["cost"]), m.get("unit", "/1")]
 	var col: Color = m["color"]
 	b.add_theme_stylebox_override("normal", _swatch(col, Color(1, 1, 1, 0.05)))
 	b.add_theme_stylebox_override("hover", _swatch(col, Color(1, 1, 1, 0.12)))
@@ -408,6 +430,17 @@ func flash_ink() -> void:
 	tw.tween_property(_ink_bar, "modulate", Color.WHITE, 0.4)
 
 
+## 繁殖の帯の文字。warn:繁殖できない(おだやかな だいだい色)
+func set_breed(text: String, warn: bool) -> void:
+	if _breed_label == null:
+		return
+	if _breed_label.text != text:
+		_breed_label.text = text
+		# 文字の大きさが決まってから 帯を ちぢめる・のばす
+		breed_strip.reset_size.call_deferred()
+	_breed_label.add_theme_color_override("font_color", Color(1.0, 0.72, 0.45) if warn else TEXT_DIM)
+
+
 func banner(text: String, sub: String, col: Color, hold: float = 2.5) -> void:
 	_banner.text = text
 	_banner.add_theme_color_override("font_color", col)
@@ -439,6 +472,8 @@ func is_point_over_ui(p: Vector2) -> bool:
 	if eco_panel != null and eco_panel.is_point_over(p):
 		return true
 	if evo_panel != null and evo_panel.is_point_over(p):
+		return true
+	if power_panel != null and power_panel.is_point_over(p):
 		return true
 	for d in _cat_drops:
 		if d.visible and d.get_global_rect().has_point(p):

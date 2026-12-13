@@ -58,7 +58,7 @@ layout(push_constant, std430) uniform Params {
 	vec2 brush_pos;
 	vec2 brush_prev;
 	float brush_radius;
-	int brush_mode;   // 0:なし 1:生成 2:消去
+	int brush_mode;   // 0:なし 1:生成 2:消去 3:傷 4:温める
 	float time;
 	float ambient;
 	float dt;         // 粒子用の経過時間(一時停止中は 0)
@@ -369,6 +369,14 @@ void pass_brush(ivec2 p) {
 		if (!damageable(cm)) return;
 		float r = pc.brush_shape == 1 ? 1.0 : 1.0 - length(c - nearest) / max(pc.brush_radius, 0.5);
 		src.cells[i] = damage_cell(cell, float(pc.brush_mat) * (0.3 + 0.7 * r), p, 16u);
+		return;
+	}
+	if (pc.brush_mode == 4) {
+		// 温める(ヒーター):brush_mat ℃ ずつ、brush_radius ℃ まで(矩形で使う。半径は 上限の温度)。空気と こわれない壁は そのまま
+		if (cm == 0u || indestructible(cm)) return;
+		float T0 = c_temp(cell);
+		if (T0 >= pc.brush_radius) return;
+		src.cells[i] = uvec2(cell.x, floatBitsToUint(min(T0 + float(pc.brush_mat), pc.brush_radius)));
 		return;
 	}
 	if (pc.brush_mode == 2) {

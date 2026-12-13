@@ -160,6 +160,8 @@ var born_day: int = 0            # 生まれた日(0 = はじめから いた)
 var children: int = 0            # 子どもの数(父・母どちらとしても)
 var father_name: String = ""
 var mother_name: String = ""
+## どこから来たか:"" = 水そうで生まれた / はじめから いた、"sea" = 海から流れついた(繁殖の救済)
+var origin: String = ""
 var brooding: bool = false       # 雌:受精した卵を抱いている
 var _brood_t: float = 0.0
 var _mate_genes: Dictionary = {} # 受精した相手(雄)の遺伝子
@@ -444,6 +446,29 @@ func inherit(mother: Creature, f_genes: Dictionary, f_name: String, f_gen: int) 
 	father_name = f_name
 	mother_name = mother.nickname
 	generation = maxi(mother.generation, f_gen) + 1
+	look_seed = _rng.randi()
+	express()
+	life_t = 0.0
+
+
+## 海から流れついた子(繁殖の救済):水そうの くらげたち pool の 遺伝子から、形質ごとに 2 匹を えらんで 1 つずつ受け継ぐ
+## (同じ海で 暮らす なかまなので、まったく 関係のない 能力には ならない。突然変異も ふつうに 起きる)。性別は s
+func inherit_pool(pool: Array, s: int) -> void:
+	genes = {}
+	mutations = []
+	var top := 1
+	for p in pool:
+		p.ensure_genes()
+		top = maxi(top, p.generation)
+	for l in GENE_LOCI:
+		var a: Creature = pool[_rng.randi_range(0, pool.size() - 1)]
+		var b: Creature = pool[_rng.randi_range(0, pool.size() - 1)]
+		genes[l] = [_pass_allele(l, a.genes[l][_rng.randi_range(0, 1)]), _pass_allele(l, b.genes[l][_rng.randi_range(0, 1)])]
+	sex = s
+	father_name = ""
+	mother_name = ""
+	origin = "sea"
+	generation = top
 	look_seed = _rng.randi()
 	express()
 	life_t = 0.0
@@ -1321,7 +1346,8 @@ func _physics(dt: float, gv: Vector2, ext: Vector2, pr: PackedInt32Array) -> voi
 func to_dict() -> Dictionary:
 	return { "v": 2, "genes": genes.duplicate(true), "sex": sex, "nickname": nickname, "generation": generation,
 		"look_seed": look_seed, "life_t": life_t, "born_day": born_day, "children": children,
-		"father": father_name, "mother": mother_name, "baby": baby, "grow": grow, "mutations": mutations.duplicate(true) }
+		"father": father_name, "mother": mother_name, "baby": baby, "grow": grow, "mutations": mutations.duplicate(true),
+		"origin": origin }
 
 
 ## 辞書から もどす。古い記録で 足りない遺伝子は ふつうの ばらつきで おぎなう(ensure_genes)
@@ -1335,6 +1361,7 @@ func from_dict(d: Dictionary) -> void:
 	children = int(d.get("children", 0))
 	father_name = String(d.get("father", ""))
 	mother_name = String(d.get("mother", ""))
+	origin = String(d.get("origin", ""))
 	mutations = (d.get("mutations", []) as Array).duplicate(true)
 	grow = float(d.get("grow", 0.0))
 	baby = bool(d.get("baby", false))
