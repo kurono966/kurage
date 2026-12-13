@@ -5,6 +5,8 @@ extends Node
 ## シミュレーション速度と描画速度は独立している。
 ## 結果は texture(Texture2DRD)に直接書かれ、CPU へのコピーは発生しない。
 
+## texture に最初の絵が描かれた(それまで texture は中身がなく、表示すると Godot の「テクスチャなし」の模様が出る)
+signal texture_ready
 signal stats_updated(counts: PackedInt32Array)
 ## occupancy_enabled のとき毎フレーム届く、OCC_BLOCK セルごとの中身の要約(sand_sim.glsl の pass_occ を参照)
 signal occupancy_updated(occ: PackedInt32Array)
@@ -12,6 +14,8 @@ signal occupancy_updated(occ: PackedInt32Array)
 signal probe_updated(data: PackedInt32Array)
 ## ブラシ(マウス・stamp)で実際に置いた / 消したセルの数。毎フレーム届く(インクの計算用)
 signal brush_counted(placed: int, erased: int)
+## STAMP_TEST で試し置きした stamp が、置けるはずだったセルの数(そのフレームの試し置きの合計)
+signal stamp_tested(count: int)
 ## inspect_cell のセルの中身(物質ID と温度)。毎フレーム届く(1フレーム遅れ)
 signal cell_inspected(material: int, temp: float)
 
@@ -39,6 +43,8 @@ const PASS_SUPPORT := 19
 ## 固体の支え(壊れない壁からの距離)を1フレームに何回ひろげるか
 const SUPPORT_PASSES := 24
 const MAX_CREATURES := 16
+## 格子に体を書きこめる数(くらげ 16 + サメなど)。体のドットの生き物番号は 5bit。16 番からは くらげ以外(色を染めない)
+const MAX_BODY_SLOTS := 32
 const MAX_BODY_PIXELS := 8192
 const PROBE_FIELDS := 32
 const OCC_BLOCK := 4
@@ -46,6 +52,8 @@ const OCC_BLOCK := 4
 const STAMP_SOLID := 1        # 確率を無視して隙間なく塗る
 const STAMP_KEEP_WALLS := 2   # 消すとき壊れない壁は残す
 const STAMP_COUNT := 4        # brush_counted で数える(プレイヤーが置いた分だけインクを払うため)
+const STAMP_ONLY_MAT := 8     # 消すとき material と同じ物質だけ消す
+const STAMP_TEST := 16        # 置かずに、置けるはずのセルの数だけ数える(stamp_tested で届く。STAMP_SOLID と一緒に使う)
 const FX_NONE := 0
 const FX_SUCTION := 1
 const FX_WIND := 2
@@ -97,6 +105,8 @@ var brush_flags: int = 0
 
 ## 画面全体の風(x:横, y:縦。1 で最大)
 var wind: Vector2 = Vector2.ZERO
+## 水そうごとゆすられたときに液体が受ける横向きの力(重力に対する比。+ で右へ押される。地震で使う)
+var slosh: float = 0.0
 ## マウスで操作する風・吸引(FX_NONE / FX_SUCTION / FX_WIND)
 var tool_mode: int = FX_NONE
 var tool_pos: Vector2 = Vector2.ZERO
@@ -111,8 +121,14 @@ var inspect_cell: Vector2i = Vector2i(-1, -1)
 var occupancy_enabled: bool = false
 ## 生き物の体を書き込む(CreatureWorld が使う)
 var bodies_enabled: bool = false
-## 体のドット(x | y<<10 | 色番号<<20 | 生き物番号<<26)。格子は 1024×1024 まで
+## 体のドット(x | y<<12 | 色番号<<21 | 生き物番号<<27)。格子は 4096×512 まで
 var body_pixels: PackedInt32Array = PackedInt32Array()
+## 水流の場(CurrentField.v。CurrentField.CELL セル四方ごとの流れの速さ x, y。セル/秒)。
+## current_active のとき、水の中の粒・泡・水面を流す(sand_sim.glsl の pass_wind)
+var current: PackedFloat32Array = PackedFloat32Array()
+var current_active: bool = false
+var _current_was_on: bool = false
+var _cur_buf: RID
 ## 生き物ごとに 8 float:中心 xy, 速度 xy, 体温, 横半径, 縦半径, 0
 var creature_info: PackedFloat32Array = PackedFloat32Array()
 var occ_size: Vector2i
@@ -170,7 +186,7 @@ func _exit_tree() -> void:
 	_gpu_ready = false
 	# このノードはすぐ消えるので、解放は静的関数に RID を渡して行う
 	var rids: Array[RID] = [_sets[0], _sets[1], _out_tex, _trail, _overlay, _light_a, _light_b, _part_buf, _part_ctl,
-			_stat_buf, _mat_buf, _occ_buf, _body_buf, _cr_buf, _probe_buf, _blog_buf, _sup_buf, _cells[0], _cells[1], _pipeline, _shader]
+			_stat_buf, _mat_buf, _occ_buf, _body_buf, _cr_buf, _probe_buf, _blog_buf, _sup_buf, _cur_buf, _cells[0], _cells[1], _pipeline, _shader]
 	if _rd != null:
 		RenderingServer.call_on_render_thread(FallingSandSim._rt_free.bind(_rd, rids))
 
@@ -249,22 +265,34 @@ func _process(delta: float) -> void:
 		"body_count": mini(body_pixels.size(), MAX_BODY_PIXELS) if bodies_enabled else 0,
 		"body_data": body_pixels.duplicate() if bodies_enabled else PackedInt32Array(),
 		"cr_data": creature_info.duplicate() if bodies_enabled else PackedFloat32Array(),
+		# 水流:動いている間は毎フレーム送る。止まったら一度だけ 0 を送る
+		"current": current.duplicate() if current_active and current.size() == _current_size() * 2 else PackedFloat32Array(),
+		"current_on": current_active,
+		"current_clear": _current_was_on and not current_active,
 		"mode": BRUSH_NONE, "mat": brush_material, "shape": SHAPE_ROUND, "flags": 0,
 		"radius": brush_radius, "pos": brush_pos, "prev": _stroke_from,
 		"fx_mode": tool_mode if not paused or tool_mode == FX_NONE else FX_NONE,
 		"fx_pos": tool_pos, "fx_radius": tool_radius, "fx_dir": tool_dir, "wind": wind,
-		"gravity": gravity, "frame": _frame, "time": _time,
+		# 重力の向き(下位 8bit)と液体のゆれ(上位、×1000)を1つの int にまとめて渡す
+		"gravity": gravity | (clampi(roundi(slosh * 1000.0), -4000, 4000) << 8), "frame": _frame, "time": _time,
 		# 粒子は一時停止中は止め、スロー再生では遅くする
 		"dt": 0.0 if paused else minf(delta, 1.0 / 30.0) * speed,
 		"stats": _frame % 20 == 0,
 		"inspect": inspect_cell if inspect_cell.x >= 0 and inspect_cell.y >= 0 \
 				and inspect_cell.x < width and inspect_cell.y < height else Vector2i(-1, -1),
 	}
+	_current_was_on = current_active
 	_explosions = []
 	_pushes = []
 	if apply_brush:
 		_stroke_from = brush_pos
 	RenderingServer.call_on_render_thread(_rt_frame.bind(params))
+	if not _shown:
+		_shown = true
+		texture_ready.emit()
+
+
+var _shown: bool = false
 
 
 # ---------------- render thread ----------------
@@ -299,10 +327,11 @@ func _rt_init() -> void:
 	_light_b = _create_image(_light_size, false)
 	_occ_buf = _zero_buffer(occ_size.x * occ_size.y * 4)
 	_body_buf = _zero_buffer(MAX_BODY_PIXELS * 4)
-	_cr_buf = _zero_buffer(MAX_CREATURES * 2 * 16)
-	_probe_buf = _zero_buffer(MAX_CREATURES * PROBE_FIELDS * 4)
+	_cr_buf = _zero_buffer(MAX_BODY_SLOTS * 2 * 16)
+	_probe_buf = _zero_buffer(MAX_BODY_SLOTS * PROBE_FIELDS * 4)
 	_blog_buf = _zero_buffer(16)
 	_sup_buf = _rd.storage_buffer_create(width * height * 4, _support_init())
+	_cur_buf = _zero_buffer(_current_size() * 8)
 	_body_mat = MaterialDB.id_of("body")
 
 	# _sets[k]: binding0 = _cells[k](現在), binding1 = _cells[1-k](次)
@@ -325,6 +354,7 @@ func _rt_init() -> void:
 			_buffer_uniform(14, _probe_buf),
 			_buffer_uniform(15, _blog_buf),
 			_buffer_uniform(16, _sup_buf),
+			_buffer_uniform(17, _cur_buf),
 		], _shader, 0)
 	_gpu_ready = true
 
@@ -342,18 +372,24 @@ func _rt_frame(params: Dictionary) -> void:
 		_rd.buffer_update(_sup_buf, 0, si.size(), si)
 		_rd.texture_clear(_trail, Color(0, 0, 0, 0), 0, 1, 0, 1)
 
+	var cur: PackedFloat32Array = params["current"]
+	if cur.size() > 0:
+		var cb := cur.to_byte_array()
+		_rd.buffer_update(_cur_buf, 0, cb.size(), cb)
+	elif params["current_clear"]:
+		_rd.buffer_clear(_cur_buf, 0, _current_size() * 8)
 	_rd.buffer_clear(_stat_buf, 0, MaterialDB.MAX_MATERIALS * 4)
 	_rd.buffer_clear(_blog_buf, 0, 16)
 	var bodies: bool = params["bodies"]
 	var body_count: int = params["body_count"]
 	if bodies:
-		_rd.buffer_clear(_probe_buf, 0, MAX_CREATURES * PROBE_FIELDS * 4)
+		_rd.buffer_clear(_probe_buf, 0, MAX_BODY_SLOTS * PROBE_FIELDS * 4)
 		if body_count > 0:
 			var bd: PackedByteArray = (params["body_data"] as PackedInt32Array).to_byte_array()
 			_rd.buffer_update(_body_buf, 0, body_count * 4, bd)
 		var cd: PackedByteArray = (params["cr_data"] as PackedFloat32Array).to_byte_array()
 		if cd.size() > 0:
-			_rd.buffer_update(_cr_buf, 0, mini(cd.size(), MAX_CREATURES * 2 * 16), cd)
+			_rd.buffer_update(_cr_buf, 0, mini(cd.size(), MAX_BODY_SLOTS * 2 * 16), cd)
 
 	var gx := ceili(width / float(GROUP))
 	var gy := ceili(height / float(GROUP))
@@ -389,7 +425,8 @@ func _rt_frame(params: Dictionary) -> void:
 		pp["fx_radius"] = pu["radius"]
 		pp["fx_dir"] = Vector2(pu["strength"], pu["rate"])
 		_dispatch(cl, PASS_PUSH, Vector2i.ZERO, frame, pp, gx, gy)
-	var wind_active: bool = params["fx_mode"] != FX_NONE or (params["wind"] as Vector2).length() > 0.01
+	var wind_active: bool = params["fx_mode"] != FX_NONE or (params["wind"] as Vector2).length() > 0.01 \
+			or params["current_on"]
 
 	var steps: int = params["steps"]
 	for s in steps:
@@ -511,6 +548,8 @@ func _on_blog_read(data: PackedByteArray) -> void:
 	var erased := data.decode_u32(4)
 	if placed > 0 or erased > 0:
 		brush_counted.emit.call_deferred(placed, erased)
+	if data.decode_u32(12) != 0:
+		stamp_tested.emit.call_deferred(data.decode_u32(8))
 
 
 func _on_inspect_read(data: PackedByteArray) -> void:
@@ -521,6 +560,11 @@ func _on_inspect_read(data: PackedByteArray) -> void:
 func _on_occ_read(data: PackedByteArray) -> void:
 	if is_inside_tree():
 		occupancy_updated.emit.call_deferred(data.to_int32_array())
+
+
+## 水流の場のマスの数(CurrentField と同じ割り方)
+func _current_size() -> int:
+	return ceili(width / 8.0) * ceili(height / 8.0)
 
 
 func _initial_cells() -> PackedByteArray:

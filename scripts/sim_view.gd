@@ -14,6 +14,9 @@ static func create(parent: Node, display: TextureRect, grid: Vector2i = Vector2i
 	sim.height = grid.y if grid.y > 0 else ceili(view.y / CELL_SCALE)
 	parent.add_child(sim)
 	display.texture = sim.texture
+	# 最初の絵が描かれるまで隠す(中身のないテクスチャは ピンクと黒の格子模様 で表示されてしまう)
+	display.visible = false
+	sim.texture_ready.connect(func() -> void: display.visible = true, CONNECT_ONE_SHOT)
 	display.size = Vector2(sim.width, sim.height) * CELL_SCALE
 	display.position = Vector2.ZERO
 	return sim

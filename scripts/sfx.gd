@@ -3,14 +3,20 @@ extends Node
 ## 効果音。音のファイルは使わず、起動時にコードで波形を作る(サイン波・三角波・矩形波・ノイズの組み合わせ)。
 ## 使い方:シーンに add_child して play("名前")。同じ音が短い間に何度も鳴らないよう、音ごとに間隔をあける。
 ## M キーで全体の音を消す / 戻す(AudioServer の Master をミュート)。
+## 音量はタイトル画面・ポーズ画面のスライダーで変えられ、user://settings.cfg に保存される。
 
 const RATE := 22050
 const VOICES := 12
+const SETTINGS_PATH := "user://settings.cfg"
+## はじめての起動時の音量(元の音が大きめなので半分から)
+const DEFAULT_VOLUME := 0.5
 
 enum W { SINE, TRI, SQUARE, NOISE }
 
 ## 作った音(シーンをまたいで使い回す)
 static var _cache: Dictionary = {}
+static var _volume: float = DEFAULT_VOLUME
+static var _settings_loaded: bool = false
 
 var _players: Array[AudioStreamPlayer] = []
 var _next: int = 0
@@ -18,6 +24,7 @@ var _last: Dictionary = {}
 
 
 func _ready() -> void:
+	_load_settings()
 	if _cache.is_empty():
 		_build_all()
 	for i in VOICES:
@@ -41,6 +48,81 @@ func play(name: String, pitch: float = 1.0, vol_db: float = 0.0, gap: float = 0.
 	p.pitch_scale = pitch
 	p.volume_db = -4.0 + vol_db
 	p.play()
+
+
+## 効果音の音量(0〜1)。Master バスの音量として使い、user://settings.cfg に保存する。
+static func get_volume() -> float:
+	_load_settings()
+	return _volume
+
+
+static func set_volume(v: float) -> void:
+	_load_settings()
+	_volume = clampf(v, 0.0, 1.0)
+	_apply_volume()
+	var cfg := ConfigFile.new()
+	cfg.load(SETTINGS_PATH)
+	cfg.set_value("audio", "sfx_volume", _volume)
+	cfg.save(SETTINGS_PATH)
+
+
+static func _load_settings() -> void:
+	if _settings_loaded:
+		return
+	_settings_loaded = true
+	var cfg := ConfigFile.new()
+	if cfg.load(SETTINGS_PATH) == OK:
+		_volume = clampf(float(cfg.get_value("audio", "sfx_volume", DEFAULT_VOLUME)), 0.0, 1.0)
+	_apply_volume()
+
+
+static func _apply_volume() -> void:
+	var bus := AudioServer.get_bus_index("Master")
+	AudioServer.set_bus_volume_db(bus, linear_to_db(_volume) if _volume > 0.001 else -80.0)
+
+
+## 「効果音 [スライダー] 50%」の行を作る。sfx を渡すと、つまみを離したときに試し音を鳴らす。
+static func volume_slider(sfx: Sfx = null, font_size: int = 20, width: float = 320.0) -> HBoxContainer:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	var name_l := Label.new()
+	name_l.text = "効果音の音量"
+	name_l.add_theme_font_size_override("font_size", font_size)
+	name_l.add_theme_color_override("font_color", Color(0.85, 0.87, 0.95))
+	row.add_child(name_l)
+	var s := HSlider.new()
+	s.min_value = 0.0
+	s.max_value = 100.0
+	s.step = 5.0
+	s.value = round(get_volume() * 100.0)
+	s.custom_minimum_size = Vector2(width, 28)
+	s.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	s.focus_mode = Control.FOCUS_NONE
+	var track := StyleBoxFlat.new()
+	track.bg_color = Color(1, 1, 1, 0.18)
+	track.set_corner_radius_all(3)
+	track.content_margin_top = 3
+	track.content_margin_bottom = 3
+	var fill := track.duplicate() as StyleBoxFlat
+	fill.bg_color = Color(1.0, 0.62, 0.85, 0.85)
+	s.add_theme_stylebox_override("slider", track)
+	s.add_theme_stylebox_override("grabber_area", fill)
+	s.add_theme_stylebox_override("grabber_area_highlight", fill)
+	row.add_child(s)
+	var val_l := Label.new()
+	val_l.text = "%d%%" % int(s.value)
+	val_l.custom_minimum_size = Vector2(font_size * 3.2, 0)
+	val_l.add_theme_font_size_override("font_size", font_size)
+	val_l.add_theme_color_override("font_color", Color(0.85, 0.87, 0.95))
+	row.add_child(val_l)
+	s.value_changed.connect(func(v: float) -> void:
+		val_l.text = "%d%%" % int(v)
+		set_volume(v / 100.0))
+	s.drag_ended.connect(func(_changed: bool) -> void:
+		if sfx != null and is_instance_valid(sfx):
+			sfx.play("click", 1.0, 0.0, 0.0))
+	return row
 
 
 static func toggle_mute() -> bool:
@@ -173,6 +255,20 @@ static func _build_all() -> void:
 	_noise(b, 0.03, 1.4, 0.55, 0.25, 0.015)
 	_note(b, 0.0, 1.3, 55, 34, W.SINE, 0.4)
 	_store("thunder", b)
+
+	# 強い風:ひゅうう(こもったノイズが ふくらんで しぼむ)
+	b = _buf(1.6)
+	for i in 6:
+		_noise(b, i * 0.12, 1.6 - i * 0.12, 0.09, 0.05 + i * 0.015, 0.02)
+	_note(b, 0.1, 1.3, 420, 300, W.SINE, 0.03)
+	_store("gust", b)
+
+	# 地震:ゴゴゴ(低いうなり + こもったノイズ)
+	b = _buf(1.3)
+	_note(b, 0.0, 1.25, 42, 36, W.TRI, 0.45)
+	_note(b, 0.0, 1.25, 63, 50, W.SINE, 0.25)
+	_noise(b, 0.0, 1.25, 0.45, 0.03, 0.01)
+	_store("quake", b)
 
 	# 新しい日
 	b = _buf(0.6)

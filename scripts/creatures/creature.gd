@@ -6,10 +6,41 @@ extends RefCounted
 ##         上に積もった粉の重さ、風、吸い込み、爆発、マウスでつかんで投げる
 ##   体調:体温(まわりから熱が伝わる)、電気、乾き、元気
 ##   行動:水の中では傘をすぼめて泳ぎ、陸では水へ向かって跳ね、熱いものから逃げ、埋まるともがく
-##   一生:おなかが空くとエサを探して食べる。赤ちゃんは食べて育ち、おとなは元気でおなかいっぱいだと赤ちゃんを産む。
+##   一生:おなかが空くとエサを探して食べる。赤ちゃんは食べて育つ。
+##         繁殖は本物のくらげ(ミズクラゲなど)を参考にした雄と雌のしくみ:元気でおなかいっぱいの おとなの雄は水の中に精子を出し、
+##         精子は水にただよって広がる。近くにいる おとなの雌がそれを受け取ると受精して、しばらく卵を抱いたあと赤ちゃんを放す。
 ##         気絶したまま熱い・冷たい・乾く・しびれる・おなかが空いている状態が続くと、おほしさまになる(死ぬ)
+##   個体差:名前・大きさ・色・性格・たくましさが1匹ずつ違う。どれも遺伝子で決まる。
+##   遺伝:遺伝子は性質ごとに2つずつ(父から1つ・母から1つ)。赤ちゃんは両親それぞれの2つのうち1つずつを受け継ぐ(メンデルの法則)。
+##         大きさ・色・たくましさは2つの まん中が出て、性格は「強い」ほうが出る(弱いほうは隠れていて、孫の代で出ることもある)。
+##         ごくまれに遺伝子が少し変わる(突然変異)
 
 enum State { SWIM, LAND, FLEE, BURIED, SHOCKED, FROZEN, FAINT, GRABBED }
+## 性格
+enum Trait { CALM, LIVELY, GLUTTON, TIMID, SOCIAL }
+enum Sex { MALE, FEMALE }
+const SEX_MARKS := ["♂", "♀"]
+## 性格の遺伝子の強さ(2つ違う遺伝子を持つと、強いほうの性格が出る。同じ強さなら母から来たほうが出る)
+const TRAIT_DOMINANCE := [3, 2, 2, 0, 1]
+## 遺伝子:性質ごとに [父から, 母から] の2つ
+const GENE_LOCI := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing"]
+## 見た目の遺伝子の強さ(大きいほうが出る。同じなら母から来たほう)
+const BELL_DOMINANCE := [2, 1, 1, 1]      # まる が強い。ほかの形は両方そろうと出る
+const PATTERN_DOMINANCE := [0, 2, 1, 1]   # 模様なし は弱い
+const RARE_ALLELE := 0.03                 # はじめの くらげ が 角・羽の遺伝子を持つ確率(1つあたり)
+const MUTATION_RATE := 0.04       # 1つの遺伝子が子に渡るときに変わる確率
+const SPAWN_TIME := 22.0          # 雄:元気でおなかいっぱいの状態がこれだけ続くと精子を出す
+const BROOD_TIME := 16.0          # 雌:受精してから赤ちゃんを放すまで(卵を抱いている)
+const TRAIT_NAMES := ["のんびり", "げんき", "くいしんぼう", "こわがり", "さみしがり"]
+## ときどき つぶやく ひとこと(性格ごと)
+const TRAIT_LINES := [["ふわぁ…", "のんびり〜"], ["わーい!", "それっ"], ["ごはん まだ?", "おなか へった〜"],
+		["どきどき", "だいじょうぶ…?"], ["いっしょ♪", "まってー"]]
+const SIZE_NAMES := ["小さめ", "ふつう", "大きめ"]
+const NICKNAMES := ["ぷるる", "もちこ", "ふわり", "くらら", "ぽよん", "ゆらり", "みずほ", "ぷかこ", "るるな", "しずく",
+		"ぴのこ", "まりん", "ころん", "あわわ", "ちゃぷ", "てまり", "ぽぽ", "ふぶき", "ひかり", "そよか",
+		"うるる", "ねむり", "もぐも", "きらら", "なみこ", "とろり", "ぷにお", "あまね", "こはく", "みゅう"]
+## 色の候補 [いつもの桃色からの色相のずれ, 出やすさ]
+const HUES := [[0.0, 4.0], [-0.1, 2.0], [-0.22, 1.5], [-0.38, 1.0], [-0.47, 0.8], [0.09, 1.5], [0.19, 0.8]]
 
 const G := 110.0           # 重力加速度(セル/秒²)
 const MAX_SPEED := 150.0
@@ -21,9 +52,11 @@ var swim_power: float = 30.0
 var half_size: Vector2 = Vector2(7.5, 5.5)
 
 const ADULT_SIZE := Vector2(7.5, 5.5)
+## 大きさごとの体の半分の大きさ(CreatureArt の絵と合わせる)と泳ぐ力
+const ADULT_SIZES: Array[Vector2] = [Vector2(6.5, 5.0), Vector2(7.5, 5.5), Vector2(8.5, 6.0)]
+const SIZE_SWIM := [27.0, 30.0, 33.0]
 const BABY_SIZE := Vector2(4.5, 3.5)
 const GROW_TIME := 45.0       # 赤ちゃんがおとなになるまで(よく食べているときの秒数)
-const BREED_TIME := 35.0      # しあわせな状態がこれだけ続くと赤ちゃんを産む
 const DOOM_TIME := 5.0        # 気絶したまま、つらい状態がこれだけ続くと死ぬ
 
 ## 一生(おなか・成長・赤ちゃん・死)を動かすか。牧場だけ true(タイトルとラボでは false)
@@ -32,7 +65,8 @@ var baby: bool = false
 var grow: float = 0.0
 var food: float = 0.7          # おなか(0..1)
 var dead: bool = false
-var wants_baby: bool = false   # CreatureWorld が見て赤ちゃんを産ませる
+var wants_baby: bool = false   # CreatureWorld が見て赤ちゃんを産ませる(雌が卵を抱き終えたとき)
+var wants_spawn: bool = false  # CreatureWorld が見て水に精子を出させる(雄)
 var just_grew: bool = false
 var eaten: int = 0             # このフレームに食べたエサのセル数
 var _breed_t: float = 0.0
@@ -40,6 +74,45 @@ var _doom: float = 0.0
 var _food_target: Variant = null
 var _food_search_t: float = 0.0
 var _hungry_say_t: float = 0.0
+
+# 個体差
+var nickname: String = ""
+var size_class: int = 1          # 0 小さめ / 1 ふつう / 2 大きめ
+var hue: float = 0.0             # いつもの桃色からの色相のずれ(-0.5..0.5)
+var sat: float = 1.0             # あざやかさ(1 = そのまま)
+var personality: int = Trait.CALM
+var toughness: float = 1.0       # たくましさ(0.7..1.45)。受けるダメージが 1/toughness になり、気絶してからも長くもちこたえる
+var sex: int = Sex.FEMALE
+var genes: Dictionary = {}       # 性質 → [父から, 母から]
+var generation: int = 1          # 何代目か(はじめの3匹が1代目)
+## 見た目(遺伝子から決まる。CreatureArt が描く)
+var bell: int = 0                ## 傘の形 CreatureArt.Bell
+var pattern: int = 0             ## 模様 CreatureArt.Pattern
+var tent_len: float = 1.0        ## 触手の長さ(倍)
+var horn: int = 0                ## 0 なし / 1 一本角 / 2 二本角(角があるとサメに食べられにくい)
+var wing: int = 0                ## 0 なし / 1 天使の羽 / 2 こうもりの羽(羽があると水の外で ふわりと落ちる)
+var look_seed: int = 0           ## 水玉の位置など、遺伝しない その子だけの ちがい
+var born_day: int = 0            # 生まれた日(0 = はじめから いた)
+var children: int = 0            # 子どもの数(父・母どちらとしても)
+var father_name: String = ""
+var mother_name: String = ""
+var brooding: bool = false       # 雌:受精した卵を抱いている
+var _brood_t: float = 0.0
+var _mate_genes: Dictionary = {} # 受精した相手(雄)の遺伝子
+var _mate_name: String = ""
+var _mate_gen: int = 1
+var _chat_t: float = 0.0
+## さみしがり用:近くの仲間(CreatureWorld が入れる)
+var friend: Creature = null
+## 死んだわけ("" ふつう / "shark" サメに食べられた)
+var cause: String = ""
+## まわりの水流(セル/秒。CreatureWorld が毎フレーム入れる)。水の中では水に対して抵抗を受けるので、流れに運ばれる
+var current: Vector2 = Vector2.ZERO
+## ひと漕ぎで後ろへ押し出した水の勢い(CreatureWorld が水流の場に渡して 0 に戻す)
+var jet: Vector2 = Vector2.ZERO
+## 近くのサメなど、逃げたい相手の場所(_danger_t 秒のあいだ逃げる)
+var _danger: Vector2 = Vector2.ZERO
+var _danger_t: float = 0.0
 
 var pos: Vector2
 var vel: Vector2 = Vector2.ZERO
@@ -62,6 +135,17 @@ var _action_t: float = 0.0
 var _shock_t: float = 0.0
 var _buried_t: float = 0.0
 var _faint_t: float = 0.0
+## 酔い(アルコールに触れると回る。0.25 ほろよい / 0.6 よっぱらい / 1.0 つぶれる)。少しずつ さめる
+var drunk: float = 0.0
+## いちばん酔った時の値(さめた時の二日酔いに使う)
+var _drunk_peak: float = 0.0
+## 二日酔いの残り時間(元気が戻らず、のろのろ泳ぐ)
+var hangover_t: float = 0.0
+## 体についたアルコールに火がついて燃えている残り時間(水にもぐると消える)
+var burning_t: float = 0.0
+## よっぱらいの「ひっく」:アルコールの息を少し吐く(creature_world が蒸気を置く)
+var wants_hiccup: bool = false
+var _hic_t: float = 3.0
 var _blink_t: float = 2.0
 var _water_target: Variant = null
 var _search_t: float = 0.0
@@ -73,20 +157,267 @@ var _contact_powder: Array[int] = [0, 0, 0, 0]
 
 func _init(p: Vector2, is_baby: bool = false) -> void:
 	pos = p
-	set_baby(is_baby)
 	_rng.randomize()
+	randomize_traits()
+	set_baby(is_baby)
 	age = _rng.randf() * 10.0
 	_action_t = _rng.randf_range(0.3, 1.0)
+	_chat_t = _rng.randf_range(8.0, 25.0)
 
 
 func set_baby(b: bool) -> void:
 	baby = b
-	half_size = BABY_SIZE if b else ADULT_SIZE
-	swim_power = 22.0 if b else 30.0
+	half_size = BABY_SIZE if b else ADULT_SIZES[size_class]
+	swim_power = (22.0 if b else SIZE_SWIM[size_class]) * _swim_mult()
+
+
+# ---------------- 個体差 ----------------
+
+## はじめの くらげ:遺伝子をランダムに2つずつ持たせ、性別も決める
+func randomize_traits() -> void:
+	nickname = NICKNAMES[_rng.randi_range(0, NICKNAMES.size() - 1)]
+	sex = Sex.MALE if _rng.randf() < 0.5 else Sex.FEMALE
+	genes = {}
+	for l in GENE_LOCI:
+		genes[l] = [_random_allele(l), _random_allele(l)]
+	look_seed = _rng.randi()
+	express()
+
+
+func _random_allele(locus: String) -> Variant:
+	match locus:
+		"size":
+			var r := _rng.randf()
+			return 0 if r < 0.3 else (2 if r > 0.7 else 1)
+		"hue":
+			return _pick_hue() + _rng.randf_range(-0.025, 0.025)
+		"sat":
+			return _rng.randf_range(0.8, 1.1)
+		"trait":
+			return _rng.randi_range(0, TRAIT_NAMES.size() - 1)
+		"bell":
+			var r := _rng.randf()
+			return 0 if r < 0.4 else (1 if r < 0.6 else (2 if r < 0.8 else 3))
+		"pattern":
+			return 0 if _rng.randf() < 0.72 else _rng.randi_range(1, 3)
+		"tent":
+			return clampf(_rng.randfn(1.0, 0.2), 0.6, 1.6)
+		"horn", "wing":
+			return _rng.randi_range(1, 2) if _rng.randf() < RARE_ALLELE else 0
+		_:
+			return clampf(_rng.randfn(1.0, 0.18), 0.7, 1.45)
+
+
+## 強いほうの遺伝子(同じ強さなら2つ目 = 母から来たほう)
+static func _dominant(pair: Array, dominance: Array) -> int:
+	var a := int(pair[0])
+	var b := int(pair[1])
+	return a if dominance[a] > dominance[b] else b
+
+
+## 遺伝子から見た目と性質を決める
+func express() -> void:
+	var s0: int = genes["size"][0]
+	var s1: int = genes["size"][1]
+	# 大きさ:2つの まん中(ちょうど間なら大きいほうへ)
+	size_class = clampi(ceili((s0 + s1) / 2.0), 0, 2)
+	hue = (float(genes["hue"][0]) + float(genes["hue"][1])) / 2.0
+	sat = (float(genes["sat"][0]) + float(genes["sat"][1])) / 2.0
+	# 性格:強いほうの遺伝子が出る
+	var t0: int = genes["trait"][0]
+	var t1: int = genes["trait"][1]
+	personality = t0 if TRAIT_DOMINANCE[t0] > TRAIT_DOMINANCE[t1] else t1
+	toughness = clampf((float(genes["tough"][0]) + float(genes["tough"][1])) / 2.0 + (size_class - 1) * 0.08, 0.7, 1.45)
+	# 見た目:形と模様は強いほう、触手は まん中、角と羽は「ある」が強い(片方でも持っていれば出る)
+	bell = _dominant(genes["bell"], BELL_DOMINANCE)
+	pattern = _dominant(genes["pattern"], PATTERN_DOMINANCE)
+	tent_len = (float(genes["tent"][0]) + float(genes["tent"][1])) / 2.0
+	horn = _dominant(genes["horn"], [0, 1, 1])
+	wing = _dominant(genes["wing"], [0, 1, 1])
+	set_baby(baby)
+
+
+## 遺伝子を1つ子に渡す(ごくまれに少し変わる)
+func _pass_allele(locus: String, allele: Variant) -> Variant:
+	if _rng.randf() >= MUTATION_RATE:
+		return allele
+	match locus:
+		"size":
+			return clampi(int(allele) + (1 if _rng.randf() < 0.5 else -1), 0, 2)
+		"hue":
+			return float(allele) + _rng.randf_range(-0.12, 0.12)
+		"sat":
+			return clampf(float(allele) + _rng.randf_range(-0.12, 0.12), 0.7, 1.15)
+		"trait":
+			return _rng.randi_range(0, TRAIT_NAMES.size() - 1)
+		"bell", "pattern":
+			return _rng.randi_range(0, 3)
+		"tent":
+			return clampf(float(allele) + _rng.randfn(0.0, 0.15), 0.6, 1.6)
+		"horn", "wing":
+			# 突然変異で 角・羽が生えたり なくなったりする
+			var r := _rng.randf()
+			return 0 if r < 0.5 else (1 if r < 0.75 else 2)
+		_:
+			return clampf(float(allele) + _rng.randfn(0.0, 0.12), 0.7, 1.45)
+
+
+## 両親から遺伝子を1つずつ受け継ぐ(それぞれの2つのうち、どちらが来るかは半々)。性別も半々
+func inherit(mother: Creature, f_genes: Dictionary, f_name: String, f_gen: int) -> void:
+	genes = {}
+	for l in GENE_LOCI:
+		var from_f: Variant = f_genes[l][_rng.randi_range(0, 1)]
+		var from_m: Variant = mother.genes[l][_rng.randi_range(0, 1)]
+		genes[l] = [_pass_allele(l, from_f), _pass_allele(l, from_m)]
+	sex = Sex.MALE if _rng.randf() < 0.5 else Sex.FEMALE
+	father_name = f_name
+	mother_name = mother.nickname
+	generation = maxi(mother.generation, f_gen) + 1
+	look_seed = _rng.randi()
+	express()
+
+
+## 卵を受け取れる雌か(おとなで、卵を抱いていなくて、水の中で元気)
+func is_fertile() -> bool:
+	return lifecycle and sex == Sex.FEMALE and not baby and not brooding and not dead and food > 0.4 \
+			and submerged > 0.5 and (state == State.SWIM or state == State.FLEE)
+
+
+## 精子を受け取って受精する
+func fertilize(father_genes: Dictionary, f_name: String, f_gen: int) -> void:
+	brooding = true
+	_brood_t = 0.0
+	_mate_genes = father_genes.duplicate(true)
+	_mate_name = f_name
+	_mate_gen = f_gen
+	say("ハート キャッチ♡", 1.8)
+
+
+## 近くの こわいもの(サメ)から しばらく逃げる
+func flee_from(p: Vector2) -> void:
+	_danger = p
+	_danger_t = 0.8
+
+
+## 卵を抱き終えて生まれる赤ちゃんに渡す、相手(父)の情報
+func mate_info() -> Array:
+	return [_mate_genes, _mate_name, _mate_gen]
+
+
+func _pick_hue() -> float:
+	var total := 0.0
+	for h in HUES:
+		total += h[1]
+	var r := _rng.randf() * total
+	for h in HUES:
+		r -= h[1]
+		if r <= 0.0:
+			return h[0]
+	return 0.0
+
+
+## たくましさ(1〜5 の星の数)
+func toughness_stars() -> int:
+	return clampi(roundi((toughness - 0.7) / 0.75 * 4.0) + 1, 1, 5)
+
+
+## 「ぷるる ♀  こわがり・大きめ  たくましさ ★★★☆☆  たまご」
+func profile() -> String:
+	var kind: String = "赤ちゃん" if baby else SIZE_NAMES[size_class]
+	var st := toughness_stars()
+	var t := "%s %s  %s・%s  たくましさ %s" % [nickname, SEX_MARKS[sex], TRAIT_NAMES[personality], kind, "★".repeat(st) + "☆".repeat(5 - st)]
+	if horn > 0:
+		t += "  つの"
+	if wing > 0:
+		t += "  はね"
+	if brooding:
+		t += "  たまご"
+	return t
+
+
+## めずらしい見た目の呼び名("" なら ふつう)
+func rare_look() -> String:
+	var parts: Array[String] = []
+	if horn > 0:
+		parts.append(CreatureArt.HORN_NAMES[horn])
+	if wing > 0:
+		parts.append(CreatureArt.WING_NAMES[wing])
+	return "・".join(parts)
+
+
+## 「2代目  パパ もちこ / ママ ふわり」(はじめの くらげ は空)
+func lineage() -> String:
+	if father_name == "" and mother_name == "":
+		return ""
+	return "%d代目  パパ %s / ママ %s" % [generation, father_name, mother_name]
+
+
+## シェーダーに渡す色の情報(あざやかさ×100 の整数部 + 色相のずれ 0..1)
+func color_code() -> float:
+	return floorf(sat * 100.0) + fposmod(hue, 1.0) * 0.999
+
+
+func _swim_mult() -> float:
+	match personality:
+		Trait.CALM:
+			return 0.85
+		Trait.LIVELY:
+			return 1.15
+	return 1.0
+
+
+## 動く間隔の倍率(のんびりは ゆっくり、げんきは せかせか)
+func _act_mult() -> float:
+	match personality:
+		Trait.CALM:
+			return 1.5
+		Trait.LIVELY:
+			return 0.65
+	return 1.0
+
+
+## おなかの減りやすさ
+func _hunger_mult() -> float:
+	var m: float = [0.85, 1.0, 1.2][size_class]
+	match personality:
+		Trait.CALM:
+			m *= 0.8
+		Trait.LIVELY:
+			m *= 1.25
+		Trait.GLUTTON:
+			m *= 1.15
+	return m
+
+
+## ダメージを受ける(たくましいほど少ない)
+func _hurt(amount: float) -> void:
+	hp -= amount / toughness
+
+
+## ひと漕ぎ:傘をすぼめて水を後ろへ押し出し、その反動で進む(押し出した水は水流になる)
+func _stroke(imp: Vector2) -> void:
+	vel += imp
+	if submerged > 0.3:
+		jet -= imp * submerged
+
+
+## 地震でゆさぶられる
+func quake(power: float) -> void:
+	if grabbed or dead:
+		return
+	vel += Vector2(_rng.randf_range(-1.0, 1.0) * 55.0, _rng.randf_range(-0.7, 0.2) * 40.0) * power
+	if emote_t <= 0.0 and _rng.randf() < 0.25 * power:
+		if personality == Trait.TIMID:
+			say("こわいよ〜", 1.2)
+			pulse_t = 0.3
+		else:
+			say("ゆれてる!" if _rng.randf() < 0.5 else "わわわ", 1.0)
 
 
 ## しあわせ:水の中で、おなかが満ちていて、元気で、暑くも寒くもない(インクを生む)
 func is_happy() -> bool:
+	if hangover_t > 0.0 or burning_t > 0.0 or drunk > 0.8:
+		return false
 	return not dead and state == State.SWIM and food > 0.3 and hp > 60.0 and temp > 5.0 and temp < 35.0
 
 
@@ -95,6 +426,8 @@ func tint() -> int:
 		return CreatureArt.Tint.SHOCK
 	if state == State.FROZEN:
 		return CreatureArt.Tint.FROZEN
+	if burning_t > 0.0 and int(age * 10.0) % 3 == 0:
+		return CreatureArt.Tint.BURNT
 	if hp < 35.0 and temp > 45.0 or hp < 15.0:
 		return CreatureArt.Tint.BURNT
 	return CreatureArt.Tint.NORMAL
@@ -110,7 +443,11 @@ func face() -> String:
 			return "ouch" if int(age * 3.0) % 2 == 0 else "normal"
 		State.FROZEN:
 			return "normal"
-	if hydration < 0.4 or hp < 40.0 or food <= 0.05:
+	if burning_t > 0.0:
+		return "ouch"
+	if drunk >= 0.25:
+		return "drunk"
+	if hydration < 0.4 or hp < 40.0 or food <= 0.05 or hangover_t > 0.0:
 		return "sad"
 	if eaten > 0 or (emote == "もぐもぐ" and emote_t > 0.0):
 		return "happy"
@@ -140,8 +477,8 @@ func blast(center: Vector2, r: float, power: float) -> void:
 	var k := 1.0 - d / reach
 	var dir := (pos - center).normalized() if d > 0.1 else Vector2.UP
 	vel += dir * power * k
-	hp -= 25.0 * k
-	say("!!", 1.0)
+	_hurt(25.0 * k)
+	say("こわい…" if personality == Trait.TIMID else "!!", 1.0)
 
 
 ## gv: 重力の向き, wind: 外からの力(風・吸い込み)
@@ -188,6 +525,10 @@ func _read_probe(pr: PackedInt32Array, dt: float) -> void:
 		_hot_dir = (pos - Vector2(pr[18], pr[19]) / _hot_n).normalized()
 	_cold_n = pr[20]
 	load = pr[21]
+	# アルコールに触れている割合だけ酔いが回る(たくましい子は少し強い)
+	var ix := pr[26] / 10.0 / bt
+	if ix > 0.0:
+		drunk = minf(drunk + ix * 0.7 * dt / toughness, 1.6)
 	eaten = pr[25]
 
 
@@ -206,12 +547,12 @@ func _update_condition(dt: float) -> void:
 		hydration = maxf(hydration - dt * 0.025, 0.0)
 	# 熱い・冷たい
 	if temp > 50.0:
-		hp -= (temp - 50.0) * 0.25 * dt
+		_hurt((temp - 50.0) * 0.25 * dt)
 	if state != State.FROZEN and state != State.FAINT and temp < -3.0:
 		state = State.FROZEN
 		say("❄", 1.5)
 	if state == State.FROZEN:
-		hp -= 2.5 * dt
+		_hurt(2.5 * dt)
 	elif state == State.FROZEN and temp > 4.0:
 		state = State.LAND
 		say("ぷはっ", 1.2)
@@ -220,20 +561,97 @@ func _update_condition(dt: float) -> void:
 		if _shock_t <= 0.0:
 			say("ビリビリ", 1.0)
 		_shock_t = 0.7
-		hp -= 6.0 * dt
+		_hurt(6.0 * dt)
 	_shock_t = maxf(_shock_t - dt, 0.0)
+	_update_drunk(dt)
 	if hydration <= 0.0:
-		hp -= 2.0 * dt
+		_hurt(2.0 * dt)
 	if food <= 0.0 and lifecycle:
-		hp -= 1.5 * dt
+		_hurt(1.5 * dt)
 	# 水の中で落ち着いていると元気が戻る(おなかが空っぽだと戻らない)
-	if submerged > 0.5 and temp < 40.0 and temp > 0.0 and (food > 0.05 or not lifecycle):
-		hp = minf(hp + 3.0 * dt, 100.0)
+	if submerged > 0.5 and temp < 40.0 and temp > 0.0 and (food > 0.05 or not lifecycle) and hangover_t <= 0.0 and drunk < 0.8:
+		hp = minf(hp + 3.0 * dt * (1.2 if personality == Trait.CALM else 1.0), 100.0)
 	if hp <= 0.0 and state != State.FAINT:
 		state = State.FAINT
 		_faint_t = 6.0
 		hp = 0.0
 		say("きゅう…", 2.0)
+
+
+# ---------------- 酔い ----------------
+
+const DRUNK_TALK := ["ひっく", "ふにゃ〜", "いい気分♪", "♪〜", "ぐるぐる〜"]
+const DRUNK_TALK_HEAVY := ["まだ のめるぞ〜", "ひっく! ひっく!", "せかいが まわる〜", "うぃ〜"]
+
+
+func _update_drunk(dt: float) -> void:
+	_drunk_peak = maxf(_drunk_peak, drunk)
+	if drunk > 0.0:
+		drunk = maxf(drunk - dt * 0.025, 0.0)
+		# のみすぎると体にさわる
+		if drunk > 0.8:
+			_hurt((drunk - 0.8) * 4.0 * dt)
+		# つぶれる
+		if drunk >= 1.0 and state != State.FAINT and state != State.FROZEN:
+			state = State.FAINT
+			_faint_t = 8.0
+			say("つぶれた… zzz", 2.5)
+		# おしゃべり・ひっく
+		if state == State.SWIM or state == State.LAND:
+			_hic_t -= dt
+			if _hic_t <= 0.0 and drunk > 0.2:
+				_hic_t = _rng.randf_range(2.0, 5.0) / (0.5 + drunk)
+				if emote_t <= 0.0:
+					var lines: Array = DRUNK_TALK_HEAVY if drunk > 0.6 and _rng.randf() < 0.5 else DRUNK_TALK
+					var t: String = lines[_rng.randi() % lines.size()]
+					say(t, 1.2)
+					if t.begins_with("ひっく"):
+						vel += Vector2(0, -12.0)
+						if drunk > 0.5:
+							wants_hiccup = true
+		# さめた:たくさん飲んだ子は二日酔い
+		if drunk <= 0.1 and _drunk_peak > 0.7:
+			_drunk_peak = 0.0
+			hangover_t = 25.0
+			say("あたま いたい…", 2.0)
+		elif drunk <= 0.0:
+			_drunk_peak = 0.0
+	hangover_t = maxf(hangover_t - dt, 0.0)
+	# 体のアルコールに火がつく(フィクション:よっぱらいは よく燃える)。水にもぐると消える
+	if drunk > 0.4 and _hot_n > 0 and submerged < 0.7 and burning_t <= 0.0:
+		burning_t = 3.0 + drunk * 3.0
+		say("ぼっ! あちちち!", 1.5)
+		pulse_t = 0.5
+	if burning_t > 0.0:
+		burning_t -= dt
+		_hurt(7.0 * dt)
+		drunk = maxf(drunk - dt * 0.08, 0.0)   # アルコールが燃えて減る
+		if submerged > 0.85:
+			burning_t = 0.0
+			say("じゅっ… ふぅ", 1.5)
+		elif burning_t <= 0.0:
+			say("きえた…", 1.2)
+
+
+## 酔って ふらふら:泳ぐ向きを ぐらつかせる
+func _drunk_dir(dir: Vector2) -> Vector2:
+	if drunk <= 0.15:
+		return dir
+	return dir.rotated(_rng.randf_range(-1.0, 1.0) * PI * minf(drunk, 1.0) * 0.8)
+
+
+func drunk_label() -> String:
+	if burning_t > 0.0:
+		return "もえてる!"
+	if drunk >= 1.0:
+		return "つぶれた"
+	if drunk >= 0.6:
+		return "よっぱらい"
+	if drunk >= 0.25:
+		return "ほろよい"
+	if hangover_t > 0.0:
+		return "二日酔い"
+	return ""
 
 
 # ---------------- 一生 ----------------
@@ -244,13 +662,13 @@ func _update_life(dt: float) -> void:
 		food = 0.7
 		return
 	# おなか
-	food = maxf(food - dt / (80.0 if baby else 100.0), 0.0)
+	food = maxf(food - dt / (80.0 if baby else 100.0) * _hunger_mult(), 0.0)
 	if eaten > 0 and state != State.FAINT:
-		food = minf(food + eaten * 0.04, 1.0)
+		food = minf(food + eaten * (0.05 if personality == Trait.GLUTTON else 0.04), 1.0)
 		if emote_t <= 0.2:
 			say("もぐもぐ", 0.8)
 	_hungry_say_t -= dt
-	if food < 0.2 and _hungry_say_t <= 0.0 and state != State.FAINT:
+	if food < (0.35 if personality == Trait.GLUTTON else 0.2) and _hungry_say_t <= 0.0 and state != State.FAINT:
 		_hungry_say_t = 6.0
 		say("おなかすいた", 1.5)
 	# 成長
@@ -260,18 +678,26 @@ func _update_life(dt: float) -> void:
 			set_baby(false)
 			just_grew = true
 			say("おとなになった!", 2.0)
-	# 赤ちゃん
-	if not baby and is_happy() and food > 0.6:
-		_breed_t += dt
-		if _breed_t >= BREED_TIME:
+	# 繁殖:雄は元気でおなかいっぱいの状態が続くと水に精子を出す(さみしがりは仲間が近いと早い)
+	if sex == Sex.MALE and not baby and is_happy() and food > 0.6 and submerged > 0.5:
+		var near := personality == Trait.SOCIAL and friend != null and friend.pos.distance_to(pos) < 30.0
+		_breed_t += dt * (1.35 if near else 1.0)
+		if _breed_t >= SPAWN_TIME:
 			_breed_t = 0.0
+			wants_spawn = true
+			food -= 0.12
+	# 雌は受精した卵を抱いて育て、赤ちゃんを放す(気絶している間は育たない)
+	if brooding and state != State.FAINT:
+		_brood_t += dt
+		if _brood_t >= BROOD_TIME:
+			brooding = false
 			wants_baby = true
-			food -= 0.35
+			food = maxf(food - 0.3, 0.0)
 	# 気絶したまま、つらい状態が続くと死ぬ
 	if state == State.FAINT:
 		var harsh := temp > 50.0 or temp < -3.0 or (hydration <= 0.0 and submerged < 0.3) \
 				or food <= 0.0 or _charge_n > 0 or load >= 6
-		_doom = _doom + dt if harsh else maxf(_doom - dt * 0.5, 0.0)
+		_doom = _doom + dt / toughness if harsh else maxf(_doom - dt * 0.5, 0.0)
 		if _doom >= DOOM_TIME:
 			dead = true
 	else:
@@ -286,6 +712,10 @@ func doom_ratio() -> float:
 # ---------------- 行動 ----------------
 
 func _decide(dt: float, gv: Vector2, world: Node) -> void:
+	_danger_t = maxf(_danger_t - dt, 0.0)
+	# 速い流れに運ばれていると、ときどき声が出る
+	if current.length() > 26.0 and submerged > 0.5 and emote_t <= 0.0 and _rng.randf() < dt * 0.35:
+		say("ながされる〜" if _rng.randf() < 0.6 else "わ〜い", 1.2)
 	if grabbed:
 		state = State.GRABBED
 		return
@@ -308,12 +738,20 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 	_buried_t = _buried_t + dt if load >= 6 else 0.0
 	if load >= 6:
 		state = State.BURIED
-	elif _hot_n > 0 or temp > 42.0:
+	elif _hot_n > 0 or temp > (36.0 if personality == Trait.TIMID else 42.0) or _danger_t > 0.0:
 		state = State.FLEE
 	elif in_water:
 		state = State.SWIM
 	else:
 		state = State.LAND
+
+	# 性格のひとこと(落ち着いている時だけ)
+	_chat_t -= dt
+	if _chat_t <= 0.0:
+		_chat_t = _rng.randf_range(18.0, 40.0)
+		if state == State.SWIM and emote_t <= 0.0 and hp > 50.0:
+			var lines: Array = TRAIT_LINES[personality]
+			say(lines[_rng.randi_range(0, lines.size() - 1)], 1.4)
 
 	_action_t -= dt
 	if _action_t > 0.0:
@@ -329,21 +767,27 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 				say("むぎゅ", 1.0)
 		State.FLEE:
 			_action_t = 0.5
-			var away := _hot_dir if _hot_dir != Vector2.ZERO else up
-			vel += (away + up * (0.0 if in_water else 0.6)).normalized() * swim_power * 1.3
+			var scared := _danger_t > 0.0
+			var away := (pos - _danger).normalized() if scared else (_hot_dir if _hot_dir != Vector2.ZERO else up)
+			_stroke((away + up * (0.0 if in_water else 0.6)).normalized() * swim_power * (1.6 if personality == Trait.TIMID else 1.3))
 			pulse_t = 0.35
 			if emote_t <= 0.0:
-				say("あちち", 1.0)
+				say("サメだ〜!" if scared else "あちち", 1.0)
 		State.SWIM:
-			_action_t = _rng.randf_range(0.8, 1.6)
+			_action_t = _rng.randf_range(0.8, 1.6) * _act_mult()
 			var dir := Vector2.from_angle(_rng.randf() * TAU)
 			# 水面に出そうなら下か横へ
 			if _liquid_above == 0 and dir.dot(up) > 0.0:
 				dir -= up * dir.dot(up) * 1.6
 			# 沈みすぎないよう、少し上向きを好む
 			dir += up * 0.35
-			# おなかが空いていたらエサのほうへ
-			if food < 0.65:
+			# さみしがりは仲間のそばへ
+			if personality == Trait.SOCIAL and friend != null:
+				var tf := friend.pos - pos
+				if tf.length() > 18.0:
+					dir = tf.normalized() * 1.2 + dir * 0.5
+			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)
+			if food < (0.85 if personality == Trait.GLUTTON else 0.65):
 				_food_search_t -= _action_t
 				if _food_search_t <= 0.0:
 					_food_search_t = 1.5
@@ -353,10 +797,19 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 					if tf.length() > 1.0:
 						dir = tf.normalized() * 1.5 + dir * 0.4
 						_action_t *= 0.7
-			vel += dir.normalized() * swim_power * (1.0 if hydration > 0.3 else 0.6)
+			dir = _drunk_dir(dir.normalized())
+			var pw := swim_power * (1.0 if hydration > 0.3 else 0.6) * (0.6 if hangover_t > 0.0 else 1.0)
+			# よっぱらいは せかせか ふらふら
+			if drunk > 0.25:
+				_action_t *= 1.0 - minf(drunk, 1.0) * 0.4
+			# 燃えている子は あわてて下へ(水にもぐって消したい)
+			if burning_t > 0.0:
+				dir = (-up + dir * 0.3).normalized()
+				pw *= 1.6
+			_stroke(dir * pw)
 			pulse_t = 0.35
 		State.LAND:
-			_action_t = _rng.randf_range(1.0, 1.8)
+			_action_t = _rng.randf_range(1.0, 1.8) * _act_mult()
 			if not grounded:
 				_action_t = 0.2
 				return
@@ -384,12 +837,21 @@ func _physics(dt: float, gv: Vector2, ext: Vector2, pr: PackedInt32Array) -> voi
 	# 重力と浮力
 	var buoy := submerged * rho_l / rho
 	vel += gv * G * (1.0 - buoy) * dt
+	# 千鳥足ならぬ千鳥泳ぎ:左右に ゆらゆら
+	if drunk > 0.25 and state == State.SWIM:
+		vel.x += sin(age * 2.7 + float(look_seed % 7)) * minf(drunk, 1.0) * 26.0 * dt
+	# 羽のある子は、水の外では羽ばたいて ふわりと落ちる
+	if wing > 0 and submerged < 0.3 and not grabbed and state != State.FAINT and state != State.FROZEN:
+		var fall := vel.dot(gv)
+		if fall > 24.0:
+			vel -= gv * (fall - 24.0) * minf(dt * 5.0, 1.0)
 	# 風などは水の中ではあまり効かない
 	vel += ext * (1.0 - submerged * 0.7) * dt
 	# 上に積もった粉に押される
 	vel += gv * minf(load, 40) * 1.5 * dt
-	# 抵抗
-	vel *= exp(-(0.4 + 3.5 * submerged) * dt)
+	# 抵抗(水の中では まわりの水に対して。流れがあれば運ばれる)
+	var flow := current * submerged
+	vel = flow + (vel - flow) * exp(-(0.4 + 3.5 * submerged) * dt)
 
 	if grabbed:
 		vel = (grab_target - pos) * 14.0

@@ -61,3 +61,8 @@ static func food(v: int) -> bool:
 
 static func elec(v: int) -> bool:
 	return (v >> 21) & 1 != 0
+
+
+## 電気を通す固体(金属)が入っている
+static func metal(v: int) -> bool:
+	return (v >> 23) & 1 != 0

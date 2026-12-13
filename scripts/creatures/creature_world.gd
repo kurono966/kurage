@@ -3,7 +3,12 @@ extends Node2D
 ## 生き物たちをシミュレーションにつなぐ。
 ## 毎フレーム:GPU から届いた「体のまわりの様子」で各生き物を動かし、
 ## 新しい体のドットをシミュレーターに渡す(体は格子に書き込まれ、物質と同じように描かれる)。
-## このノード自身が描くのは、ふきだしと(F3 の)状態表示だけ。
+## このノード自身が描くのは、ふきだし・水にただよう精子・抱いている卵と(F3 の)状態表示だけ。
+
+## 精子の雲がただよう時間(秒)と、広がる半径(セル。出たときと消えるとき)
+const SPERM_LIFE := 14.0
+const SPERM_R0 := 5.0
+const SPERM_R1 := 34.0
 
 const DOWN_BY_GRAVITY: Array[Vector2] = [Vector2(0, 1), Vector2(0, -1), Vector2(1, 0), Vector2(-1, 0)]
 
@@ -14,6 +19,16 @@ var occ: OccMap
 var debug_visible: bool = false
 ## つかむ道具でカーソルが乗っている生き物(枠を出す)
 var hovered: Creature = null
+## マウスが乗っている生き物(名前・性格などを出す)
+var inspected: Creature = null
+## くらげ以外で格子に体を書くもの(append_body(px, info, w, h) を持つ。sharks.gd)
+var extra_bodies: Array = []
+## 水流の場(なければ水流なし)。くらげは流れに運ばれ、泳ぐと流れを起こす
+var current_field: CurrentField = null
+const JET_GAIN := 1.0        # ひと漕ぎの勢いのうち、水流になる割合
+const WAKE_RATE := 0.6       # 泳ぐ体が まわりの水を引きずる強さ(1秒あたり)
+## しらべる道具で選んだ生き物(ステータスを出している。枠を出す)
+var selected: Creature = null
 ## 一生(おなか・成長・赤ちゃん・死)を動かすか(牧場だけ)
 var lifecycle: bool = false
 
@@ -25,7 +40,15 @@ signal died(c: Creature)
 signal emoted(c: Creature, text: String)
 
 var _probe: PackedInt32Array = PackedInt32Array()
+var _fire_t: float = 0.0
 var _grabbed: Creature = null
+var _friend_t: float = 0.0
+## 雄が水に出した精子の雲 {pos, vel, t, genes, name, gen, seed}。水にただよって広がり、雌が受け取ると受精する
+var _sperm: Array[Dictionary] = []
+## 小さなドットのハート(5×4)
+const HEART: Array[Vector2i] = [Vector2i(1, 0), Vector2i(3, 0),
+		Vector2i(0, 1), Vector2i(1, 1), Vector2i(2, 1), Vector2i(3, 1), Vector2i(4, 1),
+		Vector2i(1, 2), Vector2i(2, 2), Vector2i(3, 2), Vector2i(2, 3)]
 
 
 func setup(s: FallingSandSim, scale: float) -> void:
@@ -44,6 +67,15 @@ func spawn(cell: Vector2, baby: bool = false) -> Creature:
 		return null
 	var c := Creature.new(cell, baby)
 	c.lifecycle = lifecycle
+	# 名前は いまいる くらげ と かぶらないように
+	var used := {}
+	for o in creatures:
+		used[o.nickname] = true
+	if used.has(c.nickname):
+		for nm in Creature.NICKNAMES:
+			if not used.has(nm):
+				c.nickname = nm
+				break
 	creatures.append(c)
 	c.say("やあ", 1.2)
 	return c
@@ -71,6 +103,7 @@ func remove(c: Creature) -> void:
 
 func clear() -> void:
 	creatures.clear()
+	_sperm.clear()
 	_grabbed = null
 
 
@@ -113,6 +146,84 @@ func set_grab_target(cell: Vector2) -> void:
 func blast(center: Vector2, r: float, power: float) -> void:
 	for c in creatures:
 		c.blast(center, r, power)
+
+
+## 地震でみんなをゆさぶる(power 0..1)
+func quake(power: float) -> void:
+	for c in creatures:
+		c.quake(power)
+
+
+## さみしがりが寄っていく いちばん近い仲間(おとなの異性を少し好む)
+func _update_friends() -> void:
+	for c in creatures:
+		if c.personality != Creature.Trait.SOCIAL:
+			c.friend = null
+			continue
+		var best: Creature = null
+		var best_d := INF
+		for o in creatures:
+			if o == c or o.dead:
+				continue
+			var d := c.pos.distance_squared_to(o.pos)
+			if not c.baby and not o.baby and o.sex != c.sex:
+				d *= 0.4
+			if d < best_d:
+				best_d = d
+				best = o
+		c.friend = best
+
+
+# ---------------- 繁殖(精子と受精) ----------------
+
+## 雄が水に精子を出す。精子の雲は雄の遺伝子を持っていて、雄の動きを少し受け継いで ただよい出す
+func _release_sperm(c: Creature) -> void:
+	_sperm.append({ "pos": c.pos + Vector2(0, c.half_size.y * 0.5), "vel": c.vel * 0.3 + Vector2(randf_range(-3.0, 3.0), randf_range(-2.0, 2.0)),
+			"t": 0.0, "genes": c.genes.duplicate(true), "name": c.nickname, "gen": c.generation, "seed": randi() })
+	c.say("すき〜♡", 1.2)
+
+
+## 精子の雲:水の流れにまかせて ゆっくり ただよい、だんだん広がって薄くなる。水の外ではすぐ死ぬ。
+## 雲の中に卵を受け取れる雌がいると、薄くなるほど低い確率で受精する(1つの雲で受精するのは1匹だけ)
+func _update_sperm(dt: float) -> void:
+	for sp in _sperm.duplicate():
+		sp["t"] += dt
+		var v: Vector2 = sp["vel"]
+		v = v * pow(0.6, dt) + Vector2(0, 0.6) * dt + sim.wind * 6.0 * dt
+		sp["vel"] = v
+		sp["pos"] += v * dt
+		if not _in_water(sp["pos"]):
+			sp["t"] += dt * 5.0
+		var life: float = sp["t"] / SPERM_LIFE
+		if life >= 1.0:
+			_sperm.erase(sp)
+			continue
+		var r := lerpf(SPERM_R0, SPERM_R1, sqrt(life))
+		for c in creatures:
+			if not c.is_fertile():
+				continue
+			if c.pos.distance_to(sp["pos"]) > r + c.half_size.x:
+				continue
+			if randf() < 0.9 * (1.0 - life) * dt:
+				c.fertilize(sp["genes"], sp["name"], sp["gen"])
+				_sperm.erase(sp)
+				break
+
+
+## まわり(4セル単位で 3×3)に水があるか。くらげの体がいるブロックは水として数えられないので、まわりも見る
+func _in_water(p: Vector2) -> bool:
+	if occ == null:
+		return true
+	var b := occ.block_of(p)
+	for dy in range(-1, 2):
+		for dx in range(-1, 2):
+			if OccMap.liquid(occ.raw(b + Vector2i(dx, dy))) >= 4:
+				return true
+	return false
+
+
+func sperm_count() -> int:
+	return _sperm.size()
 
 
 func erase_at(cell: Vector2, r: float) -> void:
@@ -220,13 +331,29 @@ func _process(delta: float) -> void:
 	var w := sim.width
 	var h := sim.height
 	if dt > 0.0:
+		_friend_t -= dt
+		if _friend_t <= 0.0:
+			_friend_t = 1.0
+			_update_friends()
 		for i in creatures.size():
 			var c := creatures[i]
 			var pr := PackedInt32Array()
 			var base := i * FallingSandSim.PROBE_FIELDS
 			if _probe.size() >= base + FallingSandSim.PROBE_FIELDS:
 				pr = _probe.slice(base, base + FallingSandSim.PROBE_FIELDS)
+			if current_field != null:
+				c.current = current_field.sample(c.pos)
 			c.update(dt, pr, gv, external_force(c), self)
+			if current_field != null and not c.dead:
+				# ひと漕ぎ:体の後ろへ水を押し出す
+				if c.jet != Vector2.ZERO:
+					var back := c.pos - c.jet.normalized() * c.half_size.y
+					current_field.add_velocity(back, c.jet * JET_GAIN, c.half_size.x + 2.0)
+					c.jet = Vector2.ZERO
+				# 動く体は まわりの水を少し引きずる
+				if c.submerged > 0.3 and not c.grabbed:
+					current_field.drive_toward(c.pos, c.vel, c.half_size.x, WAKE_RATE * dt * c.submerged)
+			_alcohol_fx(c, dt, gv)
 			c.pos = c.pos.clamp(c.half_size + Vector2(1, 1), Vector2(w, h) - c.half_size - Vector2(1, 1))
 		# probe は番号順なので、並びが変わる処理(死ぬ・産む)は全員を動かした後にまとめて行う。
 		# 並びが変わったフレームの probe は捨てる(別の いきもの の様子が届いてしまうため)
@@ -238,22 +365,33 @@ func _process(delta: float) -> void:
 				changed = true
 			elif c.just_grew:
 				grew.emit(c)
+			if c.wants_spawn and not c.dead:
+				c.wants_spawn = false
+				_release_sperm(c)
 			if c.wants_baby and not c.dead:
 				c.wants_baby = false
 				if is_full():
 					c.say("せまいよ…", 1.5)
 				else:
+					var m: Array = c.mate_info()
 					var b := spawn(_birth_spot(c), true)
+					b.inherit(c, m[0], m[1], m[2])
+					c.children += 1
+					for o in creatures:
+						if o != b and o.nickname == m[1] and o.sex == Creature.Sex.MALE:
+							o.children += 1
+							break
 					b.say("ぷかっ", 1.5)
 					c.say("うまれた!", 1.5)
 					born.emit(b)
 					changed = true
+		_update_sperm(dt)
 		if changed:
 			_probe = PackedInt32Array()
 
 	var px := PackedInt32Array()
 	var info := PackedFloat32Array()
-	info.resize(FallingSandSim.MAX_CREATURES * 8)
+	info.resize(FallingSandSim.MAX_BODY_SLOTS * 8)
 	for i in creatures.size():
 		var c := creatures[i]
 		CreatureArt.build(c, i, px, w, h)
@@ -265,6 +403,10 @@ func _process(delta: float) -> void:
 		info[o + 4] = c.temp
 		info[o + 5] = c.half_size.x
 		info[o + 6] = c.half_size.y
+		info[o + 7] = c.color_code()
+	# サメなど、くらげ以外の体も同じ格子に書く(生き物番号 16 から)
+	for b in extra_bodies:
+		b.append_body(px, info, w, h)
 	sim.body_pixels = px
 	sim.creature_info = info
 	for c in creatures:
@@ -277,19 +419,74 @@ func _process(delta: float) -> void:
 
 # ---------------- ふきだし ----------------
 
+## 四すみの かぎ形の枠(セルの大きさのドットで)
+func _corners(r: Rect2, col: Color) -> void:
+	draw_corners(self, cell_scale, r, col)
+
+
+static func draw_corners(ci: CanvasItem, s: float, r: Rect2, col: Color) -> void:
+	for c in [r.position, Vector2(r.end.x - s, r.position.y), Vector2(r.position.x, r.end.y - s), r.end - Vector2(s, s)]:
+		var sx := 1.0 if c.x <= r.position.x else -1.0
+		var sy := 1.0 if c.y <= r.position.y else -1.0
+		ci.draw_rect(Rect2(c, Vector2(s, s)), col)
+		ci.draw_rect(Rect2(c + Vector2(sx * s, 0), Vector2(s, s)), col)
+		ci.draw_rect(Rect2(c + Vector2(sx * s * 2, 0), Vector2(s, s)), col)
+		ci.draw_rect(Rect2(c + Vector2(0, sy * s), Vector2(s, s)), col)
+		ci.draw_rect(Rect2(c + Vector2(0, sy * s * 2), Vector2(s, s)), col)
+
+
 func _draw() -> void:
 	var font := ThemeDB.fallback_font
+	# 精子の雲(画面では「ハート」):小さなドットのハートが きらきら ゆらゆら広がる
+	for sp in _sperm:
+		var life: float = sp["t"] / SPERM_LIFE
+		var r := lerpf(SPERM_R0, SPERM_R1, sqrt(life))
+		var a := 0.9 * (1.0 - life) * minf(sp["t"] * 4.0, 1.0)
+		var rs := RandomNumberGenerator.new()
+		rs.seed = sp["seed"]
+		var tt: float = sp["t"]
+		for i in 9:
+			var ang := rs.randf() * TAU + tt * rs.randf_range(-0.6, 0.6)
+			var d := sqrt(rs.randf()) * r
+			var q: Vector2 = (sp["pos"] + Vector2(cos(ang), sin(ang)) * d - Vector2(2, 2)).floor()
+			var tw := 0.6 + 0.4 * sin(tt * 5.0 + i)
+			var col := Color(1.5, 0.55, 0.85, a * tw) if i % 3 != 0 else Color(1.5, 1.1, 1.3, a * tw)
+			for hp in HEART:
+				draw_rect(Rect2((q + Vector2(hp)) * cell_scale, Vector2(cell_scale, cell_scale)), col)
 	for c in creatures:
+		# 卵を抱いている雌:傘の下に小さな卵のつぶ
+		if c.brooding:
+			for i in 5:
+				var q := (c.pos + Vector2(-3.0 + i * 1.5, c.half_size.y * 0.8 + (i % 2) * 1.0)).floor() * cell_scale
+				draw_rect(Rect2(q, Vector2(cell_scale, cell_scale)), Color(1.3, 1.05, 0.6, 0.95))
 		var top := (c.pos - Vector2(0, c.half_size.y + 4)) * cell_scale
 		if c.emote_t > 0.0 and c.emote != "":
 			_bubble(font, top, c.emote, minf(c.emote_t * 3.0, 1.0))
 		if debug_visible:
 			var names := ["およぐ", "りく", "にげる", "うまった", "しびれ", "こおった", "きぜつ", "つかまれ"]
-			var t := "%s  元気%d  %d℃  おなか%d%%" % [names[c.state], int(c.hp), int(c.temp), int(c.food * 100)]
+			var t := "%s  %s  元気%d  %d℃  おなか%d%%" % [c.nickname, names[c.state], int(c.hp), int(c.temp), int(c.food * 100)]
 			var p := (c.pos + Vector2(0, c.half_size.y + 10)) * cell_scale
 			var tw := font.get_string_size(t, HORIZONTAL_ALIGNMENT_LEFT, -1, 16).x
 			draw_string_outline(font, p - Vector2(tw / 2, 0), t, HORIZONTAL_ALIGNMENT_LEFT, -1, 16, 5, Color(0, 0, 0, 0.8))
 			draw_string(font, p - Vector2(tw / 2, 0), t, HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(0.9, 0.95, 1.0))
+	if inspected != null and creatures.has(inspected) and not debug_visible:
+		var t := inspected.profile()
+		# 体の上(ふきだしより さらに上)。下はカーソルの温度表示とかさなるので避ける
+		var p := (inspected.pos - Vector2(0, inspected.half_size.y + 16)) * cell_scale
+		var tw := font.get_string_size(t, HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x
+		draw_string_outline(font, p - Vector2(tw / 2, 0), t, HORIZONTAL_ALIGNMENT_LEFT, -1, 17, 6, Color(0, 0, 0, 0.85))
+		draw_string(font, p - Vector2(tw / 2, 0), t, HORIZONTAL_ALIGNMENT_LEFT, -1, 17, Color(1.0, 0.95, 1.0))
+		var lin := inspected.lineage()
+		if lin != "":
+			var p2 := p - Vector2(0, 20)
+			var tw2 := font.get_string_size(lin, HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
+			draw_string_outline(font, p2 - Vector2(tw2 / 2, 0), lin, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, 5, Color(0, 0, 0, 0.85))
+			draw_string(font, p2 - Vector2(tw2 / 2, 0), lin, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(0.85, 0.9, 1.0))
+	if selected != null and creatures.has(selected):
+		# 選んでいる生き物:四すみのかぎ
+		var r := Rect2((selected.pos - selected.half_size - Vector2(3, 3)).round() * cell_scale,
+				(selected.half_size * 2.0 + Vector2(6, 12)).round() * cell_scale)
+		_corners(r, Color(1.0, 0.75, 0.95, 0.95))
 	if hovered != null and creatures.has(hovered):
 		# ドットの枠(セルの格子にそろえる)
 		var r := Rect2((hovered.pos - hovered.half_size - Vector2(2, 2)).round() * cell_scale,
@@ -310,19 +507,46 @@ func _draw() -> void:
 
 ## ドット絵風のふきだし(角を欠いた四角+しっぽ)
 func _bubble(font: Font, bottom_center: Vector2, text: String, a: float) -> void:
+	draw_bubble(self, cell_scale, font, bottom_center, text, a)
+
+
+## ドットの ふきだし(サメなど ほかのノードからも使う)
+static func draw_bubble(ci: CanvasItem, s: float, font: Font, bottom_center: Vector2, text: String, a: float) -> void:
 	var size := 18
-	var s := cell_scale
 	var tw := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
 	var w := ceilf((tw + s * 4.0) / s) * s
 	var h := s * 7.0
 	var p := (bottom_center - Vector2(w / 2.0, h + s * 2.0)).snapped(Vector2(s, s))
 	var fill := Color(1.0, 1.0, 1.0, 0.92 * a)
 	var edge := Color(0.25, 0.1, 0.3, a)
-	draw_rect(Rect2(p + Vector2(s, 0), Vector2(w - s * 2.0, h)), edge)
-	draw_rect(Rect2(p + Vector2(0, s), Vector2(w, h - s * 2.0)), edge)
-	draw_rect(Rect2(p + Vector2(s, s), Vector2(w - s * 2.0, h - s * 2.0)), fill)
+	ci.draw_rect(Rect2(p + Vector2(s, 0), Vector2(w - s * 2.0, h)), edge)
+	ci.draw_rect(Rect2(p + Vector2(0, s), Vector2(w, h - s * 2.0)), edge)
+	ci.draw_rect(Rect2(p + Vector2(s, s), Vector2(w - s * 2.0, h - s * 2.0)), fill)
 	var tail := p + Vector2((w / 2.0 / s) * s - s, h)
-	draw_rect(Rect2(tail, Vector2(s * 2.0, s)), edge)
-	draw_rect(Rect2(tail + Vector2(s * 0.0, 0), Vector2(s, s)), fill)
-	draw_rect(Rect2(tail + Vector2(0, s), Vector2(s, s)), edge)
-	draw_string(font, p + Vector2((w - tw) / 2.0, h / 2.0 + size * 0.35), text, HORIZONTAL_ALIGNMENT_LEFT, -1, size, Color(0.2, 0.08, 0.25, a))
+	ci.draw_rect(Rect2(tail, Vector2(s * 2.0, s)), edge)
+	ci.draw_rect(Rect2(tail + Vector2(s * 0.0, 0), Vector2(s, s)), fill)
+	ci.draw_rect(Rect2(tail + Vector2(0, s), Vector2(s, s)), edge)
+	ci.draw_string(font, p + Vector2((w - tw) / 2.0, h / 2.0 + size * 0.35), text, HORIZONTAL_ALIGNMENT_LEFT, -1, size, Color(0.2, 0.08, 0.25, a))
+
+
+## 体のまわりの様子(くらげ以外の体の番号でも読める。サメなど)
+func probe_for(slot: int) -> PackedInt32Array:
+	var base := slot * FallingSandSim.PROBE_FIELDS
+	if _probe.size() >= base + FallingSandSim.PROBE_FIELDS:
+		return _probe.slice(base, base + FallingSandSim.PROBE_FIELDS)
+	return PackedInt32Array()
+
+
+## よっぱらいの「ひっく」はアルコールの息(蒸気)を吐き、燃えている子の頭には青い炎が上がる。
+## どちらも空いている所にだけ置かれるので、水の中では何も起きない
+func _alcohol_fx(c: Creature, dt: float, gv: Vector2) -> void:
+	var head := c.pos - gv * (c.half_size.y + 2.0)
+	if c.wants_hiccup:
+		c.wants_hiccup = false
+		sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, head, head, 1.5, MaterialDB.id_of("alcohol_vapor"))
+	if c.burning_t > 0.0:
+		_fire_t -= dt
+		if _fire_t <= 0.0:
+			_fire_t = 0.08
+			var p := head + Vector2(randf_range(-c.half_size.x, c.half_size.x) * 0.7, 0)
+			sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, 1.0, MaterialDB.id_of("blue_fire"))

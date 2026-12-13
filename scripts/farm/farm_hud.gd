@@ -9,13 +9,18 @@ signal tool_selected(id: int)
 signal resume_requested
 signal retry_requested
 signal title_requested
+## 新しい水そうで始める(シード値。-1 ならランダム)
+signal new_tank_requested(seed: int)
 
+const TankGen := preload("res://scripts/farm/tank_gen.gd")
+const CreaturePanel := preload("res://scripts/farm/creature_panel.gd")
+const DevPanel := preload("res://scripts/farm/dev_panel.gd")
 const PANEL_BG := Color(0.04, 0.05, 0.08, 0.82)
 const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
 const ACCENT := Color(1.0, 0.62, 0.85)
 const WARN := Color(1.0, 0.75, 0.35)
-const TOOLS := [["消す", "E"], ["つかむ", "F"]]
+const TOOLS := [["消す", "+0.2  [E]"], ["つかむ", "[F]"], ["しらべる", "[R]"], ["水流", "[C]"]]
 
 var panel: PanelContainer
 var _day_label: Label
@@ -30,9 +35,18 @@ var _tool_buttons: Array[Button] = []
 var _banner: Label
 var _banner_sub: Label
 var _hint: Label
+var _wind_label: Label
+var _seed_label: Label
+var _seed: int = 0
 var _overlay: ColorRect
 var _dialog: PanelContainer
 var _group := ButtonGroup.new()
+## 音量スライダーの試し音に使う(KurageFarm が入れる)
+var sfx: Sfx
+## 選んだ生き物のステータス(creature_panel.gd)
+var creature_panel: Control
+## 開発者モード(dev_panel.gd。F1)
+var dev_panel: PanelContainer
 
 
 func _ready() -> void:
@@ -58,7 +72,7 @@ func build(materials: Array) -> void:
 
 	# 左:日・数・天気
 	var left := VBoxContainer.new()
-	left.custom_minimum_size = Vector2(380, 0)
+	left.custom_minimum_size = Vector2(350, 0)
 	left.add_theme_constant_override("separation", 2)
 	bar.add_child(left)
 	var row := HBoxContainer.new()
@@ -71,7 +85,7 @@ func build(materials: Array) -> void:
 	row.add_child(_pop_label)
 	_event_label = _label("", 18, TEXT_DIM)
 	left.add_child(_event_label)
-	_event_bar = _bar(Color(0.55, 0.85, 1.0), Vector2(360, 8))
+	_event_bar = _bar(Color(0.55, 0.85, 1.0), Vector2(340, 8))
 	left.add_child(_event_bar)
 
 	bar.add_child(VSeparator.new())
@@ -92,7 +106,7 @@ func build(materials: Array) -> void:
 		_mat_buttons[n] = b
 	mats.add_child(VSeparator.new())
 	for i in TOOLS.size():
-		var b := _swatch_button("%s\n[%s]" % [TOOLS[i][0], TOOLS[i][1]], Color(0.8, 0.8, 0.9))
+		var b := _swatch_button("%s\n%s" % [TOOLS[i][0], TOOLS[i][1]], Color(0.8, 0.8, 0.9))
 		var id := i + 1
 		b.pressed.connect(func() -> void: tool_selected.emit(id))
 		mats.add_child(b)
@@ -136,9 +150,28 @@ func build(materials: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:消す  ホイール:拡大縮小  中ドラッグ/WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜9:物質  M:音  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:消す(インクが戻る。消すツールなら その物質だけ)  ホイール:拡大縮小  中ドラッグ/WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜9,0:物質  R:しらべる(生き物を選ぶ)  C:水流(左ドラッグで流す・右で しずめる)  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	_hint.position = Vector2(24, 1050)
 	add_child(_hint)
+	# 風の向きと強さ(右下)
+	_wind_label = _label("", 22, Color(0.8, 0.95, 1.1))
+	_wind_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_wind_label.custom_minimum_size = Vector2(400, 0)
+	_wind_label.position = Vector2(1920 - 24 - 400, 1040)
+	_wind_label.add_theme_constant_override("outline_size", 6)
+	_wind_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.8))
+	add_child(_wind_label)
+	_seed_label = _label("", 16, Color(TEXT_DIM, 0.7))
+	_seed_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_seed_label.custom_minimum_size = Vector2(400, 0)
+	_seed_label.position = Vector2(1920 - 24 - 400, 1014)
+	_seed_label.add_theme_constant_override("outline_size", 5)
+	_seed_label.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.8))
+	add_child(_seed_label)
+	creature_panel = CreaturePanel.new()
+	add_child(creature_panel)
+	dev_panel = DevPanel.new()
+	add_child(dev_panel)
 	move_child(_overlay, get_child_count() - 1)
 
 
@@ -150,9 +183,9 @@ func _cost_text(c: float) -> String:
 
 func set_status(s: Dictionary) -> void:
 	_day_label.text = "%d日目" % s["day"]
-	var pop := "くらげ %d匹" % s["pop"]
+	var pop := "くらげ %d匹(♂%d ♀%d)" % [s["pop"], s.get("males", 0), s.get("females", 0)]
 	if s["babies"] > 0:
-		pop += "(赤ちゃん %d)" % s["babies"]
+		pop += " 赤ちゃん %d" % s["babies"]
 	pop += "   しあわせ %d" % s["happy"]
 	_pop_label.text = pop
 	_event_label.text = s["event_text"]
@@ -170,6 +203,9 @@ func set_status(s: Dictionary) -> void:
 		_ink_label.add_theme_color_override("font_color", TEXT)
 		_ink_bar.self_modulate = Color.WHITE
 	_ink_rate.text = "+%.0f / 秒(しあわせなくらげが増やす)" % s["ink_rate"]
+	_wind_label.text = s.get("wind", "")
+	_seed = s.get("seed", 0)
+	_seed_label.text = "水そうのシード  %d" % _seed
 
 
 func select_material(n: String) -> void:
@@ -210,6 +246,10 @@ func mouse_over_ui() -> bool:
 func is_point_over_ui(p: Vector2) -> bool:
 	if _overlay.visible:
 		return true
+	if creature_panel != null and creature_panel.is_point_over(p):
+		return true
+	if dev_panel != null and dev_panel.is_point_over(p):
+		return true
 	return panel != null and panel.get_global_rect().has_point(p)
 
 
@@ -230,19 +270,61 @@ func show_pause() -> void:
 	var vb := _open_dialog("ポーズ")
 	vb.add_child(_label("Esc で つづける", 18, TEXT_DIM))
 	_dialog_button(vb, "つづける", func() -> void: resume_requested.emit())
-	_dialog_button(vb, "はじめから", func() -> void: retry_requested.emit())
+	_dialog_button(vb, "おなじ水そうで はじめから", func() -> void: retry_requested.emit())
+	_add_seed_controls(vb)
 	_dialog_button(vb, "タイトルへ", func() -> void: title_requested.emit())
+	vb.add_child(Sfx.volume_slider(sfx, 20, 300))
 
 
-func show_over(days: int, max_pop: int, born: int, best_days: int, best_pop: int, record: bool) -> void:
+func show_over(days: int, max_pop: int, born: int, best_days: int, best_pop: int, record: bool, dev: bool = false) -> void:
 	var vb := _open_dialog("くらげ牧場 おしまい")
 	vb.add_child(_label("みんな おほしさまに なってしまった…", 20, TEXT_DIM))
 	vb.add_child(_label("%d日 つづいた   いちばん多いとき %d匹   うまれた赤ちゃん %d匹" % [days, max_pop, born], 22, TEXT))
+	if dev:
+		vb.add_child(_label("開発者モードを使ったので、記録は残していません", 18, WARN))
 	if record:
 		vb.add_child(_label("記録こうしん!", 26, Color(1.4, 1.15, 0.6)))
 	vb.add_child(_label("これまでの記録:%d日 / %d匹" % [best_days, best_pop], 18, TEXT_DIM))
-	_dialog_button(vb, "もういちど", func() -> void: retry_requested.emit())
+	_dialog_button(vb, "もういちど(おなじ水そう)", func() -> void: retry_requested.emit())
+	_add_seed_controls(vb)
 	_dialog_button(vb, "タイトルへ", func() -> void: title_requested.emit())
+
+
+## シード値:いまの値の表示、ランダムな新しい水そう、入力したシードで始める
+func _add_seed_controls(vb: VBoxContainer) -> void:
+	_dialog_button(vb, "新しい水そう(ランダム)", func() -> void: new_tank_requested.emit(-1))
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	vb.add_child(row)
+	var cap := _label("シード", 20, TEXT_DIM)
+	cap.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(cap)
+	var edit := LineEdit.new()
+	edit.text = str(_seed)
+	edit.placeholder_text = "数字(文字でもよい)"
+	edit.max_length = 16
+	edit.custom_minimum_size = Vector2(0, 48)
+	edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	edit.add_theme_font_size_override("font_size", 22)
+	edit.select_all_on_focus = true
+	edit.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.1), 8, 10))
+	edit.add_theme_stylebox_override("focus", _box(Color(1, 0.62, 0.85, 0.18), 8, 10))
+	row.add_child(edit)
+	var go := func() -> void:
+		var s := TankGen.parse_seed(edit.text)
+		if s >= 0:
+			new_tank_requested.emit(s)
+	edit.text_submitted.connect(func(_t: String) -> void: go.call())
+	var b := Button.new()
+	b.text = "このシードで はじめる"
+	b.focus_mode = Control.FOCUS_NONE
+	b.custom_minimum_size = Vector2(0, 48)
+	b.add_theme_font_size_override("font_size", 20)
+	b.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.07), 8, 10))
+	b.add_theme_stylebox_override("hover", _box(Color(1, 0.62, 0.85, 0.25), 8, 10))
+	b.add_theme_stylebox_override("pressed", _box(Color(1, 0.62, 0.85, 0.4), 8, 10))
+	b.pressed.connect(go)
+	row.add_child(b)
 
 
 func _open_dialog(title: String) -> VBoxContainer:
@@ -285,7 +367,7 @@ func _swatch_button(text: String, col: Color) -> Button:
 	b.toggle_mode = true
 	b.button_group = _group
 	b.focus_mode = Control.FOCUS_NONE
-	b.custom_minimum_size = Vector2(86, 64)
+	b.custom_minimum_size = Vector2(74, 64)
 	b.add_theme_font_size_override("font_size", 17)
 	b.add_theme_stylebox_override("normal", _swatch(col, Color(1, 1, 1, 0.05)))
 	b.add_theme_stylebox_override("hover", _swatch(col, Color(1, 1, 1, 0.12)))

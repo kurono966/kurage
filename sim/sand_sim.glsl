@@ -38,16 +38,19 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer Creatures { vec4 
 // 生き物ごとの周りの様子(PROBE_FIELDS 個ずつ。CPU が読み出して物理と行動に使う)
 layout(set = 0, binding = 14, std430) restrict buffer Probe { uint v[]; } probe;
 // ブラシで実際に置いた / 消したセルの数(インクの計算用。毎フレーム 0 に戻す)
-layout(set = 0, binding = 15, std430) restrict buffer BrushLog { uint placed; uint erased; } blog;
+// dry:試し置き(flags bit4)で置けるはずだったセルの数。tested:試し置きが動いたら 1
+layout(set = 0, binding = 15, std430) restrict buffer BrushLog { uint placed; uint erased; uint dry; uint tested; } blog;
 // 固体の支え:壊れない壁から何セルたどった所か(SUP_NONE = 壁につながったことがない)
 layout(set = 0, binding = 16, std430) restrict buffer Support { uint s[]; } sup;
+// 水流の場(CUR_CELL セル四方ごとの流れの速さ。セル/秒。CurrentField)
+layout(set = 0, binding = 17, std430) restrict readonly buffer Current { vec2 v[]; } curf;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 size;
 	int pass_id;
 	int frame;
 	ivec2 offset;
-	int gravity;      // 0:下 1:上 2:右 3:左
+	int gravity;      // 下位 8bit:重力の向き 0:下 1:上 2:右 3:左 / 上位:水のゆれ(slosh × 1000、符号つき)
 	int brush_mat;
 	vec2 brush_pos;
 	vec2 brush_prev;
@@ -142,6 +145,8 @@ layout(push_constant, std430) uniform Params {
 
 // 生き物の色パレット(物質データの後ろに 64 色。rgb + 発光の強さ)
 #define PAL_BASE (64u * STRIDE)
+// 接触反応の表(パレットの後ろに 64×64 個。[自分*64 + 相手] = 自分の変化先, 相手の変化先, 確率, 熱)
+#define REACT_BASE (PAL_BASE + 64u)
 #define PROBE_FIELDS 32u
 
 // 自由粒子の種類
@@ -184,6 +189,8 @@ bool charger(uint m) { return m != BOUNDARY && mp(m, F_EXTRA).y > 0.0; }
 bool blast_resist(uint m) { return m == BOUNDARY || mp(m, F_EXTRA).w > 0.0; }
 bool indestructible(uint m) { return m == BOUNDARY || mp(m, F_MISC).w > 0.0; }
 bool edible(uint m) { return m != BOUNDARY && mp(m, F_EMIT).w > 0.0; }
+// いきものを酔わせる強さ(アルコール)
+float intoxicant(uint m) { return m == BOUNDARY || m == 0u ? 0.0 : mp(m, F_COL_B).w; }
 // 傷がつく固体(F_HI.w = 丈夫さ×10 ×64 + かけらの物質ID)
 bool damageable(uint m) { return m != BOUNDARY && m != 0u && mp(m, F_HI).w >= 64.0 && int(mp(m, F_PHYS).y + 0.5) == BEH_STATIC; }
 float toughness(uint m) { return floor(mp(m, F_HI).w / 64.0) / 10.0; }
@@ -222,10 +229,14 @@ float hash_static(ivec2 p, uint salt) {
 bool inb(ivec2 p) { return p.x >= 0 && p.y >= 0 && p.x < pc.size.x && p.y < pc.size.y; }
 uint idx(ivec2 p) { return uint(p.y * pc.size.x + p.x); }
 
+int gdir() { return pc.gravity & 255; }
+// 水そうごとゆすられたときに液体が受ける横向きの力(重力に対する比。+ なら右へ押される)
+float slosh_tilt() { return float(pc.gravity >> 8) / 1000.0; }
+
 ivec2 gravity_vec() {
-	if (pc.gravity == 1) return ivec2(0, -1);
-	if (pc.gravity == 2) return ivec2(1, 0);
-	if (pc.gravity == 3) return ivec2(-1, 0);
+	if (gdir() == 1) return ivec2(0, -1);
+	if (gdir() == 2) return ivec2(1, 0);
+	if (gdir() == 3) return ivec2(-1, 0);
 	return ivec2(0, 1);
 }
 
@@ -343,6 +354,8 @@ void pass_brush(ivec2 p) {
 	if (pc.brush_mode == 2) {
 		// flags bit1: 壊れない壁は消さない(くらげの体当たりなど)
 		if ((pc.brush_flags & 2) != 0 && indestructible(cm)) return;
+		// flags bit3: brush_mat と同じ物質だけ消す(消すツールの右クリック)
+		if ((pc.brush_flags & 8) != 0 && cm != uint(pc.brush_mat)) return;
 		if (cm != 0u && (pc.brush_flags & 4) != 0) atomicAdd(blog.erased, 1u);
 		// 結晶は壊すと破片が飛び散る
 		if (cm != 0u && style_of(cm) == ST_CRYSTAL && rnd(p, 15u) < 0.35) {
@@ -354,6 +367,15 @@ void pass_brush(ivec2 p) {
 		return;
 	}
 	uint m = uint(pc.brush_mat);
+	// flags bit4: 試し置き。何も書かずに、置けるはずのセルの数だけ数える(インクが足りるか先に調べるため)
+	if ((pc.brush_flags & 16) != 0) {
+		atomicOr(blog.tested, 1u);
+		bool would = charger(m) && conductive(cm) ? c_charge(cell) < CHARGE_ACTIVE
+				: (cm == 0u || (beh(cm) == BEH_GAS && beh(m) != BEH_GAS)
+					|| (beh(cm) == BEH_LIQUID && beh(m) != BEH_LIQUID && beh(m) != BEH_GAS));
+		if (would) atomicAdd(blog.dry, 1u);
+		return;
+	}
 	// 電気ブラシは導体に直接電気を流す
 	if (charger(m) && conductive(cm)) {
 		if (c_charge(cell) < CHARGE_ACTIVE && (pc.brush_flags & 4) != 0) atomicAdd(blog.placed, 1u);
@@ -436,9 +458,38 @@ void pass_react(ivec2 p) {
 	int b = beh(m);
 	int st = style_of(m);
 
+	// 接触反応:このステップは隣の1セルとだけペアになる(軸と偶奇をステップごとに変える)。
+	// ペアの2つのセルは同じ乱数(ペアの左上のセルの座標で引く)で反応するかを決めるので、
+	// 片方だけ反応することはない。反応したら、それぞれが自分の変化先に変わる
+	if (m != uint(pc.body_mat)) {
+		uint cfg = pcg(uint(pc.frame) * 2654435761u + 17u) & 3u;
+		bool horiz = (cfg & 1u) == 0u;
+		int coord = horiz ? p.x : p.y;
+		bool lead = ((coord + int(cfg >> 1u)) & 1) == 0;
+		int k = horiz ? (lead ? 0 : 1) : (lead ? 2 : 3);
+		uint om = nm[k];
+		if (om != BOUNDARY && om != uint(pc.body_mat)) {
+			vec4 R = mats.v[REACT_BASE + m * 64u + om];
+			ivec2 key = lead ? p : p + OFFS[k];
+			if (R.z > 0.0 && rnd(key, 90u) < R.z) {
+				T += R.w;
+				// 変化先 = 物質ID + 変わらない確率
+				if (R.x >= 0.0 && rnd(p, 91u) >= fract(R.x)) {
+					nmat = uint(R.x);
+					changed = true;
+					// 気体になるときは湯気のような粒を出す
+					if (beh(nmat) == BEH_GAS && rnd(p, 92u) < 0.3) {
+						spawn(pc_cell, up_dir() * mix(10.0, 30.0, rnd(p, 93u)) + side_dir() * (rnd(p, 94u) - 0.5) * 20.0,
+								mp(nmat, F_COL_A).rgb * 0.5, mix(0.5, 1.0, rnd(p, 95u)), -0.25, 2.5, PK_MIST);
+					}
+				}
+			}
+		}
+	}
+
 	// 寿命
 	vec4 L = mp(m, F_LIFE);
-	if (L.y > 0.0) {
+	if (!changed && L.y > 0.0) {
 		if (life <= 1u) {
 			nmat = rnd(p, 21u) < L.w ? uint(L.z) : 0u;
 			changed = true;
@@ -519,8 +570,9 @@ void pass_react(ivec2 p) {
 
 	// 火の粉:炎と、溶岩の表面から
 	if (!changed && st == ST_FIRE && rnd(p, 70u) < 0.006) {
+		vec3 ember = mp(m, F_COL_A).b > mp(m, F_COL_A).r ? vec3(0.4, 1.0, 2.6) : vec3(2.4, 0.9, 0.22);
 		spawn(pc_cell, up_dir() * mix(30.0, 75.0, rnd(p, 71u)) + side_dir() * (rnd(p, 72u) - 0.5) * 40.0,
-				vec3(2.4, 0.9, 0.22), mix(0.6, 1.6, rnd(p, 73u)), 0.05, 0.8, PK_EMBER);
+				ember, mix(0.6, 1.6, rnd(p, 73u)), 0.05, 0.8, PK_EMBER);
 	}
 	if (!changed && st == ST_LAVA && any_open && rnd(p, 74u) < 0.002) {
 		spawn(pc_cell, up_dir() * mix(25.0, 60.0, rnd(p, 75u)) + side_dir() * (rnd(p, 76u) - 0.5) * 30.0,
@@ -607,9 +659,9 @@ void pass_elec(ivec2 p) {
 
 ivec2 local_to_world(ivec2 o, int lx, int ly, bool mirror) {
 	if (mirror) lx = 1 - lx;
-	if (pc.gravity == 1) return o + ivec2(lx, 1 - ly);
-	if (pc.gravity == 2) return o + ivec2(ly, lx);
-	if (pc.gravity == 3) return o + ivec2(1 - ly, lx);
+	if (gdir() == 1) return o + ivec2(lx, 1 - ly);
+	if (gdir() == 2) return o + ivec2(ly, lx);
+	if (gdir() == 3) return o + ivec2(1 - ly, lx);
 	return o + ivec2(lx, ly);
 }
 
@@ -651,6 +703,11 @@ void pass_move(ivec2 bid, bool flow_only) {
 	int s = mirror ? -1 : 1;
 	if (flow_only) salt += 1000u;
 	ivec2 gv = gravity_vec();
+	// 地震のゆれ:水そうがゆすられると、中の液体は反対向きに押される(慣性力)。tilt は重力に対する横向きの力の比
+	float tilt = gdir() == 0 ? slosh_tilt() : 0.0;
+	int tilt_dir = tilt > 0.0 ? 1 : -1;
+	// 押される向きと逆(坂の上り)へは流れにくい。1 = ふだんどおり
+	float uphill = clamp(1.0 - abs(tilt) * 3.2, 0.12, 1.0);
 
 	if (!flow_only) {
 		// 1) 縦方向:重いものが下へ(気体は上へ)
@@ -701,6 +758,7 @@ void pass_move(ivec2 bid, bool flow_only) {
 					if (blocked && can_displace(bt, CD(t), CB(ob), CD(ob))) {
 						float prob = bt == BEH_LIQUID ? 1.0 : mp(CM(t), F_PHYS).z;
 						if (CB(ob) != BEH_EMPTY) prob *= 0.3;
+						if (bt == BEH_LIQUID && pos[ob].x - pos[t].x == -tilt_dir) prob *= uphill;
 						if (rnd(bid, 80u + salt + uint(col)) < prob) SWAP(t, ob);
 					}
 				}
@@ -715,6 +773,30 @@ void pass_move(ivec2 bid, bool flow_only) {
 		}
 	}
 
+	// 地震のゆれ:押される向きへ流れやすくなり(水面の水がそちらへ寄る)、押しつけられた壁ぞいでは水がかけ上がる
+	if (abs(tilt) > 0.005) {
+		for (int k = 0; k < 4; k++) {
+			if (mv[k] || CB(k) != BEH_LIQUID) continue;
+			int cd = c_dir(c[k]) == 1u ? 1 : -1;
+			if (cd != tilt_dir && rnd(bid, 130u + salt + uint(k)) < min(abs(tilt) * 2.0, 0.9)) {
+				c[k] = flip_dir(c[k]);
+				dirty = true;
+			}
+		}
+		if (!flow_only) {
+			for (int col = 0; col < 2; col++) {
+				int t = col, u = col + 2;
+				if (mv[t] || mv[u] || CB(u) != BEH_LIQUID || CB(t) != BEH_EMPTY) continue;
+				uint wall = world_mat(pos[u] + ivec2(tilt_dir, 0));
+				int bw = beh(wall);
+				if (bw != BEH_STATIC && bw != BEH_LIQUID) continue;
+				// 壁にじかに押しつけられた所のほうが よくかけ上がる。水の上では少しだけ盛り上がる(波)
+				float prob = (bw == BEH_STATIC ? 1.6 : 0.12) * (abs(tilt) - 0.01);
+				if (rnd(bid, 140u + salt + uint(col)) < prob) SWAP(t, u);
+			}
+		}
+	}
+
 	// 3) 横方向:液体・気体は進行方向(dir ビット)を覚えて流れ続ける
 	for (int row = 0; row < 4; row += 2) {
 		int k0 = row, k1 = row + 1;
@@ -725,16 +807,25 @@ void pass_move(ivec2 bid, bool flow_only) {
 			int want = side == 0 ? s : -s;
 			int ba = CB(a);
 			if (ba != BEH_LIQUID && (flow_only || ba != BEH_GAS)) continue;
+			// 液体が横に流れるのは、下に何かがあって支えられているときだけ。
+			// 空中を落ちている間は横に散らばらず、重力にしたがって まっすぐ下へ落ちる
+			if (ba == BEH_LIQUID) {
+				int bb = row == 0 ? CB(a + 2) : beh(world_mat(pos[a] + gv));
+				if (bb == BEH_EMPTY || bb == BEH_GAS) continue;
+			}
 			int cd = c_dir(c[a]) == 1u ? 1 : -1;
 			if (cd != want) continue;
 			int bt = CB(tgt);
 			bool free_ = ba == BEH_LIQUID ? (bt == BEH_EMPTY || bt == BEH_GAS) : (bt == BEH_EMPTY);
+			bool liq_up = ba == BEH_LIQUID && want == -tilt_dir;
 			if (free_) {
-				if (rnd(bid, 100u + salt + uint(row + side)) < mp(CM(a), F_PHYS).z) {
+				float fp = mp(CM(a), F_PHYS).z * (liq_up ? uphill : 1.0);
+				if (rnd(bid, 100u + salt + uint(row + side)) < fp) {
 					SWAP(a, tgt);
 					break;
 				}
-			} else {
+			} else if (!(ba == BEH_LIQUID && want == tilt_dir && rnd(bid, 110u + salt + uint(row + side)) > uphill)) {
+				// ふだんは ふさがれたら向きを変える。押されている向きにふさがれた液体は、押しつけたまま(向きを変えにくい)
 				c[a] = flip_dir(c[a]);
 				dirty = true;
 			}
@@ -875,13 +966,14 @@ void pass_push(ivec2 p) {
 // 熱が伝わり、電気が流れる。ステップの後に周りの様子を数えて(PROBE)CPU に返す。
 
 void decode_pix(uint d, out ivec2 p, out uint pal, out uint id) {
-	p = ivec2(int(d & 1023u), int((d >> 10u) & 1023u));
-	pal = (d >> 20u) & 63u;
-	id = (d >> 26u) & 15u;
+	// x 12bit | y 9bit | 色番号 6bit | 生き物番号 5bit(格子は 4096×512 まで。番号 16 からは くらげ以外 = サメなど)
+	p = ivec2(int(d & 4095u), int((d >> 12u) & 511u));
+	pal = (d >> 21u) & 63u;
+	id = (d >> 27u) & 31u;
 }
 
-// 触手など「やわらかい」ドット(色番号の下 4bit が 8 以上):物を押しのけず、空いている所にだけ描く
-bool soft_pal(uint pal) { return (pal & 15u) >= 8u; }
+// 触手など「やわらかい」ドット(色 8・9):物を押しのけず、空いている所にだけ描く
+bool soft_pal(uint pal) { uint k = pal & 15u; return k == 8u || k == 9u; }
 
 bool is_open_cell(uint m) { return m == 0u || (m != BOUNDARY && beh(m) == BEH_GAS); }
 
@@ -1029,6 +1121,7 @@ void pass_body_write(uint i, bool mark) {
 //   16 接している液体の密度の合計(x10)  17 熱い物の数  18,19 熱い物の位置の合計  20 冷たい物の数
 //   21 上(重力と反対)に積もった粉の量  22 めり込んだドット数  23,24 めり込んだ位置の合計
 //   25 食べたエサのセル数(BODY_WRITE で数える)
+//   26 触れている酔わせる物(アルコール)の強さの合計(×10)
 void pass_probe(uint i) {
 	if (i >= uint(pc.body_count)) return;
 	ivec2 p;
@@ -1073,6 +1166,8 @@ void pass_probe(uint i) {
 				atomicAdd(probe.v[base + 19u], uint(q.y));
 			}
 			if (qt < -5.0) atomicAdd(probe.v[base + 20u], 1u);
+			float ix = intoxicant(qm);
+			if (ix > 0.0) atomicAdd(probe.v[base + 26u], uint(ix * 10.0 + 0.5));
 		}
 		// 上に積もった粉の重さ
 		if (D[k] == -gv && in_q) {
@@ -1097,7 +1192,7 @@ void pass_occ(ivec2 b) {
 	ivec2 osz = (pc.size + OCC_BLOCK - 1) / OCC_BLOCK;
 	if (b.x >= osz.x || b.y >= osz.y) return;
 	uint solid = 0u, hard = 0u, powder = 0u, liquid = 0u;
-	bool hot = false, elec = false, food = false;
+	bool hot = false, elec = false, food = false, metal = false;
 	for (int y = 0; y < OCC_BLOCK; y++) {
 		for (int x = 0; x < OCC_BLOCK; x++) {
 			ivec2 q = b * OCC_BLOCK + ivec2(x, y);
@@ -1107,19 +1202,53 @@ void pass_occ(ivec2 b) {
 			if (c_temp(cell) > 150.0) hot = true;
 			if (c_charge(cell) >= CHARGE_ACTIVE || (m != 0u && charger(m))) elec = true;
 			if (m == 0u) continue;
+			// サメなど(生き物番号 16 から)の体は数えない。サメが自分の体を壁と思わないように
+			if (m == uint(pc.body_mat) && c_life(cell) > 16u) continue;
 			if (edible(m)) food = true;
 			int bh = beh(m);
 			if (indestructible(m)) hard++;
-			else if (bh == BEH_STATIC) solid++;
+			else if (bh == BEH_STATIC) { solid++; if (conductive(m)) metal = true; }
 			else if (bh == BEH_POWDER || bh == BEH_HEAVY) powder++;
 			else if (bh == BEH_LIQUID) liquid++;
 		}
 	}
 	occ.occ[b.y * osz.x + b.x] = solid | (hard << 5u) | (powder << 10u) | (liquid << 15u)
-			| (hot ? (1u << 20u) : 0u) | (elec ? (1u << 21u) : 0u) | (food ? (1u << 22u) : 0u);
+			| (hot ? (1u << 20u) : 0u) | (elec ? (1u << 21u) : 0u) | (food ? (1u << 22u) : 0u)
+			| (metal ? (1u << 23u) : 0u);
 }
 
 // ---------------- WIND / SUCTION ----------------
+
+#define CUR_CELL 8
+// 流れの速さ(セル/秒)→ 1回の風の処理で動く確率。風の処理は 1秒に約 480回、1つのセルが動きうるのは その半分
+#define CUR_TO_P (1.0 / 240.0)
+
+// 位置 p の水流(なめらかに補間)
+vec2 current_at(vec2 p) {
+	ivec2 g = (pc.size + CUR_CELL - 1) / CUR_CELL;
+	vec2 q = p / float(CUR_CELL) - 0.5;
+	ivec2 i0 = ivec2(floor(q));
+	vec2 f = q - vec2(i0);
+	vec2 o = vec2(0.0);
+	for (int j = 0; j < 2; j++) {
+		for (int i = 0; i < 2; i++) {
+			ivec2 c = clamp(i0 + ivec2(i, j), ivec2(0), g - 1);
+			float w = (i == 1 ? f.x : 1.0 - f.x) * (j == 1 ? f.y : 1.0 - f.y);
+			o += curf.v[c.y * g.x + c.x] * w;
+		}
+	}
+	return o;
+}
+
+// 水の中で水流に運ばれやすさ(液体と入れかわって動く)。泡はよく流れ、粉(エサ・砂)はそこそこ、重い物は少し
+float current_mobility(uint m) {
+	if (m == 0u || m == BOUNDARY) return 0.0;
+	int b = beh(m);
+	if (b == BEH_GAS) return 1.0;
+	if (b == BEH_POWDER) return 0.8;
+	if (b == BEH_HEAVY) return 0.15;
+	return 0.0;
+}
 
 // 風に流されやすさ
 float wind_mobility(uint m) {
@@ -1150,6 +1279,9 @@ void pass_wind(ivec2 bid) {
 		float d = length(dv);
 		if (d < pc.fx_radius && d > 1.0) w += dv / d * pc.fx_dir.x * sqrt(1.0 - d / pc.fx_radius);
 	}
+	// 水流:水の中の粒・泡を流す(液体と入れかわる)。水面の水は空気のほうへ押し出される
+	vec2 wc = current_at(bc) * CUR_TO_P;
+	w += wc;
 	if (abs(w.x) < 0.01 && abs(w.y) < 0.01) return;
 
 	ivec2 pos[4];
@@ -1170,7 +1302,11 @@ void pass_wind(ivec2 bid) {
 			int fa = w.x > 0.0 ? row : row + 1;
 			int ta = w.x > 0.0 ? row + 1 : row;
 			uint fm = c_mat(c[fa]);
-			if (wind_target_free(fm, c_mat(c[ta])) && rnd(bid, salt + uint(row)) < min(abs(w.x), 1.0) * wind_mobility(fm)) {
+			uint tm = c_mat(c[ta]);
+			float r = rnd(bid, salt + uint(row));
+			if (wind_target_free(fm, tm) && r < min(abs(w.x), 1.0) * wind_mobility(fm)) {
+				SWAP(fa, ta);
+			} else if (tm != BOUNDARY && tm != 0u && beh(tm) == BEH_LIQUID && r < min(abs(wc.x), 1.0) * current_mobility(fm)) {
 				SWAP(fa, ta);
 			}
 		}
@@ -1182,7 +1318,11 @@ void pass_wind(ivec2 bid) {
 			int ta = w.y > 0.0 ? col + 2 : col;
 			if (mv[fa] || mv[ta]) continue;
 			uint fm = c_mat(c[fa]);
-			if (wind_target_free(fm, c_mat(c[ta])) && rnd(bid, salt + 10u + uint(col)) < min(abs(w.y), 1.0) * wind_mobility(fm)) {
+			uint tm = c_mat(c[ta]);
+			float r = rnd(bid, salt + 10u + uint(col));
+			if (wind_target_free(fm, tm) && r < min(abs(w.y), 1.0) * wind_mobility(fm)) {
+				SWAP(fa, ta);
+			} else if (tm != BOUNDARY && tm != 0u && beh(tm) == BEH_LIQUID && r < min(abs(wc.y), 1.0) * current_mobility(fm)) {
 				SWAP(fa, ta);
 			}
 		}
@@ -1378,6 +1518,42 @@ vec3 fire_color(float f) {
 			: mix(vec3(0.45, 0.04, 0.02), vec3(1.0, 0.42, 0.05), f * 2.0);
 }
 
+// ---------------- 生き物の色(個体差) ----------------
+
+vec3 rgb2hsv(vec3 c) {
+	vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+	vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+	vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+	float d = q.x - min(q.w, q.y);
+	float e = 1.0e-10;
+	return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsv2rgb(vec3 c) {
+	vec3 p = abs(fract(c.xxx + vec3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+	return c.z * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), c.y);
+}
+
+// 体のドットの色(rgb + 発光の強さ)。ふつうの色(パレット 0..15)は、その子の色相・あざやかさに変える。
+// 色の情報は crt.v[id*2+1].w = あざやかさ×100 の整数部 + 色相のずれ(0..1)。目(5)とハイライト(4)はそのまま
+vec4 sprite_color(uvec2 cell) {
+	uint pal = c_seed(cell);
+	vec4 col = mats.v[PAL_BASE + pal];
+	uint life = c_life(cell);
+	uint k = pal & 15u;
+	// 目・つや・角・天使の羽は、その子の色に染めない
+	if (pal < 16u && life > 0u && life <= 16u && k != 4u && k != 5u && (k < 10u || k > 13u)) {
+		float w = crt.v[(life - 1u) * 2u + 1u].w;
+		if (w > 0.0) {
+			vec3 h = rgb2hsv(col.rgb);
+			h.x = fract(h.x + fract(w));
+			h.y = clamp(h.y * floor(w) / 100.0, 0.0, 1.0);
+			col.rgb = hsv2rgb(h);
+		}
+	}
+	return col;
+}
+
 // セル自身が放つ光(HDR)。描画とライトマップの両方で使う
 vec3 cell_emission(uvec2 cell, uint m, ivec2 p) {
 	vec3 e = vec3(0.0);
@@ -1387,10 +1563,13 @@ vec3 cell_emission(uvec2 cell, uint m, ivec2 p) {
 	vec4 L = mp(m, F_LIFE);
 	float lr = L.y > 0.0 ? clamp(float(c_life(cell)) / L.y, 0.0, 1.0) : 1.0;
 	if (st == ST_SPRITE) {
-		vec4 pal = mats.v[PAL_BASE + c_seed(cell)];
+		vec4 pal = sprite_color(cell);
 		e = pal.rgb * pal.a;
 	} else if (st == ST_FIRE) {
-		e = fire_color(lr) * (0.8 + 0.4 * rnd(p, 200u)) + E * lr;
+		vec3 fc = fire_color(lr);
+		// 色A が青い炎(アルコールの炎)は、オレンジを青に入れかえる
+		if (mp(m, F_COL_A).b > mp(m, F_COL_A).r) fc = fc.bgr * vec3(0.55, 0.85, 1.25);
+		e = fc * (0.8 + 0.4 * rnd(p, 200u)) + E * lr;
 	} else if (st == ST_LAVA) {
 		e = E * (0.4 + 0.6 * lava_noise(p, sv));
 	} else if (st == ST_CRYSTAL) {
@@ -1563,7 +1742,7 @@ void pass_render(ivec2 p) {
 			if (hash_static(p + ivec2(int(pc.time * 7.0), 0), 3u) > 0.996) col += 0.35;
 		} else if (style == ST_SPRITE) {
 			// 生き物はドット絵の色そのまま。周りの光で照らす
-			col = mats.v[PAL_BASE + c_seed(cell)].rgb * diffuse;
+			col = sprite_color(cell).rgb * diffuse;
 		} else if (style == ST_FIRE || style == ST_SPARK) {
 			col = vec3(0.0);
 		} else if (style == ST_LAVA) {

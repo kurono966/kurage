@@ -50,6 +50,7 @@ const DEFAULTS := {
 	"shatter_temp": 0.0,      # 0 以外ならこの温度で砕けて破片を飛ばす(結晶)
 	"blast_resist": false,    # 爆発で壊れない(熱だけ受ける)
 	"edible": false,          # いきものが食べるエサ(体に重なると食べられる)
+	"intoxicant": 0.0,        # いきものを酔わせる強さ(体に触れている間、酔いが回る。アルコール)
 	"indestructible": false,  # ゲームで、くらげの体当たりでも壊れない(ステージの壁)
 	# 固体の傷:電気・高温・爆発・かみなりで傷がたまり(寿命の欄を使う)、255 で break_to に砕ける。
 	# 0 なら傷つかない。大きいほど丈夫。壊れない壁につながった固体は、つながりが切れると崩れ落ちる
@@ -82,6 +83,37 @@ const DEFINITIONS: Array[Dictionary] = [
 		"density": 0.8, "dispersion": 0.8, "move_prob": 0.75, "conductivity": 0.2,
 		"ignite_temp": 180.0, "burn_prob": 0.25, "burn_residue": "smoke", "residue_prob": 0.15,
 		"spawn_prob": 0.15 },
+	# アルコール:水より軽くて よく流れる。水と混ざると うすいアルコールになり、水の中に広がっていく。
+	# 78℃で蒸発し、火がつくと青い炎で一気に燃える(燃えると水蒸気が残る)。いきものが触れると酔っぱらう
+	{ "name": "alcohol", "label": "アルコール", "palette": true, "behavior": "liquid", "style": "liquid",
+		"color_a": Color(0.58, 0.76, 1.00), "color_b": Color(0.68, 0.84, 1.00),
+		"density": 0.79, "dispersion": 1.0, "move_prob": 0.9, "conductivity": 0.2, "capacity": 1.2,
+		"high_temp": 78.0, "high_to": "alcohol_vapor", "high_prob": 0.04,
+		"ignite_temp": 300.0, "burn_prob": 0.06, "burn_residue": "steam", "residue_prob": 0.15, "flame": "blue_fire",
+		"intoxicant": 1.0, "spawn_prob": 0.15 },
+	# うすいアルコール(水割り):水とほぼ同じだが、少し酔わせる。まわりの水と入れかわって広がる。
+	# 火がつくと ときどき青い炎を出し、燃えたあとは水が残る。いきものが飲むと(体に触れると)水にもどる
+	{ "name": "dilute_alcohol", "label": "うすいアルコール", "behavior": "liquid", "style": "liquid", "conductive": true,
+		"color_a": Color(0.32, 0.50, 0.92), "color_b": Color(0.36, 0.58, 0.96),
+		"density": 1.0, "dispersion": 1.0, "move_prob": 0.82, "conductivity": 0.4, "capacity": 1.4,
+		"high_temp": 85.0, "high_to": "alcohol_vapor", "high_prob": 0.03,
+		"low_temp": -15.0, "low_to": "ice", "low_prob": 0.01,
+		"ignite_temp": 420.0, "burn_prob": 0.04, "burn_residue": "water", "residue_prob": 0.7, "flame": "blue_fire",
+		"intoxicant": 0.45, "spawn_prob": 0.15 },
+	# アルコールの蒸気:火がつくと ぼっと燃え広がる。冷えると液にもどる。吸いこむと少し酔う
+	{ "name": "alcohol_vapor", "label": "アルコールの蒸気", "behavior": "gas", "style": "gas", "opacity": 0.28,
+		"color_a": Color(0.80, 0.86, 1.00), "color_b": Color(0.90, 0.94, 1.00),
+		"density": -0.5, "dispersion": 0.7, "move_prob": 0.5, "conductivity": 0.1,
+		"spawn_temp": 80.0, "low_temp": 45.0, "low_to": "alcohol", "low_prob": 0.004,
+		"ignite_temp": 250.0, "burn_prob": 0.9, "burn_residue": "steam", "residue_prob": 0.1, "flame": "blue_fire",
+		"life_min": 150.0, "life_max": 255.0, "intoxicant": 0.3, "spawn_prob": 0.2 },
+	# 青い炎(アルコールの炎):ふつうの火より短く、すすを出さない
+	{ "name": "blue_fire", "label": "青い炎", "behavior": "gas", "style": "fire",
+		"color_a": Color(0.3, 0.55, 1.0), "color_b": Color(0.55, 0.75, 1.0),
+		"emission": Color(0.3, 0.55, 1.5),
+		"density": -0.3, "dispersion": 0.5, "move_prob": 0.65, "conductivity": 0.6,
+		"spawn_temp": 800.0, "self_heat": 800.0,
+		"life_min": 16.0, "life_max": 40.0, "spawn_prob": 0.3 },
 	{ "name": "wood", "label": "木材", "palette": true, "toughness": 1.0, "break_to": "wood_chips",
 		"color_a": Color(0.45, 0.28, 0.14), "color_b": Color(0.36, 0.21, 0.10),
 		"conductivity": 0.08, "capacity": 2.0,
@@ -160,6 +192,61 @@ const DEFINITIONS: Array[Dictionary] = [
 	{ "name": "scrap", "label": "金属くず", "behavior": "powder", "style": "metal", "conductive": true,
 		"color_a": Color(0.45, 0.47, 0.52), "color_b": Color(0.58, 0.60, 0.66),
 		"density": 7.0, "dispersion": 0.2, "move_prob": 0.9, "conductivity": 0.9, "capacity": 1.5, "spawn_prob": 0.1 },
+	# 酸:触れた物を溶かす(REACTIONS)。溶かすたびに少しずつ減る。水に入れると薄まって熱くなる
+	{ "name": "acid", "label": "酸", "palette": true, "behavior": "liquid", "style": "liquid", "conductive": true,
+		"color_a": Color(0.45, 0.85, 0.12), "color_b": Color(0.62, 0.95, 0.20),
+		"emission": Color(0.06, 0.16, 0.0),
+		"density": 1.2, "dispersion": 0.9, "move_prob": 0.8, "conductivity": 0.4, "capacity": 1.5,
+		"high_temp": 120.0, "high_to": "acid_fume", "high_prob": 0.05, "spawn_prob": 0.15 },
+	{ "name": "acid_fume", "label": "酸の煙", "behavior": "gas", "style": "gas", "opacity": 0.5,
+		"color_a": Color(0.55, 0.75, 0.30), "color_b": Color(0.70, 0.85, 0.45),
+		"density": -0.5, "dispersion": 0.7, "move_prob": 0.5, "conductivity": 0.1,
+		"life_min": 40.0, "life_max": 120.0, "spawn_prob": 0.2 },
+	# 塩:水に溶けて塩水になる。氷に触れると溶かして冷える
+	{ "name": "salt", "label": "塩", "palette": true, "behavior": "powder",
+		"color_a": Color(0.95, 0.95, 0.97), "color_b": Color(0.84, 0.86, 0.90),
+		"density": 1.3, "dispersion": 0.8, "move_prob": 0.65, "conductivity": 0.25, "spawn_prob": 0.12 },
+	# 塩水:水より重く、-12℃ まで凍らない。煮詰めると塩が残る
+	{ "name": "brine", "label": "塩水", "behavior": "liquid", "style": "liquid", "conductive": true,
+		"color_a": Color(0.22, 0.52, 0.80), "color_b": Color(0.28, 0.60, 0.86),
+		"density": 1.1, "dispersion": 1.0, "move_prob": 0.8, "conductivity": 0.45, "capacity": 1.5,
+		"high_temp": 103.0, "high_to": "salt", "high_prob": 0.04,
+		"low_temp": -12.0, "low_to": "ice", "low_prob": 0.01,
+		"extinguishes": true, "spawn_prob": 0.15 },
+]
+
+## 接触反応:a と b が隣り合うと、1 ステップあたり prob の確率で反応する。
+##   a_to / b_to … 反応後の物質("" なら変わらない、"empty" なら消える)
+##   a_chance / b_chance … 反応したとき、実際に a_to / b_to に変わる確率(省略は 1。小さくすると長もちする)
+##   heat … 反応したとき両方のセルの温度に足す(負なら冷える)
+##   b に配列を書くと、その全部と反応する
+## 隣のセルとは 1 ステップに 1 組だけペアになるので、隣接する 1 組あたりの実際の速さは prob の 1/4 ほど
+const REACTION_DEFAULTS := { "a_to": "", "b_to": "", "a_chance": 1.0, "b_chance": 1.0, "prob": 0.1, "heat": 0.0 }
+
+const REACTIONS: Array[Dictionary] = [
+	# 酸は物を溶かして煙にする。溶かすたびに 1/3 ほどの確率で酸も減る
+	{ "a": "acid", "b": ["wood", "wood_chips", "food", "ash"], "a_to": "empty", "a_chance": 0.3,
+		"b_to": "acid_fume", "prob": 0.25, "heat": 15.0 },
+	{ "a": "acid", "b": ["stone", "sand", "salt"], "a_to": "empty", "a_chance": 0.35,
+		"b_to": "acid_fume", "prob": 0.07, "heat": 10.0 },
+	{ "a": "acid", "b": ["metal", "scrap"], "a_to": "empty", "a_chance": 0.4,
+		"b_to": "acid_fume", "prob": 0.03, "heat": 25.0 },
+	{ "a": "acid", "b": ["glass", "glass_shards"], "a_to": "empty", "a_chance": 0.5,
+		"b_to": "acid_fume", "prob": 0.015, "heat": 5.0 },
+	{ "a": "acid", "b": ["ice", "ice_chips"], "b_to": "water", "prob": 0.1 },
+	# 水で薄まると水になり、熱が出る
+	{ "a": "acid", "b": ["water", "brine"], "a_to": "water", "prob": 0.03, "heat": 20.0 },
+	# 塩は水に溶ける
+	{ "a": "salt", "b": "water", "a_to": "empty", "b_to": "brine", "prob": 0.15 },
+	# 塩は氷を溶かし、まわりを冷やす(冬の道にまく塩)
+	{ "a": "salt", "b": ["ice", "ice_chips"], "a_to": "brine", "b_to": "water", "prob": 0.08, "heat": -12.0 },
+	{ "a": "brine", "b": ["ice", "ice_chips"], "b_to": "water", "prob": 0.02, "heat": -4.0 },
+	# アルコールは水と混ざる(本物は どんな割合でも混ざる)。混ざると うすいアルコールになり、
+	# うすいアルコールは まわりの水と入れかわって、水の中に だんだん広がる
+	{ "a": "alcohol", "b": "water", "a_to": "dilute_alcohol", "b_to": "dilute_alcohol", "prob": 0.006 },
+	{ "a": "dilute_alcohol", "b": "water", "a_to": "water", "b_to": "dilute_alcohol", "prob": 0.02 },
+	# いきもの(くらげ・サメ)が うすいアルコールを飲む:触れていると少しずつ水にもどる
+	{ "a": "dilute_alcohol", "b": "body", "a_to": "water", "prob": 0.004 },
 ]
 
 static var _defs: Array[Dictionary] = []
@@ -196,7 +283,7 @@ static func pack_gpu() -> PackedFloat32Array:
 		var cb: Color = d["color_b"]
 		var em: Color = d["emission"]
 		out.append_array([ca.r, ca.g, ca.b, d["opacity"]])                                   # F_COL_A
-		out.append_array([cb.r, cb.g, cb.b, 0.0])                                            # F_COL_B
+		out.append_array([cb.r, cb.g, cb.b, d["intoxicant"]])                                # F_COL_B (w: 酔わせる強さ)
 		out.append_array([em.r, em.g, em.b, 1.0 if d["edible"] else 0.0])                    # F_EMIT (w: エサ)
 		out.append_array([d["density"], BEHAVIORS[d["behavior"]], d["dispersion"], d["move_prob"]])  # F_PHYS
 		out.append_array([d["conductivity"], d["capacity"], d["spawn_temp"], d["self_heat"]])        # F_HEAT
@@ -210,10 +297,55 @@ static func pack_gpu() -> PackedFloat32Array:
 		out.append_array([d["life_min"], d["life_max"], maxf(_ref(d["life_to"]), 0.0), d["life_to_prob"]])         # F_LIFE
 		out.append_array([d["spawn_prob"], STYLES[d["style"]], maxf(_ref(d["flame"]), 0.0), 1.0 if d["indestructible"] else 0.0])  # F_MISC
 		out.append_array([1.0 if d["conductive"] else 0.0, 1.0 if d["charger"] else 0.0, d["shatter_temp"], 1.0 if d["blast_resist"] else 0.0])  # F_EXTRA
-	# 生き物のパレット(sand_sim.glsl の PAL_BASE = MAX_MATERIALS * STRIDE 個目から)
+	# 生き物のパレット(sand_sim.glsl の PAL_BASE = MAX_MATERIALS * STRIDE 個目から 64 色)
 	out.resize(MAX_MATERIALS * STRIDE * 4)
-	out.append_array(CreatureArt.palette_floats())
+	var pal := CreatureArt.palette_floats()
+	pal.resize(64 * 4)
+	out.append_array(pal)
+	# 接触反応の表(sand_sim.glsl の REACT_BASE から MAX_MATERIALS × MAX_MATERIALS 個)
+	out.append_array(reaction_table())
 	return out
+
+
+## [自分 * MAX_MATERIALS + 相手] = (自分の変化先, 相手の変化先, 確率, 熱)。
+## 変化先は「物質ID + 変わらない確率」(-1 = 変わらない)。確率 0 なら反応しない。
+## 自分と相手を入れかえた側にも同じ確率で書くので、2つのセルが同じ乱数で同じ判断をする
+static func reaction_table() -> PackedFloat32Array:
+	var n := MAX_MATERIALS
+	var t := PackedFloat32Array()
+	t.resize(n * n * 4)
+	for r in REACTIONS:
+		var d: Dictionary = REACTION_DEFAULTS.duplicate()
+		d.merge(r, true)
+		var a := id_of(d["a"])
+		if a < 0:
+			push_error("MaterialDB: 反応の物質名 '%s' が未定義" % d["a"])
+			continue
+		var a_to := _to_code(d["a_to"], d["a_chance"])
+		var b_to := _to_code(d["b_to"], d["b_chance"])
+		var bs: Array = d["b"] if d["b"] is Array else [d["b"]]
+		for bn in bs:
+			var b := id_of(bn)
+			if b < 0:
+				push_error("MaterialDB: 反応の物質名 '%s' が未定義" % bn)
+				continue
+			if a == b:
+				push_error("MaterialDB: 同じ物質どうしの反応は書けない('%s')" % bn)
+				continue
+			var i := (a * n + b) * 4
+			var j := (b * n + a) * 4
+			if t[i + 2] > 0.0:
+				push_error("MaterialDB: '%s' と '%s' の反応が2つある" % [d["a"], bn])
+			t[i] = a_to; t[i + 1] = b_to; t[i + 2] = d["prob"]; t[i + 3] = d["heat"]
+			t[j] = b_to; t[j + 1] = a_to; t[j + 2] = d["prob"]; t[j + 3] = d["heat"]
+	return t
+
+
+## 変化先の符号化:物質ID + 変わらない確率(0..0.99)。"" なら -1(変わらない)
+static func _to_code(material_name: String, chance: float) -> float:
+	if material_name == "":
+		return -1.0
+	return _ref(material_name) + clampf(1.0 - chance, 0.0, 0.99)
 
 
 ## 物質名 → ID(空文字は -1 = 変化なし)

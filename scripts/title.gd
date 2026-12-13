@@ -117,6 +117,10 @@ func _build_ui() -> void:
 	buttons.add_child(_menu_button("ラボモード", "物質といきものを置いて、自由に物理で遊ぶ", false,
 			func() -> void: _go("res://scenes/lab.tscn")))
 	buttons.add_child(_menu_button("おわる", "", false, func() -> void: get_tree().quit()))
+	var vol_panel := PanelContainer.new()
+	vol_panel.add_theme_stylebox_override("panel", _box(Color(0.02, 0.02, 0.05, 0.8)))
+	vol_panel.add_child(Sfx.volume_slider(_sfx, 22, 300))
+	buttons.add_child(vol_panel)
 
 	var foot := _label("F11:フルスクリーン", 16, Color(1, 1, 1, 0.35))
 	foot.position = Vector2(24, 1040)
