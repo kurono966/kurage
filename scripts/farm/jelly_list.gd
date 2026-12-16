@@ -242,6 +242,8 @@ func _fill(r: Dictionary, sel: bool) -> void:
 	var st: String = SHORT_STATES[c.state]
 	if c.state == Creature.State.SWIM and c.face() == "sad":
 		st = "しょんぼり"
+	if c.rival != null:
+		st = "けんか中!"
 	(r["state"] as Label).text = st
 	(r["hp"] as ProgressBar).value = c.hp
 	(r["food"] as ProgressBar).value = c.food * 100.0

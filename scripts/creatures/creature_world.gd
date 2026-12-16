@@ -42,11 +42,18 @@ signal grew(c: Creature)
 signal died(c: Creature)
 ## ふきだしで何か言った(効果音用)
 signal emoted(c: Creature, text: String)
+## けんか(わけ)/ 触手が 当たった / おわった(how)/ なかなおり / なだめた
+signal quarrel_started(a: Creature, b: Creature, why: String)
+signal quarrel_hit(a: Creature, b: Creature, at: Vector2, dmg: float)
+signal quarrel_ended(a: Creature, b: Creature, how: String)
+signal made_up(a: Creature, b: Creature)
+signal soothed(peacemaker: Creature, a: Creature)
 
 var _probe: PackedInt32Array = PackedInt32Array()
 var _fire_t: float = 0.0
 var _grabbed: Creature = null
 var _friend_t: float = 0.0
+var _rng := RandomNumberGenerator.new()
 ## 雄が水に出した精子の雲 {pos, vel, t, genes, name, gen, seed}。水にただよって広がり、雌が受け取ると受精する
 var _sperm: Array[Dictionary] = []
 ## 小さなドットのハート(5×4)
@@ -173,8 +180,167 @@ func quake(power: float) -> void:
 		c.quake(power)
 
 
+# ---------------- けんか ----------------
+
+const QUARREL_RATE := 0.006      ## ぶつかった 2 匹が 1 秒に けんかに なる 確率の もと(おこりやすさ 2 匹ぶんを かける)
+const FOOD_FIGHT := 0.05         ## 同じエサを ねらって ぶつかった時
+const LOVE_FIGHT := 0.03         ## 同じ 女の子の そばの 男の子どうし
+const GRUDGE_FIGHT := 0.12       ## おこっている 相手と また 会った時
+const SLAP_DMG := 6.0            ## 触手 1 回の ダメージ(けんかの 強さで 0.6〜1.5 倍)
+
+
+## 1 秒ごと:けんかの はじまり・なかなおり・まわりの 反応
+func _update_quarrels(dt: float) -> void:
+	var n := creatures.size()
+	for i in n:
+		var a := creatures[i]
+		for j in range(i + 1, n):
+			var b := creatures[j]
+			if a.dead or b.dead:
+				continue
+			var d := a.pos.distance_to(b.pos)
+			var touch := d < a.half_size.x + b.half_size.x + 6.0
+			var ga: bool = a.grudge.has(b.nickname)
+			var gb: bool = b.grudge.has(a.nickname)
+			# おこっている 相手が 近いと よける
+			if (ga or gb) and d < 30.0:
+				if ga:
+					a._avoid = b.pos
+					a._avoid_t = 1.2
+				if gb:
+					b._avoid = a.pos
+					b._avoid_t = 1.2
+			# なかなおり:おこっている時間が 半分 すぎて、2 匹とも 落ちついていて、そばで 会ったら
+			if (ga or gb) and d < 28.0 and a.rival == null and b.rival == null and a.mood >= 45.0 and b.mood >= 45.0:
+				var left := maxf(float(a.grudge.get(b.nickname, 0.0)), float(b.grudge.get(a.nickname, 0.0)))
+				if left < Creature.GRUDGE_TIME * 0.5 and _rng.randf() < 0.15 * dt:
+					a.make_up(b)
+					b.make_up(a)
+					a.say("ごめんね", 1.5)
+					b.say("いいよ♡", 1.5)
+					made_up.emit(a, b)
+					continue
+			if not touch or not a.can_quarrel() or not b.can_quarrel():
+				continue
+			var why := ""
+			var p := 0.0
+			if ga or gb:
+				why = "まだ おこってる"
+				p = GRUDGE_FIGHT
+			elif _food_rivals(a, b):
+				why = "エサの とりあい"
+				p = FOOD_FIGHT * (1.5 if a.personality == Creature.Trait.GLUTTON or b.personality == Creature.Trait.GLUTTON else 1.0)
+			elif _love_rivals(a, b):
+				why = "恋の ライバル"
+				p = LOVE_FIGHT
+			else:
+				why = "ぶつかった" if a.near_n < Creature.MOOD_CROWD else "きゅうくつ"
+				p = QUARREL_RATE
+			p *= a.temper() * b.temper()
+			if _rng.randf() >= p * dt:
+				continue
+			# こわがりは 言いかえさずに にげる
+			for pair in [[a, b], [b, a]]:
+				var me: Creature = pair[0]
+				if me.personality == Creature.Trait.TIMID and _rng.randf() < 0.7:
+					me.flee_from(pair[1].pos)
+					me.mood_event(-6.0, "%s に おこられた" % pair[1].nickname)
+					(pair[1] as Creature).quarrel_cd = 15.0
+					why = ""
+					break
+			if why == "":
+				continue
+			var dur: float = _rng.randf_range(4.0, 7.0)
+			a.start_quarrel(b, why, dur)
+			b.start_quarrel(a, why, dur)
+			quarrel_started.emit(a, b, why)
+	# まわりの 反応:のんびり・さみしがりは なだめに入る、こわがりは こわがる
+	for c in creatures:
+		if c.rival == null:
+			continue
+		for o in creatures:
+			if o == c or o == c.rival or o.rival != null or o.dead or o.baby or o.state != Creature.State.SWIM:
+				continue
+			if o.pos.distance_to(c.pos) > 40.0:
+				continue
+			match o.personality:
+				Creature.Trait.CALM, Creature.Trait.SOCIAL:
+					if o.mood >= 50.0 and _rng.randf() < 0.2 * dt:
+						o.say(["まあまあ", "けんかは やめて〜", "なかよく しよ?"][_rng.randi() % 3], 1.4)
+						o.mood_event(2.0, "")
+						c.quarrel_t -= 2.5
+						c.rival.quarrel_t -= 2.5
+						soothed.emit(o, c)
+				Creature.Trait.TIMID:
+					if _rng.randf() < 0.3 * dt:
+						o.mood_event(-3.0, "けんかを 見て こわかった")
+						if o.emote_t <= 0.0:
+							o.say("こわい…", 1.0)
+
+
+func _food_rivals(a: Creature, b: Creature) -> bool:
+	if a._food_target == null or b._food_target == null:
+		return false
+	return (a._food_target as Vector2).distance_to(b._food_target as Vector2) < 12.0
+
+
+func _love_rivals(a: Creature, b: Creature) -> bool:
+	if a.sex != Creature.Sex.MALE or b.sex != Creature.Sex.MALE:
+		return false
+	for o in creatures:
+		if o.sex == Creature.Sex.FEMALE and o.is_fertile() and o.pos.distance_to(a.pos) < 35.0 and o.pos.distance_to(b.pos) < 35.0:
+			return true
+	return false
+
+
+## 毎フレーム:けんか中の子(はたく・おわる)
+func _quarrel_step(c: Creature, dt: float) -> void:
+	var o := c.rival
+	# おわり:相手が いない・つかまれた(はなされた)・気絶・にげた・はなれすぎ・時間ぎれ・まいった
+	if o == null or o.dead or o.rival != c:
+		c.end_quarrel("draw")
+		return
+	var how := ""
+	if c.grabbed or o.grabbed:
+		how = "split"
+	elif c.state != Creature.State.SWIM and c.state != Creature.State.GRABBED or c.pos.distance_to(o.pos) > 70.0:
+		how = "draw"
+	elif c.hp <= Creature.QUARREL_MIN_HP or o.hp <= Creature.QUARREL_MIN_HP:
+		how = "ko"
+	elif c.quarrel_t <= 0.0:
+		how = "calm" if c.quarrel_t < -1.0 else "draw"
+	if how != "":
+		if how == "ko":
+			var c_lost := c.hp <= o.hp
+			c.end_quarrel("lose" if c_lost else "win")
+			o.end_quarrel("win" if c_lost else "lose")
+			quarrel_ended.emit(o if c_lost else c, c if c_lost else o, "ko")
+		else:
+			c.end_quarrel(how)
+			o.end_quarrel(how)
+			quarrel_ended.emit(c, o, how)
+		return
+	c.quarrel_t -= dt
+	# 触手が 届いたら はたく(当たる 瞬間に 判定)
+	var d := c.pos.distance_to(o.pos)
+	if c.whip_t <= 0.0 and c.whip_cd <= 0.0 and d <= c.whip_reach() + o.half_size.x:
+		c.start_whip(o.pos, o)
+		c.whip_cd = _rng.randf_range(0.9, 1.8)
+	if c.whip_target == o and c.whip_strike_due():
+		c.whip_done = true
+		if d <= (c.whip_reach() + o.half_size.x) * 1.25:
+			var dmg := SLAP_DMG * clampf(c.fight_power(), 0.6, 1.5)
+			if c.elem == 1:
+				dmg *= 1.3
+				c.spark_t = 0.4
+			o.take_slap(c, dmg)
+			quarrel_hit.emit(c, o, (c.pos + o.pos) / 2.0, dmg)
+
+
 ## だれかが いなくなると、家族・なかよし・そばに いた子が かなしむ
 func _grieve(d: Creature) -> void:
+	if d.rival != null and d.rival.rival == d:
+		d.rival.end_quarrel("draw")
 	for o in creatures:
 		if o == d or o.dead:
 			continue
@@ -399,6 +565,7 @@ func _process(delta: float) -> void:
 		if _friend_t <= 0.0:
 			_friend_t = 1.0
 			_update_friends()
+			_update_quarrels(1.0)
 		for i in creatures.size():
 			var c := creatures[i]
 			var pr := PackedInt32Array()
@@ -408,6 +575,8 @@ func _process(delta: float) -> void:
 			if current_field != null:
 				c.current = current_field.sample_water(c.pos)
 			c.update(dt, pr, gv, external_force(c), self)
+			if c.rival != null:
+				_quarrel_step(c, dt)
 			if current_field != null and not c.dead:
 				# ひと漕ぎ:体の後ろへ水を押し出す
 				if c.jet != Vector2.ZERO:

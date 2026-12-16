@@ -313,6 +313,21 @@ func _ready() -> void:
 			# 赤ちゃんは少し高い声
 			sfx.play(EMOTE_SFX[text], (1.25 if c.baby else 1.0) * randf_range(0.95, 1.05), -2.0, 0.15))
 	creatures.died.connect(_on_died)
+	# けんか
+	creatures.quarrel_started.connect(func(a: Creature, b: Creature, why: String) -> void:
+		quarrels += 1
+		sfx.play("ouch", 0.8, -4.0, 0.3)
+		popup("けんか!(%s)" % why, (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.7, 0.7, 0.5)))
+	creatures.quarrel_hit.connect(func(a: Creature, b: Creature, at: Vector2, dmg: float) -> void:
+		sfx.play("whip", randf_range(1.2, 1.4), -6.0, 0.05)
+		var wave := Shockwave.new()
+		wave.radius = 5.0 + dmg * 0.5
+		wave.position = at * CELL
+		add_child(wave))
+	creatures.quarrel_ended.connect(_on_quarrel_ended)
+	creatures.made_up.connect(func(a: Creature, b: Creature) -> void:
+		sfx.play("ready", 1.2, -4.0, 0.3)
+		popup("なかなおり♡", (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.6, 0.9, 1.3)))
 
 	current = CurrentField.new(WORLD)
 	creatures.current_field = current
@@ -464,6 +479,7 @@ func _new_game(seed: int = -1) -> void:
 	_shape_test = {}
 	max_pop = 0
 	born_count = 0
+	quarrels = 0
 	tent_record = 0.0
 	_sun_target = 0.0
 	sim.sun_power = 0.0
@@ -1523,6 +1539,8 @@ const HIGHLIGHT_TIME := 10.0
 const HIGHLIGHT_MAT := { "snow": "marine_snow", "phyto": "plankton", "zoo": "daphnia" }
 const HIGHLIGHT_NAME := { "snow": "マリンスノー", "phyto": "植物プランクトン", "zoo": "動物プランクトン", "jelly": "くらげ" }
 var _hl_key: String = ""
+## このゲームで おきた けんかの 回数
+var quarrels: int = 0
 var _hl_t: float = 0.0
 
 
@@ -1557,6 +1575,20 @@ func _update_highlight(dt: float) -> void:
 	_hl_t -= dt
 	if _hl_t <= 0.0:
 		_set_highlight("")
+
+
+## けんかの おわり(a = かった子、how = ko / split / calm / draw)
+func _on_quarrel_ended(a: Creature, b: Creature, how: String) -> void:
+	var mid := (a.pos + b.pos) / 2.0 + Vector2(0, -14)
+	match how:
+		"ko":
+			popup("%s の かち" % a.nickname, mid, Color(1.6, 1.3, 0.6))
+		"split":
+			popup("けんか おしまい(ひきはなした)", mid, Color(0.9, 1.2, 1.6))
+		"calm":
+			popup("なだめられて おしまい", mid, Color(0.9, 1.4, 1.0))
+		_:
+			popup("ぷいっ(けんか おしまい)", mid, Color(1.2, 1.1, 1.0))
 
 
 ## くらげを えらんだ時:まわりに 黄色い 光の わが ひろがる
@@ -1691,7 +1723,7 @@ func _game_over() -> void:
 const SAVE_KEYS := ["day", "day_t", "ink", "_peak_pop", "tank_seed", "theme_name", "_base_ambient", "water_top",
 	"tank_l", "tank_r", "tank_top", "floor_y", "max_pop", "born_count", "tent_record", "event_id", "event_active",
 	"event_left", "event_len", "_event_timer", "_volcano_x", "_gale_dir", "_fire_side", "_crabs_dropped", "_last_event",
-	"_ambient_target", "_sun_target", "_dev_used", "_food_t", "_wind_time"]
+	"_ambient_target", "_sun_target", "_dev_used", "_food_t", "_wind_time", "quarrels"]
 var _saving: bool = false
 var _save_queue: Array = []
 

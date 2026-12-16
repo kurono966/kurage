@@ -247,6 +247,14 @@ var _mood_say_t: float = 8.0
 var _was_shocked: bool = false
 var _was_burning: bool = false
 var _was_faint: bool = false
+# ---- けんか ----
+var rival: Creature = null       ## いま けんかしている 相手
+var quarrel_t: float = 0.0       ## けんかの のこり秒
+var quarrel_why: String = ""
+var quarrel_cd: float = 20.0     ## つぎに けんかできるまで(はじめは しない)
+var grudge: Dictionary = {}      ## まだ おこっている 相手の名前 → のこり秒
+var _avoid: Vector2 = Vector2.ZERO
+var _avoid_t: float = 0.0
 ## 触手ではたく:残り時間(> 0 でアニメ中)、向き、次に はたけるまで、ねらったサメ、この一振りが当たったか
 var whip_t: float = 0.0
 var whip_dir: Vector2 = Vector2.DOWN
@@ -854,7 +862,7 @@ func update(dt: float, pr: PackedInt32Array, gv: Vector2, ext: Vector2, world: N
 func _idle_calm() -> bool:
 	return state == State.SWIM and submerged > 0.8 and not grabbed and _foe_t <= 0.0 and not _was_hot \
 			and _danger_t <= 0.0 and burning_t <= 0.0 and drunk < 0.25 and hangover_t <= 0.0 \
-			and hp > 50.0 and food > 0.45 and hydration > 0.5 and whip_t <= 0.0
+			and hp > 50.0 and food > 0.45 and hydration > 0.5 and whip_t <= 0.0 and rival == null
 
 
 func _update_idle(dt: float, world: Node) -> void:
@@ -1105,6 +1113,11 @@ func mood_factors() -> Array:
 	# つかまれている
 	if state == State.GRABBED:
 		out.append(["つかまれている", 6.0 if p == Trait.LIVELY else (-20.0 if p == Trait.TIMID else -8.0)])
+	# けんか
+	if rival != null:
+		out.append(["%s と けんか中" % rival.nickname, -10.0])
+	elif not grudge.is_empty():
+		out.append(["%s に まだ おこっている" % "・".join(PackedStringArray(grudge.keys())), -5.0])
 	# お酒
 	if hangover_t > 0.0:
 		out.append(["ふつかよい", -15.0])
@@ -1202,6 +1215,80 @@ func mood_reasons(n: int = 3) -> Array:
 		f.append([_mood_ev_why, _mood_ev])
 	f.sort_custom(func(a: Array, b: Array) -> bool: return absf(a[1]) > absf(b[1]))
 	return f.slice(0, n)
+
+
+# ---------------- けんか ----------------
+
+const QUARREL_TEMPER := [0.3, 1.4, 1.2, 0.5, 0.6]   ## 性格ごとの おこりやすさ(のんびり・げんき・くいしんぼう・こわがり・さみしがり)
+const QUARREL_MIN_HP := 35.0     ## けんかで ここより 元気が へったら「まいった」
+const GRUDGE_TIME := 75.0        ## けんかの あと おこっている 秒
+
+
+## おこりやすさ:性格 × きもち(しずむほど おこりっぽい)× きゅうくつ × はらぺこ
+func temper() -> float:
+	var t: float = QUARREL_TEMPER[personality]
+	t *= clampf(1.0 + (55.0 - mood) / 35.0, 0.4, 2.5)
+	if near_n >= MOOD_CROWD:
+		t *= 1.8
+	if lifecycle and food < 0.3:
+		t *= 1.5
+	if drunk > 0.3:
+		t *= 1.6
+	return t
+
+
+## けんかを してもいい 状態(おとなで、水の中で 落ちついて 泳いでいる)
+func can_quarrel() -> bool:
+	return not dead and not baby and not grabbed and state == State.SWIM and submerged > 0.6 and rival == null \
+			and quarrel_cd <= 0.0 and hp > QUARREL_MIN_HP + 15.0 and not brooding
+
+
+func start_quarrel(o: Creature, why: String, dur: float) -> void:
+	rival = o
+	quarrel_t = dur
+	quarrel_why = why
+	idle_kind = ""
+	_action_t = 0.0
+	mood_event(-6.0, "%s と けんかした(%s)" % [o.nickname, why])
+	say(["むっ!", "ぷんぷん!", "なにさ!", "やる気?"][_rng.randi() % 4], 1.2)
+
+
+## how:"win" / "lose" / "draw" / "split"(はなされた)/ "calm"(なだめられた)
+func end_quarrel(how: String) -> void:
+	if rival == null:
+		return
+	var o := rival
+	rival = null
+	quarrel_t = 0.0
+	quarrel_cd = 25.0
+	grudge[o.nickname] = GRUDGE_TIME * (0.6 if personality == Trait.CALM else 1.0)
+	match how:
+		"win":
+			mood_event(4.0 if personality == Trait.LIVELY else 1.0, "%s に けんかで かった" % o.nickname)
+			say("ふんっ", 1.2)
+		"lose":
+			mood_event(-8.0, "%s に けんかで まけた" % o.nickname)
+			say("まいった…", 1.4)
+		"calm":
+			grudge[o.nickname] = float(grudge[o.nickname]) * 0.5
+			say("…わかったよ", 1.2)
+		_:
+			say("ふんだ", 1.2)
+
+
+## おこっている相手と なかなおり
+func make_up(o: Creature) -> void:
+	grudge.erase(o.nickname)
+	mood_event(10.0, "%s と なかなおりした" % o.nickname)
+
+
+## 相手の 触手が 当たった
+func take_slap(from: Creature, dmg: float) -> void:
+	hp = maxf(hp - dmg / toughness, QUARREL_MIN_HP - 5.0)
+	vel += (pos - from.pos).normalized() * 35.0
+	pulse_t = 0.3
+	if emote_t <= 0.0 or _rng.randf() < 0.4:
+		say(["いたっ", "うぅ", "やったな!", "ぽかっ"][_rng.randi() % 4], 0.8)
 
 
 # ---------------- 酔い ----------------
@@ -1375,6 +1462,12 @@ func doom_ratio() -> float:
 
 func _decide(dt: float, gv: Vector2, world: Node) -> void:
 	_danger_t = maxf(_danger_t - dt, 0.0)
+	_avoid_t = maxf(_avoid_t - dt, 0.0)
+	quarrel_cd = maxf(quarrel_cd - dt, 0.0)
+	for k in grudge.keys():
+		grudge[k] = float(grudge[k]) - dt
+		if grudge[k] <= 0.0:
+			grudge.erase(k)
 	# 速い流れに運ばれていると、ときどき声が出る
 	if current.length() > 26.0 and submerged > 0.5 and emote_t <= 0.0 and _rng.randf() < dt * 0.35:
 		say("ながされる〜" if _rng.randf() < 0.6 else "わ〜い", 1.2)
@@ -1492,6 +1585,17 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 			var cool := _cool_dir(world)
 			if cool != Vector2.ZERO:
 				dir = cool * (2.2 if _was_hot else 1.2) + dir * 0.4
+			# けんか:相手のまわりを ぐるぐる しながら 触手が届く所へ
+			if rival != null:
+				var tr := rival.pos - pos
+				var want := whip_reach() * 0.75
+				var side := Vector2(-tr.y, tr.x).normalized() * (1.0 if _rng.randf() < 0.5 else -1.0)
+				dir = (tr.normalized() * (2.0 if tr.length() > want else -0.6) + side * 0.8).normalized()
+				_action_t *= 0.45
+				_seek_pw = 1.0
+			# おこっている相手からは はなれる
+			elif _avoid_t > 0.0:
+				dir = (pos - _avoid).normalized() * 1.5 + dir * 0.5
 			# サメに立ち向かう:触手が届く所まで近づく
 			if _foe_t > 0.0:
 				var tf := _foe - pos
@@ -1608,7 +1712,8 @@ func to_dict() -> Dictionary:
 ## セーブ・ロード用:to_dict(遺伝子・名前・家族)に くわえて いまの ようす(位置・おなか・元気・体温・卵 など)
 const STATE_KEYS := ["pos", "vel", "food", "hp", "temp", "hydration", "submerged", "snow_store", "state", "age",
 	"_breed_t", "brooding", "_brood_t", "_mate_genes", "_mate_name", "_mate_gen", "babies_due",
-	"drunk", "_drunk_peak", "hangover_t", "burning_t", "_faint_t", "env_oxygen", "mood", "_mood_ev", "_mood_ev_why", "_mood_ev_t"]
+	"drunk", "_drunk_peak", "hangover_t", "burning_t", "_faint_t", "env_oxygen", "mood", "_mood_ev", "_mood_ev_why", "_mood_ev_t",
+	"grudge", "quarrel_cd"]
 
 
 func save_state() -> Dictionary:

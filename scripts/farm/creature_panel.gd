@@ -157,6 +157,8 @@ func show_creature(c: Creature, day: int) -> void:
 
 
 func _happy_text(c: Creature) -> String:
+	if c.rival != null:
+		return "けんか中!(%s と・%s)" % [c.rival.nickname, c.quarrel_why]
 	if c.is_happy():
 		return "しあわせ ♪"
 	# 体は だいじょうぶ なのに しあわせでない時は、こころの せい
@@ -208,6 +210,14 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	_pin_line("mood", "きもち %d / 100(%s)  →  このままなら %d へ" % [roundi(c.mood), Creature.MOOD_NAMES[c.mood_level()], roundi(clampf(c.mood_target() + c._mood_ev, 0.0, 100.0))], MOOD_COL)
 	_line("いま 効いていること:" + _mood_why(c, 4), TEXT, 15)
 	_line(MOOD_LIKES[c.personality], DIM, 14)
+	if c.rival != null:
+		_line("けんか中:%s と(%s)" % [c.rival.nickname, c.quarrel_why], Color(1.0, 0.6, 0.5), 15)
+	if not c.grudge.is_empty():
+		var gl := PackedStringArray()
+		for k in c.grudge:
+			gl.append("%s(あと %d秒)" % [k, ceili(float(c.grudge[k]))])
+		_line("まだ おこっている:" + "、".join(gl) + "  そばで 会うと また けんか、時間が たつと なかなおり することも", Color(1.0, 0.75, 0.6), 14)
+	_line("おこりやすさ ×%.1f(性格・きもち・きゅうくつ・はらぺこ で かわる)" % c.temper(), DIM, 14)
 	_line("きもち %d 未満は しょんぼり(しあわせ に なれない・元気の もどり ×0.6)、%d 以上は ごきげん(元気の もどり ×1.25)。恋の早さ ×%.2f  インク ×%.2f" % [
 		roundi(Creature.MOOD_LOW), roundi(Creature.MOOD_HIGH), c.mood_love(), c.mood_ink()], DIM, 14)
 	_section("年齢")
