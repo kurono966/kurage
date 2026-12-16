@@ -397,11 +397,15 @@ func category_choice(ci: int) -> String:
 
 
 ## 分類のボタン:分類名と、えらんでいる物質(色は その物質)
+## 上の帯の ボタンは せまいので、長い名前は みじかく(えらぶ 一覧では もとの 名前)
+const SHORT_LABELS := { "solar": "ソーラー", "feeder": "エサやり", "flow_pump": "水流", "air_pump": "エアポンプ" }
+
+
 func _refresh_category(ci: int) -> void:
 	var b := _cat_buttons[ci]
 	var m: Dictionary = _mat_info[_cat_choice[ci]]
 	var more := " ▾" if _mat_cat.values().count(ci) > 1 else ""
-	b.text = "%s%s\n%s %s%s" % [_cat_labels[ci], more, m["label"], _cost_text(m["cost"]), m.get("unit", "/1")]
+	b.text = "%s%s\n%s %s%s" % [_cat_labels[ci], more, SHORT_LABELS.get(_cat_choice[ci], m["label"]), _cost_text(m["cost"]), m.get("unit", "/1")]
 	var col: Color = m["color"]
 	b.add_theme_stylebox_override("normal", _swatch(col, Color(1, 1, 1, 0.05)))
 	b.add_theme_stylebox_override("hover", _swatch(col, Color(1, 1, 1, 0.12)))
@@ -411,9 +415,16 @@ func _refresh_category(ci: int) -> void:
 	b.add_theme_stylebox_override("pressed", on)
 	b.add_theme_stylebox_override("hover_pressed", on)
 	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	# 分類が 8 つ以上だと ボタンが せまいので 文字も 小さく
+	# 分類が 8 つ以上だと ボタンが せまいので 文字も 小さく。長い名前(水流ポンプ 180 など)は ボタンに 入るまで 小さく
 	var fs := 15 if _cat_count <= 7 else 13
-	b.add_theme_font_size_override("font_size", fs - 1 if (m["label"] as String).length() >= 6 else fs)
+	var fnt: Font = b.get_theme_font("font")
+	var sb: StyleBox = b.get_theme_stylebox("normal")
+	var room: float = maxf(b.custom_minimum_size.x, b.size.x) - sb.get_margin(SIDE_LEFT) - sb.get_margin(SIDE_RIGHT)
+	if fnt != null and room > 0.0:
+		for line in b.text.split("\n"):
+			while fs > 11 and fnt.get_string_size(line, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x > room:
+				fs -= 1
+	b.add_theme_font_size_override("font_size", fs)
 
 
 ## 分類のボタンを押した:その分類の物質を使い、中が2つ以上なら枝を開く(もう一度押すと閉じる)

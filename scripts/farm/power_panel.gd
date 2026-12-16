@@ -25,6 +25,7 @@ var _power_btn: Button
 var _level_btn: Button
 var _target_label: Label
 var _target_row: HBoxContainer
+var _dir_btn: Button
 var _bat_box: Control
 
 
@@ -84,6 +85,9 @@ func _ready() -> void:
 	_level_btn = _button("", func() -> void: heater_action.emit("level"))
 	_level_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	row1.add_child(_level_btn)
+	# 水流ポンプの 向き
+	_dir_btn = _button("", func() -> void: heater_action.emit("dir"))
+	_heat_box.add_child(_dir_btn)
 	var row2 := HBoxContainer.new()
 	row2.add_theme_constant_override("separation", 8)
 	_heat_box.add_child(row2)
@@ -107,10 +111,11 @@ func _mode(kind: String) -> void:
 		set_meta("kind", kind)
 		reset_size.call_deferred()
 	_bat_box.visible = kind == "bat"
-	_heat_box.visible = kind == "heat" or kind == "pump" or kind == "feed"
+	_heat_box.visible = kind == "heat" or kind == "pump" or kind == "feed" or kind == "flow"
 	_target_row.visible = kind == "heat"
+	_dir_btn.visible = kind == "flow"
 	_bar.visible = kind != "gen" and kind != "relay" and kind != "feed"
-	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点", "sun": "ソーラーパネル", "pump": "エアポンプ", "feed": "自動エサやり器" }[kind]
+	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点", "sun": "ソーラーパネル", "pump": "エアポンプ", "feed": "自動エサやり器", "flow": "水流ポンプ" }[kind]
 
 
 ## 発電機:近くの蓄電池の数・その ⚡・発電した回数
@@ -156,10 +161,25 @@ func show_pump(on: bool, level_name: String, state: String, oxygen: float, charg
 			("" if charge >= 1.0 else " つながっている蓄電池に ⚡ が ない。60 セル以内に 蓄電池を 置くか、中継地点で つなごう")
 
 
+## 水流ポンプ:on, 強さの名前, 向きの名前, 状態の文, つながっている蓄電池の ⚡, 使う ⚡/秒, 水の速さ
+func show_flow(on: bool, level_name: String, dir_name: String, state: String, charge: float, use: float, _speed: float) -> void:
+	_mode("flow")
+	_charge.text = "いま:%s" % state
+	_bar.max_value = 1000.0
+	_bar.value = minf(charge, 1000.0)
+	_total.text = "つながっている蓄電池の ⚡ %d    使う電気 ⚡%.1f / 秒(動いている時)" % [roundi(charge), use]
+	_power_btn.text = "● オン" if on else "○ オフ"
+	_level_btn.text = "強さ:%s" % level_name
+	_dir_btn.text = "向き:%s(おすと かわる)" % dir_name
+	_note.text = "水の中に 置くと、えらんだ 向きへ 水を 押し出して 水流を つくる。くらげ・ボール・マリンスノー・泡が 流れに 運ばれ、水温も まざる。" + \
+			"首ふりは 左右へ ゆっくり 向きを かえる。強い流れは くらげが 落ちつかない" + \
+			("" if charge >= 1.0 else "。つながっている蓄電池に ⚡ が ない。60 セル以内に 蓄電池を 置くか、中継地点で つなごう")
+
+
 ## 中継地点:あみの中の 装置の数(n: {gen, bat, heat, relay})と 蓄電池の ⚡ の合計
 func show_relay(n: Dictionary, charge: float) -> void:
 	_mode("relay")
-	_charge.text = "つながり:発電機 %d・ソーラー %d・蓄電池 %d・ヒーター %d・ポンプ %d・中継 %d" % [n["gen"], n.get("sun", 0), n["bat"], n["heat"], n.get("pump", 0), n["relay"]]
+	_charge.text = "つながり:発電機 %d・ソーラー %d・蓄電池 %d・ヒーター %d・ポンプ %d・中継 %d" % [n["gen"], n.get("sun", 0), n["bat"], n["heat"], n.get("pump", 0) + n.get("flow", 0), n["relay"]]
 	_total.text = "あみの中の 蓄電池の ⚡ %d" % roundi(charge)
 	_note.text = "まわり 80 セル以内の 装置や 中継地点と つながる。中継地点を ならべると 遠くの 発電機・蓄電池・ヒーターを 同じ 電気の あみに できる"
 

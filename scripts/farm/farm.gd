@@ -53,7 +53,7 @@ const MATERIALS := [
 	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
 	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 	# 装置は 1 台の値段(セルごとではない)
-	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0], ["feeder", 200.0],
+	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0], ["flow_pump", 180.0], ["feeder", 200.0],
 	# おもちゃも 1 こ の値段
 	["toy_ball", 80.0], ["toy_tunnel", 60.0],
 ]
@@ -68,7 +68,7 @@ const CATEGORIES := [
 	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
 	{ "label": "火", "items": ["fire", "oil"] },
 	# 装置:かみなり発電。発電機(避雷針つき)が かみなりを受けて ⚡ を 蓄電池に ためる。蓄電池をクリックして インクに変える
-	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "air_pump", "relay", "feeder"] },
+	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "air_pump", "flow_pump", "relay", "feeder"] },
 	# おもちゃ:くらげが あそぶ(つかむツールで 動かせる・消すツールで クリックすると しまう)
 	{ "label": "おもちゃ", "items": ["toy_ball", "toy_tunnel"] },
 ]
@@ -1278,6 +1278,12 @@ func _refresh_power_panel() -> void:
 			hud.power_panel.show_pump(_power_bat.get("on", true), plv[0], PowerScript.pump_state_text(_power_bat), eco.oxygen,
 					power.charge_near(_power_bat), plv[1])
 			return
+		"flow":
+			var wlv: Array = PowerScript.FLOW_LEVELS[clampi(int(_power_bat.get("level", 1)), 0, PowerScript.FLOW_LEVELS.size() - 1)]
+			var wdn: String = PowerScript.FLOW_DIRS[clampi(int(_power_bat.get("dir", 0)), 0, PowerScript.FLOW_DIRS.size() - 1)][0]
+			hud.power_panel.show_flow(_power_bat.get("on", true), wlv[0], wdn, PowerScript.flow_state_text(_power_bat),
+					power.charge_near(_power_bat), wlv[1], wlv[2])
+			return
 		"sun":
 			var sb: Array = power.batteries_near(_power_bat)
 			var sc := 0.0
@@ -1313,16 +1319,19 @@ func _on_power_command(amount: float) -> void:
 ## ヒーターの パネルの操作:オン・オフ / 強さ / 設定水温
 func _on_heater_action(action: String) -> void:
 	var d := _power_bat
-	if d.is_empty() or not (d["kind"] in ["heat", "pump", "feed"]):
+	if d.is_empty() or not (d["kind"] in ["heat", "pump", "feed", "flow"]):
 		return
 	match action:
 		"toggle":
 			d["on"] = not d["on"]
 			sfx.play("grab", 1.6 if d["on"] else 1.0, -4.0)
 		"level":
-			var nlv: int = { "pump": PowerScript.PUMP_LEVELS.size(), "feed": PowerScript.FEED_LEVELS.size() }.get(d["kind"], PowerScript.HEAT_LEVELS.size())
+			var nlv: int = { "pump": PowerScript.PUMP_LEVELS.size(), "feed": PowerScript.FEED_LEVELS.size(), "flow": PowerScript.FLOW_LEVELS.size() }.get(d["kind"], PowerScript.HEAT_LEVELS.size())
 			d["level"] = (int(d["level"]) + 1) % nlv
 			sfx.play("grab", 1.2 + 0.2 * d["level"], -6.0)
+		"dir":
+			d["dir"] = (int(d.get("dir", 0)) + 1) % PowerScript.FLOW_DIRS.size()
+			sfx.play("grab", 1.3, -6.0)
 		"up":
 			d["target"] = minf(d["target"] + PowerScript.TARGET_STEP, PowerScript.TARGET_MAX)
 			sfx.play("grab", 1.4, -8.0)
@@ -1350,6 +1359,7 @@ func _update_power(dt: float) -> void:
 	power.update_jellies(dt, creatures.creatures)
 	power.update_solar(dt, creatures.occ, sun_weather())
 	_pump_boost = power.update_pumps(dt, creatures.occ, eco.oxygen)
+	power.update_flows(dt, creatures.occ, current)
 	_update_feeders(dt)
 	_update_highlight(dt)
 	# 動いている ポンプは エアストーンと同じく 上向きの 水流も つくる

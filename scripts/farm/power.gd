@@ -5,6 +5,8 @@ extends RefCounted
 ## - 蓄電池:電気(⚡)を ためておく箱。発電機の まわり LINK_RANGE セル以内(本体の まん中どうし)にある蓄電池だけが 受け取る。クリックすると コマンドで ⚡ を インクに変えられる。
 ## - ヒーター:近く(LINK_RANGE)の蓄電池の ⚡ を使って まわりの水を温める。オン・オフ、強さ(弱・中・強)、設定水温(まわりの水が
 ##   この温度に なったら 休む=電気を使わない)を 装置のパネル(中クリック)で 変えられる。
+## - 水流ポンプ:近くの蓄電池の ⚡ を使って、えらんだ向き(→ ← ↑ ↓・首ふり)へ 水を 押し出し、水流を つくる。
+##   くらげ・ボール・マリンスノー・泡は 流れに 運ばれる。強さ(弱・中・強)と 向きは 装置のパネル(中クリック)で 変えられる。
 ## - 中継地点:細い柱。まわり RELAY_RANGE セルの 装置(ほかの中継地点も)と つながり、電気の あみを 広げる。
 ##   中継地点で つながった 装置どうしは 遠くても 同じあみ:発電機は あみの中の 蓄電池に ためて、ヒーターは あみの中の 蓄電池から 使う。
 ## つながり方:蓄電池と 発電機・ヒーターは LINK_RANGE 以内なら じかに つながる。中継地点は 何とでも RELAY_RANGE 以内なら つながる
@@ -21,6 +23,15 @@ const PUMP_SIZE := Vector2(8, 6)
 ## エアポンプの強さ [名前, 使う ⚡/秒, 水面からの酸素の とけこみを ふやす量(エアストーン 1 つ = 0.5)]
 const PUMP_LEVELS := [["弱", 0.15, 1.0], ["強", 0.4, 2.5]]
 const PUMP_REST := 0.9
+## 水流ポンプ。[名前, 使う ⚡/秒, 押し出す 水の速さ(セル/秒)]
+const FLOW_COST := 180.0
+const FLOW_SIZE := Vector2(10, 6)
+const FLOW_LEVELS := [["弱", 0.2, 16.0], ["中", 0.5, 30.0], ["強", 1.0, 48.0]]
+## 向き [名前, 向き](水そうの中の 字には 矢じるしが ないので ことばで)。首ふりは 左右へ ゆっくり 向きを かえる(FLOW_SWING 秒で ひとまわり)
+const FLOW_DIRS := [["右へ", Vector2(1, 0)], ["左へ", Vector2(-1, 0)], ["上へ", Vector2(0, -1)], ["下へ", Vector2(0, 1)], ["首ふり", Vector2.ZERO]]
+const FLOW_SWING := 16.0
+const FLOW_LEN := 56.0          # 出口から これだけ(セル)先まで 押す
+const FLOW_R := 6.0             # 流れの 太さ(半径)
 ## 自動エサやり器(電気は使わない。1 回ごとに インクを使う)。[名前, 間かく(秒)]
 const FEED_COST := 200.0
 const FEED_SIZE := Vector2(10, 7)
@@ -76,7 +87,7 @@ func reset() -> void:
 
 
 static func is_device(name: String) -> bool:
-	return name == "generator" or name == "battery" or name == "heater" or name == "relay" or name == "solar" or name == "air_pump" or name == "feeder"
+	return name == "generator" or name == "battery" or name == "heater" or name == "relay" or name == "solar" or name == "air_pump" or name == "feeder" or name == "flow_pump"
 
 
 static func cost_of(name: String) -> float:
@@ -87,6 +98,7 @@ static func cost_of(name: String) -> float:
 		"solar": return SUN_COST
 		"air_pump": return PUMP_COST
 		"feeder": return FEED_COST
+		"flow_pump": return FLOW_COST
 	return BAT_COST
 
 
@@ -98,6 +110,7 @@ static func kind_of(name: String) -> String:
 		"solar": return "sun"
 		"air_pump": return "pump"
 		"feeder": return "feed"
+		"flow_pump": return "flow"
 	return "bat"
 
 
@@ -109,6 +122,7 @@ static func size_of(kind: String) -> Vector2:
 		"sun": return SUN_SIZE
 		"pump": return PUMP_SIZE
 		"feed": return FEED_SIZE
+		"flow": return FLOW_SIZE
 	return BAT_SIZE
 
 
@@ -120,6 +134,7 @@ static func label_of(kind: String) -> String:
 		"sun": return "ソーラーパネル"
 		"pump": return "エアポンプ"
 		"feed": return "自動エサやり器"
+		"flow": return "水流ポンプ"
 	return "蓄電池"
 
 
@@ -139,7 +154,7 @@ func place(sim: FallingSandSim, name: String, cell: Vector2) -> Dictionary:
 	var kind := kind_of(name)
 	var s: Vector2 = size_of(kind)
 	var d := { "kind": kind, "pos": (cell + Vector2(0, s.y / 2.0)).floor(), "charge": 0.0, "t": 0.0, "glow": 0.0,
-		"strikes": 0, "on": true, "level": 0 if kind == "pump" else 1, "target": 26.0, "_drop": 3.0, "drops": 0, "state": "off", "water_t": NAN, "_tick": 0.0 }
+		"strikes": 0, "on": true, "level": 0 if kind == "pump" else 1, "target": 26.0, "_drop": 3.0, "drops": 0, "state": "off", "water_t": NAN, "_tick": 0.0, "dir": 0 }
 	var rects: Array[Rect2] = [body_rect(d)]
 	if kind == "gen":
 		rects.append(rod_rect(d))
@@ -311,7 +326,7 @@ func gens_near(bat: Dictionary) -> int:
 
 ## あみの中の 装置の数(種類ごと)
 func net_counts(dev: Dictionary) -> Dictionary:
-	var out := { "gen": 0, "bat": 0, "heat": 0, "relay": 0, "sun": 0, "pump": 0 }
+	var out := { "gen": 0, "bat": 0, "heat": 0, "relay": 0, "sun": 0, "pump": 0, "flow": 0 }
 	for d in network(dev):
 		if d != dev:
 			out[d["kind"]] += 1
@@ -484,19 +499,7 @@ func update_pumps(dt: float, occ: OccMap, oxygen: float) -> float:
 		if d["kind"] != "pump":
 			continue
 		var lv: Array = PUMP_LEVELS[clampi(int(d.get("level", 0)), 0, PUMP_LEVELS.size() - 1)]
-		d["_tick"] = float(d.get("_tick", 0.0)) - dt
-		if d["_tick"] <= 0.0 and occ != null:
-			d["_tick"] = 0.5
-			# 本体の 上と 横の ブロック(4 セルずつ)の どこかに 水が たっぷり あれば 水の中
-			var r := body_rect(d)
-			var a := occ.block_of(r.position)
-			var e := occ.block_of(r.end - Vector2.ONE)
-			var wet := false
-			for by in range(a.y - 3, e.y + 1):
-				for bx in range(a.x - 1, e.x + 2):
-					if OccMap.liquid(occ.raw(Vector2i(bx, by))) >= 8:
-						wet = true
-			d["wet"] = wet
+		_check_wet(d, dt, occ)
 		if not d.get("on", true):
 			d["state"] = "off"
 		elif not d.get("wet", false):
@@ -509,6 +512,79 @@ func update_pumps(dt: float, occ: OccMap, oxygen: float) -> float:
 			d["state"] = "pump"
 			total += float(lv[2])
 	return total
+
+
+## 本体の 上と 横の ブロック(4 セルずつ)の どこかに 水が たっぷり あれば 水の中(0.5 秒ごとに 見なおす)
+static func _check_wet(d: Dictionary, dt: float, occ: OccMap) -> void:
+	d["_tick"] = float(d.get("_tick", 0.0)) - dt
+	if d["_tick"] > 0.0 or occ == null:
+		return
+	d["_tick"] = 0.5
+	var r := body_rect(d)
+	var a := occ.block_of(r.position)
+	var e := occ.block_of(r.end - Vector2.ONE)
+	var wet := false
+	for by in range(a.y - 3, e.y + 2):
+		for bx in range(a.x - 1, e.x + 2):
+			if OccMap.liquid(occ.raw(Vector2i(bx, by))) >= 8:
+				wet = true
+	d["wet"] = wet
+
+
+## 水流ポンプの いまの 向き(首ふりは 時間で かわる。少し 上向きに ふる)
+static func flow_dir(d: Dictionary) -> Vector2:
+	var k := clampi(int(d.get("dir", 0)), 0, FLOW_DIRS.size() - 1)
+	var v: Vector2 = FLOW_DIRS[k][1]
+	if v != Vector2.ZERO:
+		return v
+	var ph := float(d.get("t", 0.0)) / FLOW_SWING * TAU
+	return Vector2(sin(ph), -0.35 * absf(cos(ph))).normalized()
+
+
+## 水流の 出口(本体の まわり、向きの がわ)
+static func flow_outlet(d: Dictionary) -> Vector2:
+	var r := body_rect(d)
+	var dir := flow_dir(d)
+	var h := r.size / 2.0
+	return r.get_center() + Vector2(dir.x * (h.x + 1.5), dir.y * (h.y + 1.5))
+
+
+## 水流ポンプ(毎フレーム)。水の中で オンなら ⚡ を使って 出口から 向きの方へ 水を 押し出す
+func update_flows(dt: float, occ: OccMap, field: CurrentField) -> void:
+	for d in devices:
+		if d["kind"] != "flow":
+			continue
+		var lv: Array = FLOW_LEVELS[clampi(int(d.get("level", 1)), 0, FLOW_LEVELS.size() - 1)]
+		_check_wet(d, dt, occ)
+		if not d.get("on", true):
+			d["state"] = "off"
+		elif not d.get("wet", false):
+			d["state"] = "dry"
+		elif not _draw_charge(d, float(lv[1]) * dt):
+			d["state"] = "nopower"
+		else:
+			d["state"] = "flow"
+			d["spin"] = fmod(float(d.get("spin", 0.0)) + dt * float(lv[2]) * 0.4, TAU)
+			if field == null:
+				continue
+			var dir := flow_dir(d)
+			var o := flow_outlet(d)
+			var sp: float = lv[2]
+			var k := 0.0
+			# 出口に 近いほど 速く、先へ行くほど ひろがって 弱まる
+			while k <= FLOW_LEN:
+				var f := 1.0 - 0.55 * k / FLOW_LEN
+				field.drive_toward(o + dir * k, dir * sp * f, FLOW_R + k * 0.08, minf(dt * 4.0, 1.0))
+				k += 7.0
+
+
+static func flow_state_text(d: Dictionary) -> String:
+	match d.get("state", "off"):
+		"off": return "オフ"
+		"dry": return "水の中に 置こう"
+		"nopower": return "電気がない"
+		"flow": return "水を 押し出している"
+	return "--"
 
 
 static func feed_state_text(d: Dictionary) -> String:
@@ -549,6 +625,45 @@ func convert(bat: Dictionary, amount: float, room: float) -> float:
 		return 0.0
 	bat["charge"] -= use
 	return use * INK_PER_CHARGE
+
+
+## 水流ポンプの 絵(ドット):まん中で まわる 羽根、出口がわの ふち(向きの しるし)。上に 状態
+func _draw_flow(ci: CanvasItem, cell_px: float, d: Dictionary, font: Font) -> void:
+	var r := body_rect(d)
+	var on: bool = d.get("state", "") == "flow"
+	var dot := func(p: Vector2i, col: Color) -> void:
+		ci.draw_rect(Rect2(Vector2(p) * cell_px, Vector2(cell_px, cell_px)), col)
+	var c := Vector2i(floori(r.get_center().x), floori(r.get_center().y))
+	# 羽根:まん中の 3×3 の まわりの 8 マスを 2 本の 羽根が まわる
+	dot.call(c, Color(0.85, 0.9, 0.95))
+	var ring: Array[Vector2i] = [Vector2i(1, 0), Vector2i(1, 1), Vector2i(0, 1), Vector2i(-1, 1), Vector2i(-1, 0), Vector2i(-1, -1), Vector2i(0, -1), Vector2i(1, -1)]
+	var step := int(float(d.get("spin", 0.0)) / TAU * 8.0) % 8
+	for k in 8:
+		var blade := k == step or k == (step + 4) % 8
+		var col := (Color(0.5, 1.3, 1.6) if on else Color(0.6, 0.66, 0.7)) if blade else Color(0.12, 0.2, 0.24)
+		dot.call(c + ring[k], col)
+	# 出口:向きの がわの ふちを 1 列 光らせる(首ふりは いまの 向きに 近い がわ)
+	var dir := flow_dir(d)
+	var x0 := floori(r.position.x)
+	var y0 := floori(r.position.y)
+	var x1 := floori(r.end.x) - 1
+	var y1 := floori(r.end.y) - 1
+	var lit := Color(0.6, 1.5, 1.8) if on else Color(0.4, 0.5, 0.55)
+	if absf(dir.x) >= absf(dir.y):
+		var ex := x1 if dir.x > 0.0 else x0
+		for y in range(y0 + 1, y1):
+			dot.call(Vector2i(ex, y), lit)
+	else:
+		var ey := y1 if dir.y > 0.0 else y0
+		for x in range(x0 + 1, x1):
+			dot.call(Vector2i(x, ey), lit)
+	var lv: Array = FLOW_LEVELS[clampi(int(d.get("level", 1)), 0, FLOW_LEVELS.size() - 1)]
+	var dn: String = FLOW_DIRS[clampi(int(d.get("dir", 0)), 0, FLOW_DIRS.size() - 1)][0]
+	var st: String = d.get("state", "")
+	var txt: String = { "flow": "水流 %s %s" % [dn, lv[0]], "off": "OFF", "dry": "水の外", "nopower": "⚡なし" }.get(st, "")
+	var tc := Color(0.6, 1.3, 1.6) if st == "flow" else Color(1.4, 0.7, 0.6)
+	var w := 150.0
+	ci.draw_string(font, Vector2(r.get_center().x * cell_px - w / 2.0, (r.position.y - 1.5) * cell_px), txt, HORIZONTAL_ALIGNMENT_CENTER, w, 17, tc)
 
 
 ## 絵:蓄電池の目もり・発電機の光・置く前の かげ(ghost_name が装置なら)
@@ -640,6 +755,8 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 			var pcol := Color(0.6, 1.3, 1.6) if pst == "pump" else (Color(0.8, 1.2, 0.9) if pst == "rest" else Color(1.4, 0.7, 0.6))
 			var w4 := 140.0
 			ci.draw_string(font, Vector2(cc.x - w4 / 2.0, px.position.y - cell_px * 1.5), ptxt, HORIZONTAL_ALIGNMENT_CENTER, w4, 17, pcol)
+		elif d["kind"] == "flow":
+			_draw_flow(ci, cell_px, d, font)
 		elif d["kind"] == "sun":
 			# ソーラーパネル:青い ます目。日が 当たると 光が すーっと すべる。上に ⚡/秒
 			var lt: float = float(d.get("rate", 0.0)) / SUN_RATE
