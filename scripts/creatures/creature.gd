@@ -235,6 +235,18 @@ var _hic_t: float = 3.0
 var _was_hot: bool = false
 ## 体に触れている水草の面の数(多いと隠れている)
 var plant_n: int = 0
+# ---- きもち(こころ)----
+## 0..100。体の「元気」とは べつの、こころの 調子。まわり(仲間・隠れ家・おなか・こわい思い・わかれ)で 上下する。
+## 低いと しあわせ になれず、恋も 元気の回復も おそくなる。高いと インクを 少し多くくれる
+var mood: float = MOOD_START
+var near_n: int = 0              ## 近く(MOOD_NEAR セル)にいる 仲間の数(くらげの世界が 1 秒ごとに 数える)
+var _mood_ev: float = 0.0        ## できごとで 動いた ぶん(だんだん 0 へ もどる)
+var _mood_ev_why: String = ""    ## さいごの できごと(きもちの わけ に出す)
+var _mood_ev_t: float = 0.0
+var _mood_say_t: float = 8.0
+var _was_shocked: bool = false
+var _was_burning: bool = false
+var _was_faint: bool = false
 ## 触手ではたく:残り時間(> 0 でアニメ中)、向き、次に はたけるまで、ねらったサメ、この一振りが当たったか
 var whip_t: float = 0.0
 var whip_dir: Vector2 = Vector2.DOWN
@@ -521,6 +533,8 @@ func flee_from(p: Vector2) -> void:
 		if emote_t <= 0.0:
 			say("しーっ… かくれんぼ", 1.4)
 		return
+	if _danger_t <= 0.0:
+		mood_event(-18.0 if personality == Trait.TIMID else -9.0, "サメに おいかけられた")
 	_danger = p
 	_danger_t = 0.8
 
@@ -730,7 +744,9 @@ func is_happy() -> bool:
 	if hangover_t > 0.0 or burning_t > 0.0 or drunk > 0.8:
 		return false
 	# 水温は その子の 平気な はんい(暑さ耐性・寒さ耐性)の中で しあわせ
-	return not dead and state == State.SWIM and food > 0.3 and hp > 60.0 and temp > ph_cold - 1.0 and temp < ph_hot + 1.0 and env_oxygen >= 0.3
+	# 体が だいじょうぶ でも、きもちが しずんでいると しあわせ ではない
+	return not dead and state == State.SWIM and food > 0.3 and hp > 60.0 and temp > ph_cold - 1.0 and temp < ph_hot + 1.0 and env_oxygen >= 0.3 \
+			and mood >= MOOD_LOW
 
 
 func tint() -> int:
@@ -759,7 +775,8 @@ func face() -> String:
 		return "ouch"
 	if drunk >= 0.25:
 		return "drunk"
-	if hydration < 0.4 or hp < 40.0 or food <= 0.05 or hangover_t > 0.0 or (submerged > 0.5 and env_oxygen < 0.3):
+	if hydration < 0.4 or hp < 40.0 or food <= 0.05 or hangover_t > 0.0 or (submerged > 0.5 and env_oxygen < 0.3) \
+			or (mood < MOOD_LOW and idle_kind != "doze"):
 		return "sad"
 	if eaten > 0 or (emote == "もぐもぐ" and emote_t > 0.0):
 		return "happy"
@@ -777,7 +794,8 @@ func face() -> String:
 				return "happy"
 	if _blink_t < 0.12:
 		return "blink"
-	if state == State.SWIM and submerged > 0.8 and fmod(age, 9.0) < 1.2:
+	# ごきげんな子は よく にこにこ する
+	if state == State.SWIM and submerged > 0.8 and fmod(age, 9.0) < (3.5 if mood >= MOOD_HIGH else 1.2):
 		return "happy"
 	return "normal"
 
@@ -803,6 +821,7 @@ func blast(center: Vector2, r: float, power: float) -> void:
 	vel += dir * power * k
 	_hurt(25.0 * k)
 	say("こわい…" if personality == Trait.TIMID else "!!", 1.0)
+	mood_event(-20.0 * k * (1.5 if personality == Trait.TIMID else 1.0), "ばくはつで びっくりした")
 
 
 ## gv: 重力の向き, wind: 外からの力(風・吸い込み)
@@ -821,6 +840,7 @@ func update(dt: float, pr: PackedInt32Array, gv: Vector2, ext: Vector2, world: N
 		_blink_t = _rng.randf_range(2.0, 5.0)
 	_read_probe(pr, dt)
 	_update_condition(dt)
+	_update_mood(dt, world)
 	_update_life(dt)
 	_decide(dt, gv, world)
 	_update_idle(dt, world)
@@ -871,6 +891,14 @@ func _update_idle(dt: float, world: Node) -> void:
 		w["yawn"] += 2.0 * nt
 		w["dance"] *= 1.0 - 0.8 * nt
 		w["wave"] *= 1.0 - 0.6 * nt
+	# きもち:ごきげんだと おどる・手をふる、しょんぼり だと うつむいて きょろきょろ
+	if mood >= MOOD_HIGH:
+		w["dance"] += 2.5
+		w["wave"] *= 1.5
+	elif mood < MOOD_LOW:
+		w["dance"] *= 0.15
+		w["wave"] *= 0.3
+		w["look"] += 2.0
 	match personality:
 		Trait.CALM:
 			w["doze"] += 3.0; w["yawn"] += 2.0
@@ -895,6 +923,9 @@ func _update_idle(dt: float, world: Node) -> void:
 			kind = k
 			break
 	idle_kind = kind
+	# おどる・手をふると 少し 気が はれる
+	if kind == "dance" or kind == "wave":
+		mood_event(3.0, "")
 	idle_len = IDLE_LEN[kind] * (1.0 + 1.5 * nt if kind == "doze" else 1.0)
 	idle_t = idle_len
 	if kind == "wave":
@@ -1010,12 +1041,167 @@ func _update_condition(dt: float) -> void:
 			say("くるしい…", 1.4)
 	# 水の中で落ち着いていると元気が戻る(おなかが空っぽだと戻らない)
 	if submerged > 0.5 and temp < minf(40.0, ph_hot + 2.0) and temp > maxf(0.0, ph_cold - 2.0) and (food > 0.05 or not lifecycle) and hangover_t <= 0.0 and drunk < 0.8 and env_oxygen >= 0.3:
-		hp = minf(hp + 3.0 * dt * (1.2 if personality == Trait.CALM else 1.0) * (0.5 if is_old() else 1.0), 100.0)
+		hp = minf(hp + 3.0 * dt * (1.2 if personality == Trait.CALM else 1.0) * (0.5 if is_old() else 1.0) * mood_heal(), 100.0)
 	if hp <= 0.0 and state != State.FAINT:
 		state = State.FAINT
 		_faint_t = 6.0
 		hp = 0.0
 		say("きゅう…", 2.0)
+
+
+# ---------------- きもち(こころ)----------------
+
+const MOOD_START := 65.0
+const MOOD_LOW := 35.0           ## これより下は しょんぼり(しあわせ に なれない)
+const MOOD_HIGH := 80.0          ## これより上は ごきげん
+const MOOD_BASE := 60.0          ## 何もない時の きもち
+const MOOD_RATE := 0.05          ## 目標へ 近づく速さ(1 秒あたり、差に対して。だいたい 20 秒で 6 割)
+const MOOD_EV_FADE := 0.012      ## できごとの ぶんが うすれる速さ(1 秒あたり。1 分で 半分くらい)
+const MOOD_NEAR := 45.0          ## 「近くの仲間」の きょり(セル)
+const MOOD_CROWD := 7            ## これ以上 近くに いると きゅうくつ
+const MOOD_NAMES := ["しょんぼり", "ふつう", "ごきげん"]
+
+
+## いまの まわりから 決まる きもちの 目標への 影響:[[わけ, 大きさ], ...](大きさ 0 のものは 入れない)
+func mood_factors() -> Array:
+	var out: Array = []
+	var p := personality
+	# 仲間
+	if near_n == 0:
+		var v: float = { Trait.SOCIAL: -30.0, Trait.CALM: -2.0, Trait.TIMID: -10.0 }.get(p, -8.0)
+		out.append(["ひとりぼっち", v])
+	elif near_n >= MOOD_CROWD:
+		out.append(["きゅうくつ(%d匹が すぐ そば)" % near_n, { Trait.TIMID: -18.0, Trait.SOCIAL: -3.0, Trait.CALM: -12.0 }.get(p, -9.0)])
+	else:
+		out.append(["仲間が そばにいる", 14.0 if p == Trait.SOCIAL else 7.0])
+	if p == Trait.SOCIAL and friend != null and not friend.dead and friend.pos.distance_to(pos) < 30.0:
+		out.append(["なかよしの %s と いっしょ" % friend.nickname, 8.0])
+	# 隠れ家(水草の中)
+	if is_hidden():
+		out.append(["水草に かくれて 安心", 15.0 if p == Trait.TIMID else 5.0])
+	elif p == Trait.TIMID and _night > 0.5 and near_n == 0:
+		out.append(["夜の くらやみが こわい", -8.0])
+	# おなか
+	if lifecycle:
+		if food < 0.15:
+			out.append(["はらぺこ", -25.0 if p == Trait.GLUTTON else -14.0])
+		elif food > 0.7:
+			out.append(["おなか いっぱい", 12.0 if p == Trait.GLUTTON else 4.0])
+	# 体
+	if hp < 40.0 and state != State.FAINT:
+		out.append(["体が つらい", -12.0])
+	if submerged > 0.5 and (temp > ph_hot or temp < ph_cold):
+		out.append(["水が あつい" if temp > ph_hot else "水が つめたい", -10.0])
+	if submerged > 0.5 and env_oxygen < 0.3:
+		out.append(["いきぐるしい", -15.0])
+	if submerged < 0.3 and state != State.GRABBED:
+		out.append(["水の外で 不安", -10.0])
+	# 水の流れ:げんきな子は 流れが たのしい、のんびりな子は 落ちつかない
+	var cur := current.length()
+	if submerged > 0.5 and cur > 10.0 and p == Trait.LIVELY:
+		out.append(["流れが たのしい", 10.0])
+	elif submerged > 0.5 and cur > 26.0 and p == Trait.CALM:
+		out.append(["流れが はやくて 落ちつかない", -8.0])
+	# つかまれている
+	if state == State.GRABBED:
+		out.append(["つかまれている", 6.0 if p == Trait.LIVELY else (-20.0 if p == Trait.TIMID else -8.0)])
+	# お酒
+	if hangover_t > 0.0:
+		out.append(["ふつかよい", -15.0])
+	elif drunk > 0.15 and drunk < 0.8:
+		out.append(["ほろよい", 10.0])
+	return out
+
+
+## きもちの 目標(まわりが このままなら だんだん ここへ)
+func mood_target() -> float:
+	var t := MOOD_BASE
+	for f in mood_factors():
+		t += float(f[1])
+	return clampf(t, 0.0, 100.0)
+
+
+## できごと(サメ・ばくはつ・わかれ・赤ちゃん など)で きもちが すぐ動く。why = "" なら わけは 書きかえない
+func mood_event(amount: float, why: String) -> void:
+	if dead:
+		return
+	# のんびりな子は つらい事を 気にしにくい
+	if amount < 0.0 and personality == Trait.CALM:
+		amount *= 0.6
+	_mood_ev = clampf(_mood_ev + amount, -60.0, 40.0)
+	mood = clampf(mood + amount * 0.5, 0.0, 100.0)
+	if why != "":
+		_mood_ev_why = why
+		_mood_ev_t = 20.0
+
+
+var _night: float = 0.0
+
+
+func _update_mood(dt: float, world: Node) -> void:
+	_night = world.night if world != null and "night" in world else 0.0
+	# 体の できごと(はじまった時だけ)
+	var shocked := _shock_t > 0.0
+	if shocked and not _was_shocked:
+		mood_event(-8.0, "ビリビリ しびれた")
+	_was_shocked = shocked
+	var burning := burning_t > 0.0
+	if burning and not _was_burning and elem != 2:
+		mood_event(-12.0, "やけど しそうだった")
+	_was_burning = burning
+	var faint := state == State.FAINT
+	if faint and not _was_faint:
+		mood_event(-15.0, "きぜつ した")
+	_was_faint = faint
+	# 食べると うれしい(くいしんぼうは とても)
+	if eaten > 0:
+		mood_event(minf(eaten * (1.0 if personality == Trait.GLUTTON else 0.5), 4.0), "")
+	if dead or faint or state == State.FROZEN:
+		return
+	# できごとの ぶんは だんだん うすれる
+	_mood_ev = move_toward(_mood_ev, 0.0, absf(_mood_ev) * MOOD_EV_FADE * dt + 0.05 * dt)
+	_mood_ev_t = maxf(_mood_ev_t - dt, 0.0)
+	var target := clampf(mood_target() + _mood_ev, 0.0, 100.0)
+	var rate := MOOD_RATE * (0.8 if personality == Trait.CALM else 1.0)
+	mood = clampf(mood + (target - mood) * minf(rate * dt, 1.0), 0.0, 100.0)
+	# ときどき 気もちを 口に出す
+	_mood_say_t -= dt
+	if _mood_say_t <= 0.0:
+		_mood_say_t = _rng.randf_range(14.0, 26.0)
+		if emote_t <= 0.0 and submerged > 0.5:
+			if mood < MOOD_LOW:
+				say(["しょんぼり…", "はぁ…", "さみしいな…" if near_n == 0 else "なんだか つかれた…"][_rng.randi() % 3], 1.6)
+			elif mood >= MOOD_HIGH and _rng.randf() < 0.6:
+				say(["♪", "ごきげん〜", "るんるん♪"][_rng.randi() % 3], 1.3)
+
+
+## 0 しょんぼり / 1 ふつう / 2 ごきげん
+func mood_level() -> int:
+	return 0 if mood < MOOD_LOW else (2 if mood >= MOOD_HIGH else 1)
+
+
+## 元気の もどる速さの倍率(こころが 体にも ひびく):しょんぼり 0.6 〜 ごきげん 1.25
+func mood_heal() -> float:
+	return 0.6 if mood < MOOD_LOW else (1.25 if mood >= MOOD_HIGH else 1.0)
+
+
+## ときめきの たまる速さの倍率:0.7(きもち 0)〜 1.3(きもち 100)
+func mood_love() -> float:
+	return 0.7 + 0.6 * mood / 100.0
+
+
+## しあわせな子が くれる インクの倍率:0.75 + 0.5 × きもち(きもち 50 で 1、100 で 1.25)
+func mood_ink() -> float:
+	return 0.75 + 0.5 * mood / 100.0
+
+
+## きもちの わけ(大きい順に いくつか)。できごとが 新しければ それも
+func mood_reasons(n: int = 3) -> Array:
+	var f := mood_factors()
+	if _mood_ev_t > 0.0 and _mood_ev_why != "" and absf(_mood_ev) > 2.0:
+		f.append([_mood_ev_why, _mood_ev])
+	f.sort_custom(func(a: Array, b: Array) -> bool: return absf(a[1]) > absf(b[1]))
+	return f.slice(0, n)
 
 
 # ---------------- 酔い ----------------
@@ -1148,7 +1334,7 @@ func _update_life(dt: float) -> void:
 	# 繁殖:雄は元気でおなかいっぱいの状態が続くと水に精子を出す(さみしがりは仲間が近いと早い)
 	if sex == Sex.MALE and not baby and is_happy() and food > 0.6 and submerged > 0.5:
 		var near := personality == Trait.SOCIAL and friend != null and friend.pos.distance_to(pos) < 30.0
-		_breed_t += dt * (1.35 if near else 1.0)
+		_breed_t += dt * (1.35 if near else 1.0) * mood_love()
 		if _breed_t >= SPAWN_TIME * ph_breed:
 			_breed_t = 0.0
 			wants_spawn = true
@@ -1422,7 +1608,7 @@ func to_dict() -> Dictionary:
 ## セーブ・ロード用:to_dict(遺伝子・名前・家族)に くわえて いまの ようす(位置・おなか・元気・体温・卵 など)
 const STATE_KEYS := ["pos", "vel", "food", "hp", "temp", "hydration", "submerged", "snow_store", "state", "age",
 	"_breed_t", "brooding", "_brood_t", "_mate_genes", "_mate_name", "_mate_gen", "babies_due",
-	"drunk", "_drunk_peak", "hangover_t", "burning_t", "_faint_t", "env_oxygen"]
+	"drunk", "_drunk_peak", "hangover_t", "burning_t", "_faint_t", "env_oxygen", "mood", "_mood_ev", "_mood_ev_why", "_mood_ev_t"]
 
 
 func save_state() -> Dictionary:

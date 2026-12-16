@@ -10,7 +10,7 @@ const TEXT := Color(0.92, 0.94, 1.0)
 const DIM := Color(0.66, 0.7, 0.8)
 const ACCENT := Color(1.0, 0.62, 0.85)
 const MAX_H := 600.0
-const SORTS := ["生まれた順", "おなかが空いている順", "元気がない順", "名前順"]
+const SORTS := ["生まれた順", "おなかが空いている順", "元気がない順", "名前順", "きもちが しずんでいる順"]
 ## チェックした項目での並び:「並び」ボタンを押すと メニューで えらぶ。▼ / ▲ で 大きい順・小さい順
 const SHORT_STATES := ["およいでいる", "陸にいる", "にげている", "うまっている", "しびれている", "こおっている", "きぜつ", "つかまれている"]
 
@@ -154,6 +154,8 @@ func refresh(list: Array[Creature], selected: Variant, dt: float, bottom: float 
 				order.sort_custom(func(a: Creature, b: Creature) -> bool: return a.hp < b.hp)
 			3:
 				order.sort_custom(func(a: Creature, b: Creature) -> bool: return a.nickname < b.nickname)
+			4:
+				order.sort_custom(func(a: Creature, b: Creature) -> bool: return a.mood < b.mood)
 	_dir_btn.visible = _sort_key != ""
 	_dir_btn.text = "▼ 大きい順" if _sort_desc else "▲ 小さい順"
 	var happy := 0
@@ -243,7 +245,8 @@ func _fill(r: Dictionary, sel: bool) -> void:
 	(r["state"] as Label).text = st
 	(r["hp"] as ProgressBar).value = c.hp
 	(r["food"] as ProgressBar).value = c.food * 100.0
-	(r["happy"] as Label).text = "♪" if c.is_happy() else ""
+	(r["happy"] as Label).text = "♪" if c.is_happy() else ("…" if c.mood < Creature.MOOD_LOW else "")
+	(r["happy"] as Label).tooltip_text = "きもち %d(%s)" % [roundi(c.mood), Creature.MOOD_NAMES[c.mood_level()]]
 	var btn: PanelContainer = r["btn"]
 	if btn.get_meta("sel", false) != sel:
 		btn.set_meta("sel", sel)

@@ -89,6 +89,15 @@ func is_full() -> bool:
 	return creatures.size() >= FallingSandSim.MAX_CREATURES
 
 
+## インクの もとになる しあわせの量:しあわせな子 1 匹ずつ、きもちで 0.75〜1.25 倍
+func happy_weight() -> float:
+	var t := 0.0
+	for c in creatures:
+		if c.is_happy():
+			t += c.mood_ink()
+	return t
+
+
 func happy_count() -> int:
 	var n := 0
 	for c in creatures:
@@ -164,8 +173,39 @@ func quake(power: float) -> void:
 		c.quake(power)
 
 
+## だれかが いなくなると、家族・なかよし・そばに いた子が かなしむ
+func _grieve(d: Creature) -> void:
+	for o in creatures:
+		if o == d or o.dead:
+			continue
+		var fam := o.nickname == d.father_name or o.nickname == d.mother_name \
+				or o.father_name == d.nickname or o.mother_name == d.nickname
+		if fam:
+			o.mood_event(-30.0, "家族の %s が いなくなった" % d.nickname)
+		elif o.friend == d and o.pos.distance_to(d.pos) < Creature.MOOD_NEAR * 2.0:
+			# さみしがりが よりそっていた 相手(遠くに はなれていたら ただの「いちばん近い子」なので 数えない)
+			o.mood_event(-25.0, "なかよしの %s が いなくなった" % d.nickname)
+		elif o.pos.distance_to(d.pos) < Creature.MOOD_NEAR:
+			o.mood_event(-10.0, "そばの %s が いなくなった" % d.nickname)
+
+
+## 赤ちゃんが うまれると パパ・ママは うれしい
+func _rejoice(baby: Creature) -> void:
+	for o in creatures:
+		if o != baby and (o.nickname == baby.father_name or o.nickname == baby.mother_name):
+			o.mood_event(20.0, "赤ちゃん %s が うまれた" % baby.nickname)
+
+
 ## さみしがりが寄っていく いちばん近い仲間(おとなの異性を少し好む)
 func _update_friends() -> void:
+	# 近くの仲間の数(きもち に使う)
+	var r2 := Creature.MOOD_NEAR * Creature.MOOD_NEAR
+	for c in creatures:
+		var n := 0
+		for o in creatures:
+			if o != c and not o.dead and c.pos.distance_squared_to(o.pos) < r2:
+				n += 1
+		c.near_n = n
 	for c in creatures:
 		if c.personality != Creature.Trait.SOCIAL:
 			c.friend = null
@@ -386,6 +426,7 @@ func _process(delta: float) -> void:
 		var changed := false
 		for c in creatures.duplicate():
 			if c.dead:
+				_grieve(c)
 				remove(c)
 				died.emit(c)
 				changed = true
@@ -410,6 +451,7 @@ func _process(delta: float) -> void:
 							break
 					b.say("ぷかっ", 1.5)
 					c.say("うまれた!" if c.babies_due == 1 else "ふたごだ!", 1.5)
+					_rejoice(b)
 					born.emit(b)
 					changed = true
 		_update_sperm(dt)

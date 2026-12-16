@@ -23,6 +23,7 @@ var _sub: Label
 var _state: Label
 var _hp_bar: ProgressBar
 var _food_bar: ProgressBar
+var _mood_bar: ProgressBar
 var _breed: Label
 var _more_btn: Button
 var _follow_btn: Button
@@ -38,6 +39,7 @@ var _detail_t: float = 0.0
 var _pins: Array[String] = []
 var _pins_label: Label
 const PINS_PATH := "user://panel.cfg"
+const MOOD_COL := Color(1.0, 0.62, 0.85)
 const CARD_BOTTOM := 1020.0
 ## 遺伝子の行のキーと名前(_gene_rows と同じ並び)
 const GENE_KEYS := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing", "power",
@@ -69,6 +71,7 @@ func _ready() -> void:
 	_load_pins()
 	_hp_bar = _add_bar_row(vb, "元気", Color(0.55, 0.95, 0.6))
 	_food_bar = _add_bar_row(vb, "おなか", Color(1.0, 0.8, 0.4))
+	_mood_bar = _add_bar_row(vb, "きもち", MOOD_COL)
 	_breed = _label("", 16, ACCENT)
 	vb.add_child(_breed)
 	var row := HBoxContainer.new()
@@ -141,14 +144,42 @@ func show_creature(c: Creature, day: int) -> void:
 		look += "  ★%s" % c.rare_look()
 	_sub.text += "\n" + look
 	var dl := c.drunk_label()
-	_state.text = "%s%s   %d℃   %s" % [STATE_NAMES[c.state], ("  (%s)" % dl) if dl != "" else "", roundi(c.temp), "しあわせ ♪" if c.is_happy() else "しあわせではない"]
+	_state.text = "%s%s   %d℃   %s" % [STATE_NAMES[c.state], ("  (%s)" % dl) if dl != "" else "", roundi(c.temp), _happy_text(c)]
 	_hp_bar.value = c.hp
 	_food_bar.value = c.food * 100.0
+	_mood_bar.value = c.mood
+	_mood_bar.tooltip_text = "きもち %d(%s)\n%s" % [roundi(c.mood), Creature.MOOD_NAMES[c.mood_level()], _mood_why(c, 2)]
 	_breed.text = _breed_text(c)
 	_show_pins(func(key: String) -> String: return _creature_pin(c, key))
 	detail.visible = _detail_open
 	if _detail_open and _refresh_due():
 		_fill_creature_detail(c, day)
+
+
+func _happy_text(c: Creature) -> String:
+	if c.is_happy():
+		return "しあわせ ♪"
+	# 体は だいじょうぶ なのに しあわせでない時は、こころの せい
+	if c.mood < Creature.MOOD_LOW and c.state == Creature.State.SWIM and c.food > 0.3 and c.hp > 60.0:
+		return "しあわせではない(しょんぼり)"
+	return "しあわせではない"
+
+
+## きもちの わけ(「+ 仲間が そばにいる  − はらぺこ」のように)
+static func _mood_why(c: Creature, n: int = 3) -> String:
+	var parts := PackedStringArray()
+	for f in c.mood_reasons(n):
+		parts.append("%s %s" % ["＋" if float(f[1]) > 0.0 else "−", f[0]])
+	return "  ".join(parts) if not parts.is_empty() else "とくに なし"
+
+
+const MOOD_LIKES := [
+	"のんびり:つらい事を あまり 気にしない。きゅうくつ や はやい流れは にがて",
+	"げんき:水の流れや だっこ(つかまれる)が すき。ひとりは ちょっと さみしい",
+	"くいしんぼう:おなかで きもちが 大きく かわる(いっぱいだと ごきげん、はらぺこで しょんぼり)",
+	"こわがり:水草に かくれると 安心。サメ・だっこ・きゅうくつ・夜の ひとりぼっち が にがて",
+	"さみしがり:仲間や なかよしが そばにいると とても うれしい。ひとりぼっちが いちばん つらい",
+]
 
 
 func _breed_text(c: Creature) -> String:
@@ -173,6 +204,12 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	_pin_line("water", "うるおい %d%%    水の中 %d%%    たくましさ %.2f(ダメージ ×%.2f)" % [roundi(c.hydration * 100.0), roundi(c.submerged * 100.0), c.toughness, 1.0 / c.toughness])
 	if c.state == Creature.State.FAINT:
 		_line("つらさ %d%%(100%% で おほしさまになる)" % roundi(c.doom_ratio() * 100.0), Color(1.0, 0.6, 0.5))
+	_section("こころ")
+	_pin_line("mood", "きもち %d / 100(%s)  →  このままなら %d へ" % [roundi(c.mood), Creature.MOOD_NAMES[c.mood_level()], roundi(clampf(c.mood_target() + c._mood_ev, 0.0, 100.0))], MOOD_COL)
+	_line("いま 効いていること:" + _mood_why(c, 4), TEXT, 15)
+	_line(MOOD_LIKES[c.personality], DIM, 14)
+	_line("きもち %d 未満は しょんぼり(しあわせ に なれない・元気の もどり ×0.6)、%d 以上は ごきげん(元気の もどり ×1.25)。恋の早さ ×%.2f  インク ×%.2f" % [
+		roundi(Creature.MOOD_LOW), roundi(Creature.MOOD_HIGH), c.mood_love(), c.mood_ink()], DIM, 14)
 	_section("年齢")
 	var life_line := "%.1f 日 / 寿命 およそ %.1f 日" % [c.age_days(), c.life_max / 60.0]
 	if c.is_old():
@@ -280,6 +317,8 @@ func _creature_pin(c: Creature, key: String, short: bool = false) -> String:
 	match key:
 		"body":
 			return "体温 %d℃" % roundi(c.temp)
+		"mood":
+			return "きもち %d(%s)" % [roundi(c.mood), Creature.MOOD_NAMES[c.mood_level()]]
 		"water":
 			return "うるおい %d%%  水の中 %d%%  ダメージ ×%.2f" % [roundi(c.hydration * 100.0), roundi(c.submerged * 100.0), 1.0 / c.toughness]
 		"fight":
@@ -364,6 +403,7 @@ static func _pin_sort_name(key: String) -> String:
 		return ""
 	match key:
 		"body": return "体温"
+		"mood": return "きもち"
 		"water": return "うるおい"
 		"fight": return "反撃の強さ"
 		"family": return "世代"
@@ -394,6 +434,7 @@ static func pin_sort_value(c: Creature, key: String) -> float:
 		return 0.0
 	match key:
 		"body": return c.temp
+		"mood": return c.mood
 		"water": return c.hydration
 		"fight": return c.fight_power()
 		"family": return float(c.generation)

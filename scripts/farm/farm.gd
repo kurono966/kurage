@@ -1954,7 +1954,7 @@ func ink_max() -> float:
 
 
 func ink_rate() -> float:
-	return INK_BASE + INK_PER_HAPPY * creatures.happy_count()
+	return INK_BASE + INK_PER_HAPPY * creatures.happy_weight()
 
 
 func _update_ink(dt: float) -> void:
