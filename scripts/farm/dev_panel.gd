@@ -102,10 +102,4 @@ func _label(text: String, size: int, col: Color) -> Label:
 
 
 func _box(bg: Color, radius: int, margin: float, border: Color) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(radius)
-	s.set_content_margin_all(margin)
-	s.border_color = Color(border, 0.6)
-	s.set_border_width_all(1)
-	return s
+	return UiStyle.box(bg, radius, margin, Color(border, 0.6))

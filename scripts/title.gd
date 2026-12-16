@@ -23,6 +23,8 @@ var _wind_timer: float = 0.0
 var _gravity_timer: float = 0.0
 var _fade: ColorRect
 var _title: Label
+var _halo: TextureRect
+var _halo2: TextureRect
 var _menu: VBoxContainer
 var _resetting: bool = false
 var _t: float = 0.0
@@ -30,6 +32,7 @@ var _sfx: Sfx
 
 
 func _ready() -> void:
+	UiStyle.apply(self)
 	_sfx = Sfx.new()
 	add_child(_sfx)
 	rng.randomize()
@@ -93,11 +96,28 @@ func _build_ui() -> void:
 	ui.add_child(vb)
 	_menu = vb
 
-	_title = _label("PIXEL PHYSICS LAB", 112, Color(1.05, 0.62, 0.92))
-	_title.add_theme_constant_override("outline_size", 16)
-	_title.add_theme_color_override("font_outline_color", Color(0.12, 0.03, 0.14, 0.9))
+	# タイトルの うしろで ぼんやり光る
+	_halo = UiStyle.glow(Vector2(1500, 520), Color(0.85, 0.3, 0.8, 0.28))
+	_halo.position = Vector2(210, 150)
+	ui.add_child(_halo)
+	ui.move_child(_halo, 1)
+	_halo2 = UiStyle.glow(Vector2(900, 300), Color(0.3, 0.7, 1.0, 0.18))
+	_halo2.position = Vector2(510, 260)
+	ui.add_child(_halo2)
+	ui.move_child(_halo2, 2)
+
+	_title = _label("PIXEL PHYSICS LAB", 112, Color(1, 1, 1))
+	_title.add_theme_font_override("font", UiStyle.font(800))
+	_title.add_theme_constant_override("outline_size", 18)
+	_title.add_theme_color_override("font_outline_color", Color(0.1, 0.02, 0.14, 0.9))
+	UiStyle.gradient_text(_title, Color(1.0, 0.45, 0.85), Color(0.5, 0.85, 1.0))
 	vb.add_child(_title)
-	var sub := _label("く ら げ ち ゃ ん と ふ し ぎ な 物 理", 26, Color(0.75, 0.85, 1.1))
+	var line_box := CenterContainer.new()
+	var line := UiStyle.shine_line(720, 2)
+	line.custom_minimum_size = Vector2(720, 2)
+	line_box.add_child(line)
+	vb.add_child(line_box)
+	var sub := _label("く ら げ ち ゃ ん と ふ し ぎ な 物 理", 26, Color(0.75, 0.88, 1.1))
 	vb.add_child(sub)
 	var lead := _label("砂・水・火・電気・爆発で、いきものたちに ちょっかいを出して遊ぼう", 22, Color(0.85, 0.85, 0.95, 0.85))
 	vb.add_child(lead)
@@ -154,10 +174,12 @@ func _menu_button(text: String, desc: String, primary: bool, cb: Callable) -> Bu
 	b.custom_minimum_size = Vector2(560, 92 if desc != "" else 60)
 	b.focus_mode = Control.FOCUS_NONE
 	b.add_theme_font_size_override("font_size", 30 if primary else 26)
-	var bg := Color(1.0, 0.55, 0.85, 0.28) if primary else Color(1, 1, 1, 0.07)
-	b.add_theme_stylebox_override("normal", _box(bg))
-	b.add_theme_stylebox_override("hover", _box(Color(bg.r, bg.g, bg.b, bg.a + 0.12)))
-	b.add_theme_stylebox_override("pressed", _box(Color(bg.r, bg.g, bg.b, bg.a + 0.2)))
+	UiStyle.style_button(b, UiStyle.ACCENT, 16, 12)
+	if primary:
+		var n := UiStyle.box(Color(UiStyle.ACCENT, 0.24), 16, 12, Color(UiStyle.ACCENT, 0.6))
+		n.shadow_color = Color(UiStyle.ACCENT, 0.22)
+		n.shadow_size = 12
+		b.add_theme_stylebox_override("normal", n)
 	b.add_theme_color_override("font_color", Color(0.95, 0.95, 1.0))
 	b.add_theme_color_override("font_hover_color", Color.WHITE)
 	b.pressed.connect(func() -> void:
@@ -167,13 +189,7 @@ func _menu_button(text: String, desc: String, primary: bool, cb: Callable) -> Bu
 
 
 func _box(bg: Color) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(14)
-	s.set_content_margin_all(12)
-	s.border_color = Color(1, 1, 1, 0.12)
-	s.set_border_width_all(1)
-	return s
+	return UiStyle.box(bg, 14, 12)
 
 
 func _label(text: String, size: int, col: Color) -> Label:
@@ -205,6 +221,9 @@ func _process(delta: float) -> void:
 	_t += delta
 	if _menu != null:
 		_menu.position.y = 280.0 + sin(_t * 1.3) * 5.0
+	if _halo != null:
+		_halo.modulate.a = 0.8 + 0.2 * sin(_t * 0.9)
+		_halo2.modulate.a = 0.75 + 0.25 * sin(_t * 1.3 + 1.0)
 	if _resetting:
 		return
 	_cycle += delta

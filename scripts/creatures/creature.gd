@@ -23,8 +23,20 @@ const SEX_MARKS := ["♂", "♀"]
 ## 性格の遺伝子の強さ(2つ違う遺伝子を持つと、強いほうの性格が出る。同じ強さなら母から来たほうが出る)
 const TRAIT_DOMINANCE := [3, 2, 2, 0, 1]
 ## 遺伝子:性質ごとに [父から, 母から] の2つ
-const GENE_LOCI := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing",
+const GENE_LOCI := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing", "power",
 		"swim", "appetite", "growth", "lifespan", "fertility", "heat", "cold", "starve"]
+## 力の遺伝子(めずらしい):0 なし / 1 電気 / 2 炎。片方でも持っていれば出る(電気と炎を 1 つずつなら 母から来たほう)
+const POWER_NAMES := ["なし", "電気", "炎"]
+const POWER_SHORT := ["", "でんき", "ほのお"]
+## 電気クラゲ:近くの蓄電池に ⚡ を ためる(1 秒あたり。赤ちゃんは 少し)。届く距離(セル)
+const ELEC_CHARGE := 0.5
+const ELEC_RANGE := 40.0
+## 炎クラゲ:水の中では まわりを ほんのり温める(この温度まで)。水の外では 火を ふく(間の秒)
+const FIRE_WARM_TO := 27.0
+const FIRE_BREATH := 2.2
+## 電気・炎の子の 反撃の強さの おまけ(倍)・おなかの減り(倍)
+const POWER_FIGHT := 1.25
+const POWER_HUNGER := 1.15
 ## 量で表す形質の定義と効き方(genetics.gd。tough もここ)
 const Genetics := preload("res://scripts/creatures/genetics.gd")
 ## テスト用:0 でなければ 乱数を この値から決まった順に作る(同じ結果を くりかえせる)
@@ -159,6 +171,9 @@ var pattern: int = 0             ## 模様 CreatureArt.Pattern
 var tent_len: float = 1.0        ## 触手の長さ(倍)
 var horn: int = 0                ## 0 なし / 1 一本角 / 2 二本角(角があるとサメに食べられにくい)
 var wing: int = 0                ## 0 なし / 1 天使の羽 / 2 こうもりの羽(羽があると水の外で ふわりと落ちる)
+var elem: int = 0               ## 0 なし / 1 電気 / 2 炎(POWER_NAMES)
+var power_t: float = 0.0         ## 炎を ふく・温める までの のこり秒(くらげの世界が使う)
+var spark_t: float = 0.0         ## 電気の 光る のこり秒(⚡を 送った・反撃した 時。絵に使う)
 var look_seed: int = 0           ## 水玉の位置など、遺伝しない その子だけの ちがい
 var born_day: int = 0            # 生まれた日(0 = はじめから いた)
 var children: int = 0            # 子どもの数(父・母どちらとしても)
@@ -301,7 +316,7 @@ func _random_allele(locus: String) -> Variant:
 			return 0 if _rng.randf() < 0.72 else _rng.randi_range(1, 3)
 		"tent":
 			return clampf(_rng.randfn(1.0, 0.18), 0.6, 1.45)
-		"horn", "wing":
+		"horn", "wing", "power":
 			return _rng.randi_range(1, 2) if _rng.randf() < RARE_ALLELE else 0
 		_:
 			return Genetics.random_allele(locus, _rng)
@@ -346,6 +361,11 @@ func express() -> void:
 	tent_len = (float(genes["tent"][0]) + float(genes["tent"][1])) / 2.0
 	horn = _dominant(genes["horn"], [0, 1, 1])
 	wing = _dominant(genes["wing"], [0, 1, 1])
+	elem = _dominant(genes["power"], [0, 1, 1])
+	# 炎の子は 暑さに強く 寒さに弱い
+	if elem == 2:
+		ph_hot += 6.0
+		ph_cold += 2.0
 	set_baby(baby)
 
 
@@ -425,8 +445,8 @@ func _pass_allele(locus: String, allele: Variant) -> Variant:
 			if step > 0.0:
 				step *= clampf((TENT_MAX - a) / 1.5, 0.08, 1.0)
 			return clampf(a + step, TENT_MIN, TENT_MAX)
-		"horn", "wing":
-			# 突然変異で 角・羽が生えたり なくなったりする
+		"horn", "wing", "power":
+			# 突然変異で 角・羽・力が 出たり なくなったりする
 			var r := _rng.randf()
 			var v := 0 if r < 0.5 else (1 if r < 0.75 else 2)
 			if v != int(allele):
@@ -508,7 +528,8 @@ func flee_from(p: Vector2) -> void:
 ## サメへの反撃の強さ:大きさ・たくましさ・触手の長さ・体力(角があると少し強い)。ふつうの くらげ で 1.0 くらい
 func fight_power() -> float:
 	var hpk := clampf(hp / 100.0, 0.3, 1.0)
-	return (1.0 + (body_w() - 15.0) * 0.15) * toughness * (0.6 + 0.4 * tent_len) * hpk * (1.15 if horn > 0 else 1.0)
+	return (1.0 + (body_w() - 15.0) * 0.15) * toughness * (0.6 + 0.4 * tent_len) * hpk * (1.15 if horn > 0 else 1.0) \
+			* (POWER_FIGHT if elem > 0 else 1.0)
 
 
 ## 反撃に必要な強さ(性格で変わる:こわがりは なかなか立ち向かわない、げんき は少し勇ましい)
@@ -598,6 +619,8 @@ func profile() -> String:
 		t += "  つの"
 	if wing > 0:
 		t += "  はね"
+	if elem > 0:
+		t += "  " + POWER_SHORT[elem]
 	if brooding:
 		t += "  たまご"
 	return t
@@ -610,6 +633,8 @@ func rare_look() -> String:
 		parts.append(CreatureArt.HORN_NAMES[horn])
 	if wing > 0:
 		parts.append(CreatureArt.WING_NAMES[wing])
+	if elem > 0:
+		parts.append(POWER_NAMES[elem] + "クラゲ")
 	return "・".join(parts)
 
 
@@ -663,6 +688,8 @@ func _hunger_mult() -> float:
 		Trait.GLUTTON:
 			m *= 1.15
 	m *= ph_hunger
+	if elem > 0:
+		m *= POWER_HUNGER
 	# おなかが少ない時は 空腹耐性が高いほど 減りが おそい
 	if food < 0.3:
 		m /= pow(float(traits.get("starve", 1.0)), Genetics.STARVE_SLOW)
@@ -823,7 +850,9 @@ func _update_idle(dt: float, world: Node) -> void:
 			idle_kind = ""
 			_idle_cd = _rng.randf_range(5.0, 12.0) * (0.6 if personality == Trait.LIVELY else 1.0)
 		return
-	_idle_cd -= dt
+	# 夜は しぐさの間かくが みじかい(すぐ うとうと する)
+	var nt0: float = world.night if world != null and "night" in world else 0.0
+	_idle_cd -= dt * (1.0 + 2.0 * nt0)
 	if _idle_cd > 0.0:
 		return
 	# 近くの仲間(手をふる相手)
@@ -835,6 +864,13 @@ func _update_idle(dt: float, world: Node) -> void:
 				best = o.pos.distance_to(pos)
 				mate = o
 	var w := { "look": 3.0, "stretch": 2.0, "wink": 1.0, "yawn": 1.0, "doze": 1.0, "dance": 1.0, "wave": 3.0 if mate != null else 0.0 }
+	# 夜は ねむい:うとうと・あくびが ふえ、おどりは へる
+	var nt: float = world.night if world != null and "night" in world else 0.0
+	if nt > 0.0:
+		w["doze"] += 8.0 * nt
+		w["yawn"] += 2.0 * nt
+		w["dance"] *= 1.0 - 0.8 * nt
+		w["wave"] *= 1.0 - 0.6 * nt
 	match personality:
 		Trait.CALM:
 			w["doze"] += 3.0; w["yawn"] += 2.0
@@ -859,7 +895,7 @@ func _update_idle(dt: float, world: Node) -> void:
 			kind = k
 			break
 	idle_kind = kind
-	idle_len = IDLE_LEN[kind]
+	idle_len = IDLE_LEN[kind] * (1.0 + 1.5 * nt if kind == "doze" else 1.0)
 	idle_t = idle_len
 	if kind == "wave":
 		idle_side = 1 if mate.pos.x >= pos.x else -1
@@ -932,9 +968,9 @@ func _update_condition(dt: float) -> void:
 		hydration = minf(hydration + dt * 0.5, 1.0)
 	else:
 		hydration = maxf(hydration - dt * 0.025, 0.0)
-	# 熱い・冷たい
-	if temp > 50.0:
-		_hurt((temp - 50.0) * 0.25 * dt)
+	# 熱い・冷たい(炎の子は 熱に強い)
+	if temp > (90.0 if elem == 2 else 50.0):
+		_hurt((temp - (90.0 if elem == 2 else 50.0)) * 0.25 * dt)
 	if state != State.FROZEN and state != State.FAINT and temp < -3.0:
 		state = State.FROZEN
 		say("❄", 1.5)
@@ -944,8 +980,9 @@ func _update_condition(dt: float) -> void:
 			say("ぷはっ", 1.2)
 		else:
 			_hurt(2.5 * dt)
-	# 電気
-	if _charge_n > 0:
+	spark_t = maxf(spark_t - dt, 0.0)
+	# 電気(電気の子は しびれない)
+	if _charge_n > 0 and elem != 1:
 		if _shock_t <= 0.0:
 			say("ビリビリ", 1.0)
 		_shock_t = 0.7
@@ -1027,7 +1064,8 @@ func _update_drunk(dt: float) -> void:
 		pulse_t = 0.5
 	if burning_t > 0.0:
 		burning_t -= dt
-		_hurt(7.0 * dt)
+		if elem != 2:
+			_hurt(7.0 * dt)
 		drunk = maxf(drunk - dt * 0.08, 0.0)   # アルコールが燃えて減る
 		if submerged > 0.85:
 			burning_t = 0.0
@@ -1134,7 +1172,7 @@ func _update_life(dt: float) -> void:
 	# 気絶したまま、つらい状態が続くと死ぬ
 	if state == State.FAINT:
 		var harsh := temp > 50.0 or temp < -3.0 or (hydration <= 0.0 and submerged < 0.3) \
-				or food <= 0.0 or _charge_n > 0 or load >= 6
+				or food <= 0.0 or (_charge_n > 0 and elem != 1) or load >= 6
 		_doom = _doom + dt / toughness if harsh else maxf(_doom - dt * 0.5, 0.0)
 		if _doom >= DOOM_TIME:
 			dead = true
@@ -1176,7 +1214,7 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 	_buried_t = _buried_t + dt if load >= 6 else 0.0
 	if load >= 6:
 		state = State.BURIED
-	elif _hot_n > 0 or temp > (36.0 if personality == Trait.TIMID else 42.0) or _danger_t > 0.0:
+	elif (_hot_n > 0 and elem != 2) or temp > (36.0 if personality == Trait.TIMID else 42.0) + (25.0 if elem == 2 else 0.0) or _danger_t > 0.0:
 		state = State.FLEE
 	elif in_water:
 		state = State.SWIM

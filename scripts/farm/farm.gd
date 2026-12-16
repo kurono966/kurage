@@ -52,7 +52,7 @@ const MATERIALS := [
 	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
 	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 	# 装置は 1 台の値段(セルごとではない)
-	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0],
+	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
@@ -65,7 +65,7 @@ const CATEGORIES := [
 	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
 	{ "label": "火", "items": ["fire", "oil"] },
 	# 装置:かみなり発電。発電機(避雷針つき)が かみなりを受けて ⚡ を 蓄電池に ためる。蓄電池をクリックして インクに変える
-	{ "label": "装置", "items": ["generator", "battery", "heater", "relay"] },
+	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "relay"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
@@ -96,6 +96,14 @@ const INK_PER_HAPPY := 4.0     # しあわせなくらげ1匹につき毎秒
 const DAY_LENGTH := 60.0
 const EVENT_START := 22.0      # 1日のうち、出来事が始まる時刻
 const WARN_TIME := 10.0        # 予報が出てから始まるまで
+## 一日の時間帯 [名前, 表示, はじまり(1日を 1 として)]。1日 60 秒なら 朝 0〜9 秒・昼 〜36 秒・夕方 〜45 秒・夜 〜60 秒。
+## 夜が明けると 次の日の朝になる
+const PHASES := [["morning", "朝", 0.0], ["noon", "昼", 0.15], ["evening", "夕方", 0.6], ["night", "夜", 0.75]]
+const PHASE_ICON := { "morning": "☀", "noon": "☀", "evening": "☀", "night": "☾" }
+const PHASE_COL := { "morning": Color(1.0, 0.8, 0.55), "noon": Color(1.0, 0.95, 0.6), "evening": Color(1.0, 0.6, 0.45), "night": Color(0.7, 0.78, 1.0) }
+## 気温の ずれ:夜は これだけ 下がり、昼は これだけ 上がる(出来事の気温にも足す)
+const NIGHT_CHILL := -3.0
+const NOON_WARM := 2.0
 const FOOD_INTERVAL := 14.0    # 自然に流れてくるエサの間隔(これだけでは足りない)
 
 ## 出来事 [名前, 予報の説明, 色, 何日目から]
@@ -266,6 +274,7 @@ const SPOIT_ALIAS := { "wet_leaf": "leaf" }
 
 
 func _ready() -> void:
+	UiStyle.apply(self)
 	rng.randomize()
 	sfx = Sfx.new()
 	add_child(sfx)
@@ -596,7 +605,7 @@ func _process(delta: float) -> void:
 			if _ink_lock <= 0.0:
 				_ink_lock = 0.0
 				sfx.play("ready")
-	sim.ambient_temp = move_toward(sim.ambient_temp, _ambient_target, 12.0 * delta)
+	sim.ambient_temp = move_toward(sim.ambient_temp, _ambient_target + diurnal_temp(), 12.0 * delta)
 	sim.sun_power = move_toward(sim.sun_power, _sun_target, 0.02 * delta)
 	_update_shake(delta)
 	_update_cursor()
@@ -606,6 +615,7 @@ func _process(delta: float) -> void:
 
 func _update_day(dt: float) -> void:
 	day_t += dt
+	_update_phase()
 	var pop := creatures.creatures.size()
 	max_pop = maxi(max_pop, pop)
 	if pop == 0 and not over:
@@ -645,6 +655,90 @@ func _pick_event() -> String:
 	var id: String = pool[rng.randi_range(0, pool.size() - 1)]
 	_last_event = id
 	return id
+
+
+## 1日の うち いまは どこか(0..1)
+func day_frac() -> float:
+	return clampf(day_t / DAY_LENGTH, 0.0, 1.0)
+
+
+## いまの時間帯の番号(PHASES の 並び)
+func phase_index() -> int:
+	var f := day_frac()
+	var i := 0
+	for k in PHASES.size():
+		if f >= float(PHASES[k][2]):
+			i = k
+	return i
+
+
+func phase_name() -> String:
+	return PHASES[phase_index()][0]
+
+
+## 日の明るさ 0(夜)〜 1(昼)。朝は 少しずつ明るく、夕方は 少しずつ暗く
+func daylight() -> float:
+	var f := day_frac()
+	var m: float = PHASES[1][2]
+	var e: float = PHASES[2][2]
+	var n: float = PHASES[3][2]
+	if f < m:
+		return lerpf(0.15, 1.0, smoothstep(0.0, m, f))
+	if f < e:
+		return 1.0
+	if f < n:
+		return 1.0 - smoothstep(e, n, f)
+	return 0.0
+
+
+## 朝焼け・夕焼けの強さ 0..1
+func dusk_glow() -> float:
+	var f := day_frac()
+	var a := maxf(1.0 - absf(f - 0.06) / 0.08, 0.0)
+	var b := maxf(1.0 - absf(f - 0.66) / 0.09, 0.0)
+	return maxf(a, b)
+
+
+## 時間帯の 気温の ずれ
+func diurnal_temp() -> float:
+	return lerpf(NIGHT_CHILL, NOON_WARM, daylight())
+
+
+## 時間帯の 表示(HUD):「☀ 昼」など
+func phase_text() -> String:
+	var ph := phase_name()
+	return "%s %s" % [PHASE_ICON[ph], PHASES[phase_index()][1]]
+
+
+## 時間帯が かわった時:空・くらげに 知らせる
+var _last_phase: String = ""
+
+
+func _update_phase() -> void:
+	var ph := phase_name()
+	sim.night = 1.0 - daylight()
+	sim.dusk = dusk_glow()
+	creatures.night = 1.0 - daylight()
+	eco.daylight = daylight()
+	if ph == _last_phase:
+		return
+	var first := _last_phase == ""
+	_last_phase = ph
+	if first:
+		return
+	match ph:
+		"evening":
+			hud.toast("夕方になった", PHASE_COL[ph])
+		"night":
+			hud.toast("夜になった  くらげたちは ねむくなる", PHASE_COL[ph])
+			for c in creatures.creatures:
+				if c.state == Creature.State.SWIM and c.submerged > 0.8 and randf() < 0.5:
+					c.say("おやすみ…", 1.5)
+		"morning":
+			# 朝は 新しい日の はじまり(バナーは 日が かわった時に 出る)
+			for c in creatures.creatures:
+				if c.state == Creature.State.SWIM and randf() < 0.3:
+					c.say("おはよ〜", 1.5)
 
 
 ## 日がたつほど長く・強くなる
@@ -1094,6 +1188,14 @@ func _refresh_power_panel() -> void:
 					ch += d["charge"]
 			hud.power_panel.show_relay(n, ch)
 			return
+		"sun":
+			var sb: Array = power.batteries_near(_power_bat)
+			var sc := 0.0
+			for b in sb:
+				sc += b["charge"]
+			hud.power_panel.show_solar(float(_power_bat.get("light", 1.0)), str(_power_bat.get("weather", "晴れ")), float(_power_bat.get("rate", 0.0)),
+					PowerScript.sun_state_text(_power_bat), sb.size(), sc, PowerScript.BAT_CAP * sb.size(), float(_power_bat.get("made", 0.0)))
+			return
 		"gen":
 			var bats: Array = power.batteries_near(_power_bat)
 			hud.power_panel.show_generator(bats.size(), power.charge_near(_power_bat), PowerScript.BAT_CAP * bats.size(), int(_power_bat.get("strikes", 0)))
@@ -1140,8 +1242,22 @@ func _on_heater_action(action: String) -> void:
 
 
 ## こわれた装置を見張り、ヒーターを動かし、パネルを書きかえる
+## ソーラーパネルの 日ざし:[倍率, 天気の名前]。出来事が 起きている間だけ かわる
+func sun_weather() -> Array:
+	var w: Array = [1.0, "晴れ"]
+	if event_active and PowerScript.SUN_WEATHER.has(event_id):
+		w = PowerScript.SUN_WEATHER[event_id]
+	var dl := daylight()
+	if dl <= 0.01:
+		return [0.0, "夜"]
+	var ph: String = PHASES[phase_index()][1]
+	return [float(w[0]) * dl, "%s・%s" % [w[1], ph]]
+
+
 func _update_power(dt: float) -> void:
 	power.update_heaters(dt, sim, current)
+	power.update_jellies(dt, creatures.creatures)
+	power.update_solar(dt, creatures.occ, sun_weather())
 	for d in power.update(dt, creatures.occ):
 		var lost := " ⚡%d が きえた" % roundi(d["charge"]) if d["kind"] == "bat" and d["charge"] >= 1.0 else ""
 		popup(PowerScript.label_of(d["kind"]) + " が こわれた" + lost, PowerScript.body_rect(d).get_center(), Color(1.6, 0.7, 0.5))
@@ -1679,6 +1795,9 @@ func _dev_action(action: String) -> void:
 					c.genes["horn"][0] = rng.randi_range(1, 2)
 				if r >= 0.33:
 					c.genes["wing"][0] = rng.randi_range(1, 2)
+				# 電気か炎の力(半分くらいの子)
+				if rng.randf() < 0.5:
+					c.genes["power"][0] = rng.randi_range(1, 2)
 				c.express()
 				popup("めずらしい! %s" % c.rare_look(), c.pos + Vector2(0, -12), Color(1.6, 1.4, 0.6))
 
@@ -2373,7 +2492,7 @@ func _update_hud() -> void:
 	hud.set_status({ "day": day, "pop": creatures.creatures.size(), "babies": babies, "happy": creatures.happy_count(),
 			"males": males, "females": creatures.creatures.size() - males,
 			"ink": ink, "ink_max": ink_max(), "ink_rate": ink_rate(), "ink_lock": _ink_lock,
-			"event_text": text, "event_warn": warn, "event_progress": clampf(prog, 0.0, 1.0), "wind": wind_text(), "seed": tank_seed, "theme": theme_name })
+			"event_text": "%s   %s" % [phase_text(), text], "event_warn": warn, "event_progress": clampf(prog, 0.0, 1.0), "wind": wind_text(), "seed": tank_seed, "theme": theme_name })
 
 
 ## 空から物がふってくる高さ:世界のいちばん上(画面の外の上から来る)。

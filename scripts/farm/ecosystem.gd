@@ -58,6 +58,8 @@ var grow_rate: float = 0.0       # 植物プランクトンの増加(セル/秒)
 var eaten_rate: float = 0.0      # くらげ・カニが食べた量(セル/秒)
 var excrete_rate: float = 0.0    # くらげが出した マリンスノー(セル/秒)
 var water_temp: float = 20.0
+## 日の明るさ(0 夜 〜 1 昼。牧場が入れる)。植物プランクトンの ふえ方と 光合成の酸素が かわる(夜 0.5 倍 〜 昼 1.3 倍。1日の平均は ほぼ 1 倍)
+var daylight: float = 1.0
 # きろく(グラフ用):{ "snow": [...], "nutrient": [...], "phyto": [...], "zoo": [...], "oxygen": [...] }
 var history: Dictionary = {}
 
@@ -173,7 +175,8 @@ func update(dt: float, sim: FallingSandSim, creatures: Array, air_stones: int, r
 
 func _tick(dt: float, sim: FallingSandSim, creatures: Array, air_stones: int) -> void:
 	var w := float(water)
-	var sun := 3.0 if sim.sun_power > 0.0 else 1.0
+	var light := 0.5 + 0.8 * daylight
+	var sun := (3.0 if sim.sun_power > 0.0 else 1.0) * light
 	# 微生物:マリンスノーが多いほど 活発になる(ゆっくり)。暖かいと少し速く
 	var target := maxf(float(snow) / (snow + SNOW_HALF), MICROBE_MIN)
 	microbes = clampf(microbes + (target - microbes) * MICROBE_RATE * temp_factor() * dt, MICROBE_MIN, 1.0)
@@ -187,7 +190,7 @@ func _tick(dt: float, sim: FallingSandSim, creatures: Array, air_stones: int) ->
 	sim.set_material_value(_ids["marine_snow"], MaterialDB.F_LO, 2, dec)
 	var n := nutrient / (nutrient + N_HALF) if nutrient >= 1.0 else 0.0
 	var crowd := clampf(1.0 - phyto / (PHYTO_CAP_FRAC * w), 0.0, 1.0)
-	sim.set_material_value(_ids["plankton"], MaterialDB.F_LO, 2, GROW_MAX * n * crowd * phyto_temp_factor())
+	sim.set_material_value(_ids["plankton"], MaterialDB.F_LO, 2, GROW_MAX * n * crowd * phyto_temp_factor() * light)
 	sim.set_material_value(_ids["plankton"], MaterialDB.F_LIFE, 0, PHYTO_DEATH)
 	sim.set_material_value(_ids["daphnia"], MaterialDB.F_LIFE, 0, ZOO_DEATH * (1.0 + ZOO_HYPOXIA * hypoxia()))
 	# 水草のそばからも 植物プランクトンが湧く(栄養塩があって 混んでいない時だけ)

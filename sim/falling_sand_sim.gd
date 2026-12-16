@@ -170,6 +170,10 @@ var _sun_buf: RID
 var _sun_sent: float = -1.0
 ## 日ざしの強さ:水面が1ステップに温まる度数(0 = なし。あつい日に 0.05〜0.1 くらい)
 var sun_power: float = 0.0
+## 朝・昼・夕方・夜(描画だけ):夜の暗さ 0..1 と 朝焼け・夕焼け 0..1。牧場が 毎フレーム 入れる
+var night: float = 0.0
+var dusk: float = 0.0
+var _sky_sent := Vector2(-1.0, -1.0)
 ## 生き物ごとに 8 float:中心 xy, 速度 xy, 体温, 横半径, 縦半径, 0
 var creature_info: PackedFloat32Array = PackedFloat32Array()
 var occ_size: Vector2i
@@ -485,9 +489,11 @@ func _rt_frame(params: Dictionary) -> void:
 	elif params["current_clear"]:
 		_rd.buffer_clear(_cur_buf, 0, _current_size() * 8)
 	var sun: float = params["sun"]
-	if sun != _sun_sent:
+	var sky := Vector2(night, dusk)
+	if sun != _sun_sent or absf(sky.x - _sky_sent.x) > 0.002 or absf(sky.y - _sky_sent.y) > 0.002:
 		_sun_sent = sun
-		var sb := PackedFloat32Array([sun, 0.0, 0.0, 0.0]).to_byte_array()
+		_sky_sent = sky
+		var sb := PackedFloat32Array([sun, sky.x, sky.y, 0.0]).to_byte_array()
 		_rd.buffer_update(_sun_buf, 0, sb.size(), sb)
 	_rd.buffer_clear(_stat_buf, 0, MaterialDB.MAX_MATERIALS * 4)
 	# 物質の値の書きかえ(生態系が 確率を変える。set_material_value)

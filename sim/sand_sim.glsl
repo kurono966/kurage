@@ -46,7 +46,8 @@ layout(set = 0, binding = 16, std430) restrict buffer Support { uint s[]; } sup;
 layout(set = 0, binding = 17, std430) restrict readonly buffer Current { vec2 v[]; } curf;
 // 日ざし:power は水面が1ステップに温まる度数(0 なら日ざしなし)。col[x] は列ごとの光の届き方(pass_sun が書く)
 //   bit 0-9:水面(光が最初に液体に入る行)  10-19:光が止まる行(固体・粉)  20-29:最初のガラスの行(1023 = なし)
-layout(set = 0, binding = 18, std430) restrict buffer Sun { float power; float pad0; float pad1; float pad2; uint col[]; } sunb;
+// night:夜の暗さ(0 = 昼 / 1 = 夜)、dusk:朝焼け・夕焼けの強さ(0..1)。どちらも 0 なら いつもの絵(タイトル・ラボ)
+layout(set = 0, binding = 18, std430) restrict buffer Sun { float power; float night; float dusk; float pad2; uint col[]; } sunb;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 size;
@@ -2003,6 +2004,10 @@ void pass_render(ivec2 p) {
 	bg += (hash_static(p, 1u) - 0.5) * 0.006;
 	// 空気中に漂う光(暗闇の中で光源のまわりがぼんやり明るい)
 	vec3 bg_lit = bg + light * 0.12;
+	// 朝・昼・夕方・夜:全体の明るさと色(光る物は そのまま。夜は 光る物が 目立つ)
+	float night = clamp(sunb.night, 0.0, 1.0);
+	float dusk = clamp(sunb.dusk, 0.0, 1.0);
+	vec3 amb = mix(vec3(1.0), vec3(0.34, 0.40, 0.66), night) * mix(vec3(1.0), vec3(1.12, 0.88, 0.74), dusk);
 
 	vec3 col;
 
@@ -2013,6 +2018,19 @@ void pass_render(ivec2 p) {
 		col += sun_glow(p, false);
 		vec4 hz = gas_haze(p);
 		col = mix(col, hz.rgb * (0.85 + light * 0.7), min(hz.a, 0.9));
+		// 空:昼は うっすら青く、朝焼け・夕焼けは 上が むらさき・下が だいだい、夜は 星が またたく
+		float up = 1.0 - uv.y;
+		col *= amb;
+		col += vec3(0.030, 0.055, 0.105) * up * (1.0 - night) * (1.0 - hz.a);
+		col += mix(vec3(0.16, 0.05, 0.15), vec3(0.30, 0.12, 0.03), uv.y) * dusk * 0.55 * (1.0 - hz.a);
+		col += light * 0.07 * night;
+		if (night > 0.01) {
+			float st = hash_static(p, 77u);
+			if (st > 0.9972) {
+				float tw = 0.55 + 0.45 * sin(pc.time * (1.5 + st * 3.0) + st * 900.0);
+				col += vec3(0.75, 0.82, 1.1) * night * tw * up * up * (1.0 - hz.a);
+			}
+		}
 	} else {
 		atomicAdd(stats.counts[m], 1u);
 
@@ -2117,7 +2135,9 @@ void pass_render(ivec2 p) {
 			float crack = hash_static(p, 12u);
 			col *= 1.0 - dm * mix(0.1, 0.8, crack * crack);
 		}
-		col += emit;
+		// 朝・昼・夕方・夜の明るさ(生き物は 少し 明るめに残す)。夜は まわりの光の照り返しを 少し足す
+		vec3 a2 = style == ST_SPRITE ? mix(amb, vec3(1.0), 0.45) : amb;
+		col = col * a2 + light * 0.35 * night + emit;
 	}
 
 	// 自由粒子の残像を足し、次のフレームに向けて減衰させる

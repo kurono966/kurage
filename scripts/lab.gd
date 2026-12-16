@@ -35,6 +35,7 @@ var _mouse_vel: Vector2 = Vector2.ZERO
 
 
 func _ready() -> void:
+	UiStyle.apply(self)
 	var view := get_viewport_rect().size
 	sim = FallingSandSim.new()
 	sim.width = ceili(view.x / CELL_SCALE)

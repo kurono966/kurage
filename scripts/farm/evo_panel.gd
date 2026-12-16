@@ -192,7 +192,7 @@ func _draw() -> void:
 		_text(Vector2(o.x + 22, my + 26), "まだない(子どもが生まれる時に ときどき起きる)", 14, DIM)
 	for k in mini(log.size(), 4):
 		var m: Dictionary = log[k]
-		var lname: String = Genetics.TRAITS[m["locus"]]["name"] if Genetics.TRAITS.has(m["locus"]) else {"horn": "角", "wing": "羽"}.get(m["locus"], m["locus"])
+		var lname: String = Genetics.TRAITS[m["locus"]]["name"] if Genetics.TRAITS.has(m["locus"]) else {"horn": "角", "wing": "羽", "power": "力"}.get(m["locus"], m["locus"])
 		var kind: String = { "小": "少し", "大": "大きく", "反転": "反対がわへ", "見た目": "" }.get(m["kind"], "")
 		var txt: String
 		if m["kind"] == "見た目":
@@ -226,7 +226,4 @@ func _text(p: Vector2, s: String, size: int, col: Color) -> void:
 
 
 func _box(bg: Color, radius: int) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(radius)
-	return s
+	return UiStyle.box(bg, radius, 0.0)

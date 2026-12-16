@@ -247,11 +247,4 @@ func _text(c: Control, p: Vector2, s: String, size: int, col: Color) -> void:
 
 
 func _box(bg: Color, radius: int, margin: float) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(radius)
-	s.content_margin_left = margin
-	s.content_margin_right = margin
-	s.content_margin_top = margin
-	s.content_margin_bottom = margin
-	return s
+	return UiStyle.box(bg, radius, margin)

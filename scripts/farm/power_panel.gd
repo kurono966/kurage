@@ -107,7 +107,7 @@ func _mode(kind: String) -> void:
 	_bat_box.visible = kind == "bat"
 	_heat_box.visible = kind == "heat"
 	_bar.visible = kind != "gen" and kind != "relay"
-	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点" }[kind]
+	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点", "sun": "ソーラーパネル" }[kind]
 
 
 ## 発電機:近くの蓄電池の数・その ⚡・発電した回数
@@ -119,10 +119,21 @@ func show_generator(bats: int, charge: float, cap: float, strikes: int) -> void:
 			("蓄電池を 近くに 置こう" if bats == 0 else "避雷針や発電機が 水にふれていると 電気がもれる")
 
 
+## ソーラーパネル:日ざし(0..1)・天気・いまの ⚡/秒・状態・つながっている蓄電池・ためた ⚡ の合計
+func show_solar(light: float, weather: String, rate: float, state: String, bats: int, charge: float, cap: float, made: float) -> void:
+	_mode("sun")
+	_charge.text = "日当たり %d%%   天気:%s   いま ⚡%.2f / 秒(%s)" % [roundi(light * 100.0), weather, rate, state]
+	_bar.max_value = 1.0
+	_bar.value = light
+	_total.text = "つながっている蓄電池 %d こ  ⚡ %d / %d    これまでに ためた ⚡%d" % [bats, roundi(charge), roundi(cap), roundi(made)]
+	_note.text = ("日なたで 晴れていれば 1 秒に ⚡%.1f を 近く(60 セル以内か 中継地点ごし)の蓄電池に ためる。" % 0.8) + \
+			"上に 屋根や砂が あると 日かげで 止まる(ガラスも さえぎる)。水の中は 深いほど 弱い。大雨・砂あらし・けむりの日は 弱く、あつい日は 1.5 倍"
+
+
 ## 中継地点:あみの中の 装置の数(n: {gen, bat, heat, relay})と 蓄電池の ⚡ の合計
 func show_relay(n: Dictionary, charge: float) -> void:
 	_mode("relay")
-	_charge.text = "つながり:発電機 %d・蓄電池 %d・ヒーター %d・中継 %d" % [n["gen"], n["bat"], n["heat"], n["relay"]]
+	_charge.text = "つながり:発電機 %d・ソーラー %d・蓄電池 %d・ヒーター %d・中継 %d" % [n["gen"], n.get("sun", 0), n["bat"], n["heat"], n["relay"]]
 	_total.text = "あみの中の 蓄電池の ⚡ %d" % roundi(charge)
 	_note.text = "まわり 80 セル以内の 装置や 中継地点と つながる。中継地点を ならべると 遠くの 発電機・蓄電池・ヒーターを 同じ 電気の あみに できる"
 
@@ -168,10 +179,7 @@ func _button(text: String, cb: Callable) -> Button:
 	b.text = text
 	b.focus_mode = Control.FOCUS_NONE
 	b.add_theme_font_size_override("font_size", 17)
-	b.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.08), 6, 8))
-	b.add_theme_stylebox_override("hover", _box(Color(1, 1, 1, 0.16), 6, 8))
-	b.add_theme_stylebox_override("pressed", _box(Color(0.55, 1.0, 0.7, 0.35), 6, 8))
-	b.add_theme_stylebox_override("disabled", _box(Color(1, 1, 1, 0.03), 6, 8))
+	UiStyle.style_button(b, Color(0.55, 1.0, 0.75), 8, 8)
 	b.add_theme_color_override("font_color", TEXT)
 	b.add_theme_color_override("font_hover_color", TEXT)
 	b.add_theme_color_override("font_disabled_color", Color(DIM, 0.5))
@@ -189,11 +197,4 @@ func _label(text: String, size: int, col: Color) -> Label:
 
 
 func _box(bg: Color, radius: int, margin: float) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(radius)
-	s.content_margin_left = margin
-	s.content_margin_right = margin
-	s.content_margin_top = margin
-	s.content_margin_bottom = margin
-	return s
+	return UiStyle.box(bg, radius, margin)

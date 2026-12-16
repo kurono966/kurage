@@ -45,7 +45,7 @@ func build(palette: Array[Dictionary], initial_material: int, brush: float, spee
 	add_child(panel)
 
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", _s(6))
+	vb.add_theme_constant_override("separation", _s(4))
 	panel.add_child(vb)
 
 	vb.add_child(_label("PIXEL PHYSICS LAB", 11, TEXT_DIM))
@@ -132,6 +132,7 @@ func build(palette: Array[Dictionary], initial_material: int, brush: float, spee
 	buttons.add_child(reset_button)
 
 	var hint := _label("左:ツール  右:消去  中:吸引\nホイール:ブラシ  X:その場で爆発\nいきもの:左で置く 右で帰す  つかむ:ドラッグで投げる\nShift+ドラッグ:直線  Ctrl+ドラッグ:矩形\nSpace:停止  .:1コマ  R:リセット\nTab:UI非表示  F3:詳細  Esc:タイトル", 10, Color(TEXT_DIM, 0.7))
+	hint.add_theme_constant_override("line_spacing", -_s(2))
 	vb.add_child(hint)
 
 	_perf_label = _label("", 11, Color(TEXT_DIM, 0.55))
@@ -201,7 +202,8 @@ func _material_button(d: Dictionary, group: ButtonGroup, key: int) -> Button:
 	b.text = d["label"]
 	b.tooltip_text = "%s  [%s]" % [d["label"], str(key % 10)] if key <= 10 else d["label"]
 	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
-	b.custom_minimum_size = Vector2(66, 24) * UI_SCALE
+	# 高さは 文字(游ゴシック)が 入るぎりぎり。パネルが 画面の高さ(1080)に おさまるように
+	b.custom_minimum_size = Vector2(66, 21) * UI_SCALE
 	b.focus_mode = Control.FOCUS_NONE
 	b.add_theme_font_size_override("font_size", _s(12))
 	var c: Color = (d["color_a"] as Color).lerp(d["color_b"], 0.5)
@@ -235,13 +237,7 @@ func _swatch_box(swatch: Color, bg: Color) -> StyleBoxFlat:
 
 
 func _box(bg: Color, radius: int, margin: float) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(_s(radius))
-	s.set_content_margin_all(margin * UI_SCALE)
-	s.border_color = Color(1, 1, 1, 0.06)
-	s.set_border_width_all(1)
-	return s
+	return UiStyle.box(bg, _s(radius), margin * UI_SCALE)
 
 
 func _label(text: String, size: int, color: Color) -> Label:

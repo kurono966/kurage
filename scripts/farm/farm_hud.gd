@@ -88,11 +88,22 @@ func _ready() -> void:
 ## materials: [{name, label, cost, color}]、categories: [{label, items: [物質の名前]}]
 func build(materials: Array, categories: Array) -> void:
 	panel = PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", _box(PANEL_BG, 0, 12))
+	# 上の帯:角なしの すりガラス、下に 光る線
+	var top_box := StyleBoxFlat.new()
+	top_box.bg_color = Color(0.035, 0.05, 0.1, 0.88)
+	top_box.set_content_margin_all(12)
+	top_box.shadow_color = Color(0, 0, 0.02, 0.45)
+	top_box.shadow_size = 14
+	top_box.shadow_offset = Vector2(0, 4)
+	panel.add_theme_stylebox_override("panel", top_box)
 	panel.position = Vector2.ZERO
 	panel.custom_minimum_size = Vector2(1920, 0)
 	add_child(panel)
 	move_child(panel, 0)
+	var top_line := UiStyle.shine_line(1920, 2)
+	add_child(top_line)
+	move_child(top_line, 1)
+	panel.resized.connect(func() -> void: top_line.position = Vector2(0, panel.size.y - 1))
 	var bar := HBoxContainer.new()
 	bar.add_theme_constant_override("separation", 16)
 	panel.add_child(bar)
@@ -235,7 +246,8 @@ func build(materials: Array, categories: Array) -> void:
 	_banner.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_banner.position = Vector2(0, 150)
 	_banner.custom_minimum_size = Vector2(1920, 0)
-	_banner.add_theme_constant_override("outline_size", 12)
+	_banner.add_theme_font_override("font", UiStyle.font(800))
+	_banner.add_theme_constant_override("outline_size", 14)
 	_banner.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.8))
 	_banner.modulate.a = 0.0
 	add_child(_banner)
@@ -249,7 +261,12 @@ func build(materials: Array, categories: Array) -> void:
 	add_child(_banner_sub)
 
 	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜7:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
-	_hint.position = Vector2(24, 1050)
+	# 長いので 折り返す(右下の シード・風の表示に かからない幅)。下の はしに そろえる
+	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_hint.custom_minimum_size = Vector2(1920 - 48 - 420, 0)
+	_hint.add_theme_font_size_override("font_size", 14)
+	_hint.position = Vector2(24, 1030)
+	_hint.resized.connect(func() -> void: _hint.position.y = 1076.0 - _hint.size.y)
 	add_child(_hint)
 	# 風の向きと強さ(右下)
 	_wind_label = _label("", 22, Color(0.8, 0.95, 1.1))
@@ -386,7 +403,12 @@ func _refresh_category(ci: int) -> void:
 	var col: Color = m["color"]
 	b.add_theme_stylebox_override("normal", _swatch(col, Color(1, 1, 1, 0.05)))
 	b.add_theme_stylebox_override("hover", _swatch(col, Color(1, 1, 1, 0.12)))
-	b.add_theme_stylebox_override("pressed", _swatch(col, Color(col, 0.35)))
+	var on := _swatch(col, Color(col, 0.32))
+	on.shadow_color = Color(col, 0.35)
+	on.shadow_size = 8
+	b.add_theme_stylebox_override("pressed", on)
+	b.add_theme_stylebox_override("hover_pressed", on)
+	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	b.add_theme_font_size_override("font_size", 14 if (m["label"] as String).length() >= 6 else 15)
 
 
@@ -443,9 +465,37 @@ func set_breed(text: String, warn: bool) -> void:
 	_breed_label.add_theme_color_override("font_color", Color(1.0, 0.72, 0.45) if warn else TEXT_DIM)
 
 
+## 小さな おしらせ(上の帯の下、まん中に ふわっと出て 消える。朝・夕方・夜 など)
+func toast(text: String, col: Color) -> void:
+	var p := PanelContainer.new()
+	var st := UiStyle.box(Color(0.05, 0.07, 0.13, 0.7), 18, 10, Color(col, 0.55))
+	st.content_margin_left = 22
+	st.content_margin_right = 22
+	st.content_margin_top = 6
+	st.content_margin_bottom = 6
+	p.add_theme_stylebox_override("panel", st)
+	p.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var l := _label(text, 22, col)
+	p.add_child(l)
+	add_child(p)
+	p.modulate.a = 0.0
+	# 大きさが きまってから まん中へ
+	p.reset_size()
+	var place := func() -> void: p.position = Vector2((1920.0 - p.size.x) / 2.0, 104.0)
+	place.call()
+	p.resized.connect(place)
+	var tw := p.create_tween()
+	tw.tween_property(p, "modulate:a", 1.0, 0.35)
+	tw.tween_interval(2.4)
+	tw.tween_property(p, "modulate:a", 0.0, 0.8)
+	tw.tween_callback(p.queue_free)
+
+
 func banner(text: String, sub: String, col: Color, hold: float = 2.5) -> void:
 	_banner.text = text
 	_banner.add_theme_color_override("font_color", col)
+	# ふちどりは 文字の色を ぐっと暗くした色(にじんで光って見える)
+	_banner.add_theme_color_override("font_outline_color", Color(col.r * 0.18, col.g * 0.12, col.b * 0.22, 0.92))
 	_banner_sub.text = sub
 	for l in [_banner, _banner_sub]:
 		var tw := create_tween()
@@ -585,9 +635,7 @@ func _add_seed_controls(vb: VBoxContainer) -> void:
 	b.focus_mode = Control.FOCUS_NONE
 	b.custom_minimum_size = Vector2(0, 48)
 	b.add_theme_font_size_override("font_size", 20)
-	b.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.07), 8, 10))
-	b.add_theme_stylebox_override("hover", _box(Color(1, 0.62, 0.85, 0.25), 8, 10))
-	b.add_theme_stylebox_override("pressed", _box(Color(1, 0.62, 0.85, 0.4), 8, 10))
+	UiStyle.style_button(b, UiStyle.ACCENT, 12, 10)
 	b.pressed.connect(go)
 	row.add_child(b)
 
@@ -617,9 +665,7 @@ func _dialog_button(vb: VBoxContainer, text: String, cb: Callable) -> void:
 	b.focus_mode = Control.FOCUS_NONE
 	b.custom_minimum_size = Vector2(0, 52)
 	b.add_theme_font_size_override("font_size", 22)
-	b.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.07), 8, 10))
-	b.add_theme_stylebox_override("hover", _box(Color(1, 0.62, 0.85, 0.25), 8, 10))
-	b.add_theme_stylebox_override("pressed", _box(Color(1, 0.62, 0.85, 0.4), 8, 10))
+	UiStyle.style_button(b, UiStyle.ACCENT, 12, 10)
 	b.pressed.connect(cb)
 	vb.add_child(b)
 
@@ -638,7 +684,12 @@ func _swatch_button(text: String, col: Color) -> Button:
 	b.add_theme_font_size_override("font_size", 15)
 	b.add_theme_stylebox_override("normal", _swatch(col, Color(1, 1, 1, 0.05)))
 	b.add_theme_stylebox_override("hover", _swatch(col, Color(1, 1, 1, 0.12)))
-	b.add_theme_stylebox_override("pressed", _swatch(col, Color(col, 0.35)))
+	var on := _swatch(col, Color(col, 0.32))
+	on.shadow_color = Color(col, 0.35)
+	on.shadow_size = 8
+	b.add_theme_stylebox_override("pressed", on)
+	b.add_theme_stylebox_override("hover_pressed", on)
+	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	b.add_theme_color_override("font_color", TEXT_DIM)
 	b.add_theme_color_override("font_pressed_color", TEXT)
 	b.add_theme_color_override("font_hover_color", TEXT)
@@ -661,27 +712,23 @@ func _bar(col: Color, size: Vector2) -> ProgressBar:
 	b.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var bg := StyleBoxFlat.new()
 	bg.bg_color = Color(1, 1, 1, 0.08)
-	bg.set_corner_radius_all(4)
+	bg.set_corner_radius_all(6)
+	bg.anti_aliasing = true
 	var fg := StyleBoxFlat.new()
 	fg.bg_color = col
-	fg.set_corner_radius_all(4)
+	fg.set_corner_radius_all(6)
+	fg.anti_aliasing = true
 	b.add_theme_stylebox_override("background", bg)
 	b.add_theme_stylebox_override("fill", fg)
 	return b
 
 
 func _box(bg: Color, radius: int, margin: float) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(radius)
-	s.set_content_margin_all(margin)
-	s.border_color = Color(1, 1, 1, 0.07)
-	s.set_border_width_all(1)
-	return s
+	return UiStyle.box(bg, radius, margin)
 
 
 func _swatch(swatch: Color, bg: Color) -> StyleBoxFlat:
-	var s := _box(bg, 5, 6)
+	var s := _box(bg, 8, 6)
 	s.border_color = swatch
 	s.set_border_width_all(0)
 	s.border_width_left = 6

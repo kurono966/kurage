@@ -27,6 +27,10 @@ var _breed: Label
 var _more_btn: Button
 var _follow_btn: Button
 var _detail_body: VBoxContainer
+## 詳細は 長いので、画面に入りきらない分は スクロールする(生態系の帯の下 〜 下のヒントの上)
+const DETAIL_TOP := 160.0
+const DETAIL_BOTTOM := 1020.0
+var _detail_scroll: ScrollContainer
 var _detail_title: Label
 var _detail_open: bool = false
 var _detail_t: float = 0.0
@@ -36,7 +40,7 @@ var _pins_label: Label
 const PINS_PATH := "user://panel.cfg"
 const CARD_BOTTOM := 1020.0
 ## 遺伝子の行のキーと名前(_gene_rows と同じ並び)
-const GENE_KEYS := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing",
+const GENE_KEYS := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing", "power",
 		"swim", "appetite", "growth", "lifespan", "fertility", "heat", "cold", "starve"]
 const Genetics := preload("res://scripts/creatures/genetics.gd")
 
@@ -82,17 +86,32 @@ func _ready() -> void:
 	detail = PanelContainer.new()
 	detail.add_theme_stylebox_override("panel", _box(BG, 8, 16))
 	detail.custom_minimum_size = Vector2(560, 0)
-	detail.position = Vector2(1920 - 24 - 560, 130)
+	detail.position = Vector2(1920 - 24 - 560, DETAIL_TOP)
 	add_child(detail)
 	var dv := VBoxContainer.new()
 	dv.add_theme_constant_override("separation", 8)
 	detail.add_child(dv)
 	_detail_title = _label("", 24, TEXT)
 	dv.add_child(_detail_title)
+	_detail_scroll = ScrollContainer.new()
+	_detail_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	dv.add_child(_detail_scroll)
 	_detail_body = VBoxContainer.new()
 	_detail_body.add_theme_constant_override("separation", 6)
-	dv.add_child(_detail_body)
+	_detail_body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_detail_scroll.add_child(_detail_body)
+	_detail_body.minimum_size_changed.connect(_fit_detail)
 	hide_panel()
+
+
+## 詳細の高さ:中身に合わせて、画面に入りきらなければ スクロールにする
+func _fit_detail() -> void:
+	var title_h := _detail_title.get_combined_minimum_size().y + 8.0 + 32.0
+	var room := DETAIL_BOTTOM - DETAIL_TOP - title_h
+	var want := _detail_body.get_combined_minimum_size().y
+	_detail_scroll.custom_minimum_size.y = minf(want, room)
+	_detail_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO if want > room else ScrollContainer.SCROLL_MODE_DISABLED
+	detail.reset_size()
 
 
 func hide_panel() -> void:
@@ -176,7 +195,7 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	if not c.mutations.is_empty():
 		var mt := PackedStringArray()
 		for m in c.mutations:
-			var nm: String = Genetics.TRAITS[m["locus"]]["name"] if Genetics.TRAITS.has(m["locus"]) else {"horn": "角", "wing": "羽"}.get(m["locus"], m["locus"])
+			var nm: String = Genetics.TRAITS[m["locus"]]["name"] if Genetics.TRAITS.has(m["locus"]) else {"horn": "角", "wing": "羽", "power": "力"}.get(m["locus"], m["locus"])
 			mt.append("%s %.2f→%.2f" % [nm, m["from"], m["to"]] if m["kind"] != "見た目" else nm)
 		_line("生まれつきの突然変異:" + "、".join(mt), Color(1.0, 0.9, 0.5), 15)
 	_section("遺伝子(父から / 母から → 出ている性質)")
@@ -193,6 +212,10 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	_line("遊泳〜空腹耐性は 1.00 が ふつう。まん中が出るもの・高いほう(食欲・暑さ・寒さ)や 低いほう(寿命)が出やすいものがある。★は 片方の親の遺伝子が そのまま強く出ている", DIM, 14)
 	if c.horn > 0:
 		_line("角:サメに かまれても つついて身を守り、食べられにくい", Color(1.0, 0.9, 0.6), 15)
+	if c.elem == 1:
+		_line("電気クラゲ:近く(%d セル)の蓄電池に ⚡ を ためる(1 秒 %.1f)。しびれない。サメを しびれさせて 身を守り、反撃が強い。おなかが 少し 減りやすい" % [roundi(Creature.ELEC_RANGE), Creature.ELEC_CHARGE], Color(1.2, 1.2, 0.6), 15)
+	elif c.elem == 2:
+		_line("炎クラゲ:水の中では まわりを %d℃ まで ほんのり温め、水の外では 火を ふく(燃えうつるので注意)。熱と火に強いが 寒さに 少し弱い。サメを やけどさせて 身を守り、反撃が強い" % roundi(Creature.FIRE_WARM_TO), Color(1.4, 0.8, 0.5), 15)
 	var fp := c.fight_power()
 	if c.baby:
 		_pin_line("fight", "反撃の強さ %.2f(赤ちゃんは まだ戦えない)" % fp, DIM, 15)
@@ -228,6 +251,7 @@ func _gene_rows(c: Creature) -> Array:
 		["tent", "触手の長さ", "×%.2f" % float(g["tent"][0]), "×%.2f" % float(g["tent"][1]), "×%.2f" % c.tent_len],
 		["horn", "角", CreatureArt.HORN_NAMES[int(g["horn"][0])], CreatureArt.HORN_NAMES[int(g["horn"][1])], CreatureArt.HORN_NAMES[c.horn]],
 		["wing", "羽", CreatureArt.WING_NAMES[int(g["wing"][0])], CreatureArt.WING_NAMES[int(g["wing"][1])], CreatureArt.WING_NAMES[c.wing]],
+		["power", "力(電気・炎)", Creature.POWER_NAMES[int(g["power"][0])], Creature.POWER_NAMES[int(g["power"][1])], Creature.POWER_NAMES[c.elem]],
 	] + _trait_rows(c)
 
 
@@ -335,6 +359,7 @@ static func _pin_sort_name(key: String) -> String:
 			"pattern": return "模様"
 			"tent": return "触手の長さ"
 			"horn": return "角"
+			"power": return "力"
 			"wing": return "羽"
 		return ""
 	match key:
@@ -364,6 +389,7 @@ static func pin_sort_value(c: Creature, key: String) -> float:
 			"pattern": return float(c.pattern)
 			"tent": return c.tent_len
 			"horn": return float(c.horn)
+			"power": return float(c.elem)
 			"wing": return float(c.wing)
 		return 0.0
 	match key:
@@ -642,9 +668,7 @@ func _button(text: String, cb: Callable) -> Button:
 	b.text = text
 	b.focus_mode = Control.FOCUS_NONE
 	b.add_theme_font_size_override("font_size", 17)
-	b.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.08), 6, 8))
-	b.add_theme_stylebox_override("hover", _box(Color(1, 1, 1, 0.16), 6, 8))
-	b.add_theme_stylebox_override("pressed", _box(Color(1.0, 0.62, 0.85, 0.35), 6, 8))
+	UiStyle.style_button(b, UiStyle.ACCENT, 8, 8)
 	b.add_theme_color_override("font_color", TEXT)
 	b.add_theme_color_override("font_hover_color", TEXT)
 	b.add_theme_color_override("font_pressed_color", TEXT)
@@ -662,10 +686,4 @@ func _label(text: String, size: int, col: Color) -> Label:
 
 
 func _box(bg: Color, radius: int, margin: float) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(radius)
-	s.set_content_margin_all(margin)
-	s.border_color = Color(1, 1, 1, 0.1)
-	s.set_border_width_all(1)
-	return s
+	return UiStyle.box(bg, radius, margin)

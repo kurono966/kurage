@@ -15,6 +15,13 @@ const GEN_COST := 500.0
 const BAT_COST := 100.0
 const HEAT_COST := 200.0
 const RELAY_COST := 50.0
+const SUN_COST := 300.0
+const SUN_SIZE := Vector2(16, 3)
+const SUN_RATE := 0.8           # 日なた・晴れの時に ためる ⚡/秒
+const SUN_TICK := 0.5
+## 天気ごとの 日ざし(farm が 出来事の名前で きめる)
+const SUN_WEATHER := { "rain": [0.2, "大雨"], "thunder": [0.25, "かみなり雲"], "sand": [0.35, "砂あらし"],
+	"wildfire": [0.5, "けむり"], "volcano": [0.4, "噴火の灰"], "bomb": [0.5, "くもり"], "heat": [1.5, "強い日ざし"] }
 ## 中継地点が つながる 距離(セル。本体の まん中どうし)
 const RELAY_RANGE := 80.0
 const RELAY_SIZE := Vector2(4, 18)
@@ -43,9 +50,11 @@ const GRACE := 1.0
 ## 本体のブロックの これより少ない割合しか 残っていなければ こわれた
 const BROKEN_FRAC := 0.4
 
-## {kind: "gen"/"bat"/"heat", pos: Vector2(下はしの まん中), charge: float, t: 置いてからの秒数, glow: 光る残り秒,
+## {kind: "gen"/"bat"/"heat"/"relay"/"sun", pos: Vector2(下はしの まん中), charge: float, t: 置いてからの秒数, glow: 光る残り秒,
 ##  発電機:strikes(発電した回数)、ヒーター:on, level(0..2), target(℃), state("off"/"nopower"/"rest"/"heat"), water_t(℃), _tick}
 var devices: Array[Dictionary] = []
+## 電気クラゲから 蓄電池への 線(絵に使う。[くらげの位置, 蓄電池の まん中] の並び。毎フレーム 作りなおす)
+var jelly_links: Array = []
 var _check_t: float = 0.0
 
 
@@ -54,7 +63,7 @@ func reset() -> void:
 
 
 static func is_device(name: String) -> bool:
-	return name == "generator" or name == "battery" or name == "heater" or name == "relay"
+	return name == "generator" or name == "battery" or name == "heater" or name == "relay" or name == "solar"
 
 
 static func cost_of(name: String) -> float:
@@ -62,6 +71,7 @@ static func cost_of(name: String) -> float:
 		"generator": return GEN_COST
 		"heater": return HEAT_COST
 		"relay": return RELAY_COST
+		"solar": return SUN_COST
 	return BAT_COST
 
 
@@ -70,6 +80,7 @@ static func kind_of(name: String) -> String:
 		"generator": return "gen"
 		"heater": return "heat"
 		"relay": return "relay"
+		"solar": return "sun"
 	return "bat"
 
 
@@ -78,6 +89,7 @@ static func size_of(kind: String) -> Vector2:
 		"gen": return GEN_SIZE
 		"heat": return HEAT_SIZE
 		"relay": return RELAY_SIZE
+		"sun": return SUN_SIZE
 	return BAT_SIZE
 
 
@@ -86,6 +98,7 @@ static func label_of(kind: String) -> String:
 		"gen": return "発電機"
 		"heat": return "ヒーター"
 		"relay": return "中継地点"
+		"sun": return "ソーラーパネル"
 	return "蓄電池"
 
 
@@ -274,7 +287,7 @@ func gens_near(bat: Dictionary) -> int:
 
 ## あみの中の 装置の数(種類ごと)
 func net_counts(dev: Dictionary) -> Dictionary:
-	var out := { "gen": 0, "bat": 0, "heat": 0, "relay": 0 }
+	var out := { "gen": 0, "bat": 0, "heat": 0, "relay": 0, "sun": 0 }
 	for d in network(dev):
 		if d != dev:
 			out[d["kind"]] += 1
@@ -306,6 +319,99 @@ func _draw_charge(dev: Dictionary, amount: float) -> bool:
 		if left <= 0.0:
 			break
 	return true
+
+
+## 電気クラゲ:いちばん近い蓄電池(Creature.ELEC_RANGE セル以内)に ⚡ を ためる。元気・おなかが 少ないと 出ない
+func update_jellies(dt: float, jellies: Array) -> float:
+	jelly_links.clear()
+	var total := 0.0
+	for c in jellies:
+		if c.elem != 1 or c.dead or c.hp < 30.0 or c.food < 0.15 or c.state == Creature.State.FAINT:
+			continue
+		var best: Dictionary = {}
+		var bd := Creature.ELEC_RANGE
+		for d in devices:
+			if d["kind"] != "bat":
+				continue
+			var dist: float = body_rect(d).get_center().distance_to(c.pos)
+			if dist <= bd:
+				bd = dist
+				best = d
+		if best.is_empty():
+			continue
+		var add := Creature.ELEC_CHARGE * dt * (0.3 if c.baby else 1.0)
+		var put := minf(add, BAT_CAP - float(best["charge"]))
+		jelly_links.append([c.pos, body_rect(best).get_center(), put > 0.0])
+		if put > 0.0:
+			best["charge"] += put
+			total += put
+	return total
+
+
+## ソーラーパネル(毎フレーム)。上が ひらけているほど・天気が よいほど ⚡ を つながった蓄電池に ためる。
+## weather:[日ざしの倍率, 理由]。返り値:この フレームに ためた ⚡
+func update_solar(dt: float, occ: OccMap, weather: Array) -> float:
+	var total := 0.0
+	for d in devices:
+		if d["kind"] != "sun":
+			continue
+		d["_tick"] = float(d.get("_tick", 0.0)) - dt
+		if d["_tick"] <= 0.0 and occ != null:
+			d["_tick"] = SUN_TICK
+			d["light"] = sky_light(occ, body_rect(d))
+		var light: float = d.get("light", 1.0)
+		var rate := SUN_RATE * light * float(weather[0])
+		d["rate"] = rate
+		d["weather"] = weather[1]
+		var bats: Array = batteries_near(d)
+		if rate <= 0.0 or bats.is_empty():
+			d["state"] = "dark" if rate <= 0.0 else "nobat"
+			continue
+		# 空きの多い蓄電池から ためる
+		bats.sort_custom(func(x: Dictionary, y: Dictionary) -> bool: return x["charge"] < y["charge"])
+		var b: Dictionary = bats[0]
+		var put := minf(rate * dt, BAT_CAP - float(b["charge"]))
+		if put <= 0.0:
+			d["state"] = "full"
+			continue
+		b["charge"] += put
+		d["made"] = float(d.get("made", 0.0)) + put
+		d["state"] = "sun"
+		total += put
+	return total
+
+
+## 本体の 上の 空が どれだけ ひらけているか(0..1)。4 セルごとの 列を 見上げて、固体(こわれない壁も)・粉が つまった ブロックが あれば その列は 日かげ。
+## 水の 中は 深いほど 暗い(4 セルごとに 2.5% へる。水そうの底で 2 割くらい)
+static func sky_light(occ: OccMap, r: Rect2) -> float:
+	var a := occ.block_of(r.position)
+	var b := occ.block_of(r.end - Vector2.ONE)
+	var sum := 0.0
+	var n := 0
+	for bx in range(a.x, b.x + 1):
+		n += 1
+		var l := 1.0
+		for by in range(a.y - 1, -1, -1):
+			var v := occ.raw(Vector2i(bx, by))
+			if OccMap.solid(v) + OccMap.hard(v) + OccMap.powder(v) >= 5:
+				l = 0.0
+				break
+			if OccMap.liquid(v) >= 8:
+				l *= 0.975
+		# 本体の ブロック にも 水が あれば 少し 暗い
+		if OccMap.liquid(occ.raw(Vector2i(bx, a.y))) >= 8:
+			l *= 0.8
+		sum += l
+	return sum / float(maxi(n, 1))
+
+
+static func sun_state_text(d: Dictionary) -> String:
+	match d.get("state", ""):
+		"sun": return "発電中"
+		"full": return "蓄電池が いっぱい"
+		"nobat": return "蓄電池に つながっていない"
+		"dark": return "日かげ"
+	return "--"
 
 
 ## ヒーターを動かす(毎フレーム)。まわりの水温を見て、設定水温より低ければ ⚡ を使って 温める
@@ -370,6 +476,22 @@ func convert(bat: Dictionary, amount: float, room: float) -> float:
 ## 絵:蓄電池の目もり・発電機の光・置く前の かげ(ghost_name が装置なら)
 func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector2, can_afford: bool) -> void:
 	var font := ThemeDB.fallback_font
+	# 電気クラゲから 蓄電池へ:ちらちら 光る 細い いなずま
+	var tick := int(Time.get_ticks_msec() / 120)
+	for l in jelly_links:
+		var a: Vector2 = l[0]
+		var b: Vector2 = l[1]
+		if not l[2]:
+			continue
+		var pts := PackedVector2Array([a * cell_px])
+		var rs := RandomNumberGenerator.new()
+		rs.seed = tick + int(a.x) * 31
+		var n := 6
+		for k in range(1, n):
+			var q := a.lerp(b, float(k) / n) + Vector2(rs.randf_range(-1.5, 1.5), rs.randf_range(-1.5, 1.5))
+			pts.append(q * cell_px)
+		pts.append(b * cell_px)
+		ci.draw_polyline(pts, Color(1.4, 1.4, 0.6, 0.35 + 0.3 * rs.randf()), cell_px * 0.3)
 	# じかに つながっている 装置どうしを 細い線で つなぐ(中継地点の線は 少し青い)
 	for i in devices.size():
 		for j in range(i + 1, devices.size()):
@@ -400,7 +522,7 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 		elif d["kind"] == "relay":
 			# 中継地点:てっぺんの ランプ。あみに 発電機か蓄電池が あれば 緑、なければ 灰色。電気が通ると 明るく光る
 			var c := network(d)
-			var live := c.any(func(x: Dictionary) -> bool: return x["kind"] == "gen" or x["kind"] == "bat")
+			var live := c.any(func(x: Dictionary) -> bool: return x["kind"] == "gen" or x["kind"] == "bat" or x["kind"] == "sun")
 			var top := Vector2(px.get_center().x, px.position.y)
 			var gl2: float = d["glow"]
 			var lamp := Color(0.5 + gl2, 1.4 + gl2, 1.0 + gl2) if live else Color(0.45, 0.48, 0.5)
@@ -409,6 +531,26 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 			ci.draw_circle(top, cell_px * 1.6, lamp)
 			# 横の 腕
 			ci.draw_line(top + Vector2(-cell_px * 3.0, cell_px * 3.0), top + Vector2(cell_px * 3.0, cell_px * 3.0), Color(0.75, 0.78, 0.82), cell_px * 0.8)
+		elif d["kind"] == "sun":
+			# ソーラーパネル:青い ます目。日が 当たると 光が すーっと すべる。上に ⚡/秒
+			var lt: float = float(d.get("rate", 0.0)) / SUN_RATE
+			var cols := 4
+			var cw := (px.size.x - cell_px) / cols
+			for k in cols:
+				var cell := Rect2(px.position.x + cell_px * 0.5 + cw * k + cell_px * 0.25, px.position.y + cell_px * 0.5, cw - cell_px * 0.5, px.size.y - cell_px)
+				ci.draw_rect(cell, Color(0.25 + 0.25 * minf(lt, 1.0), 0.45 + 0.35 * minf(lt, 1.0), 1.0 + 0.4 * minf(lt, 1.0), 0.9))
+			if lt > 0.05:
+				var sweep := fmod(Time.get_ticks_msec() / 1600.0 + px.position.x * 0.003, 1.0)
+				var sx := px.position.x + px.size.x * sweep
+				ci.draw_line(Vector2(sx, px.position.y), Vector2(sx - cell_px * 2.0, px.end.y), Color(1.6, 1.6, 1.4, 0.6 * minf(lt, 1.0)), cell_px * 0.8)
+			# 足
+			ci.draw_line(Vector2(px.position.x + cell_px * 2.0, px.end.y), Vector2(px.position.x + cell_px * 2.0, px.end.y + cell_px), Color(0.7, 0.72, 0.78), cell_px * 0.6)
+			ci.draw_line(Vector2(px.end.x - cell_px * 2.0, px.end.y), Vector2(px.end.x - cell_px * 2.0, px.end.y + cell_px), Color(0.7, 0.72, 0.78), cell_px * 0.6)
+			var st: String = d.get("state", "")
+			var stxt := "☀ ⚡%.1f/秒" % float(d.get("rate", 0.0)) if st == "sun" else ("☀ 日かげ" if st == "dark" else ("☀ 蓄電池なし" if st == "nobat" else "☀ 満タン"))
+			var sc := Color(1.6, 1.4, 0.5) if st == "sun" else Color(0.75, 0.75, 0.85)
+			var w3 := 180.0
+			ci.draw_string(font, Vector2(px.get_center().x - w3 / 2.0, px.position.y - cell_px * 1.5), stxt, HORIZONTAL_ALIGNMENT_CENTER, w3, 17, sc)
 		elif d["kind"] == "heat":
 			# ヒーター:温めている時は 赤く光る しま。上に 状態と 水温
 			var on: bool = d["state"] == "heat"
@@ -460,7 +602,7 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 			ci.draw_arc(cc * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.45), cell_px * 0.4)
 		else:
 			for g in devices:
-				if g["kind"] == "gen" or g["kind"] == "heat":
+				if g["kind"] == "gen" or g["kind"] == "heat" or g["kind"] == "sun":
 					ci.draw_arc(body_rect(g).get_center() * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.3), cell_px * 0.3)
 		for g in devices:
 			if linked(d, g):

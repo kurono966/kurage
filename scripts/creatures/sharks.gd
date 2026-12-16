@@ -363,7 +363,19 @@ func _update(s: Dictionary, dt: float, slot: int) -> void:
 				s["chase_t"] = 0.0
 				# 角のある くらげ は つついて身を守るので、食べられにくい
 				# 触手で立ち向かう くらげ も、かみつかれる前に押し返すので食べられにくい
-				if _rng.randf() < BITE_CHANCE * (0.35 if target.horn > 0 else 1.0) * (0.5 if target.fights() else 1.0):
+				if target.elem > 0 and _rng.randf() < 0.7 and not target.baby:
+					# 電気クラゲは しびれさせ、炎クラゲは やけどさせて 身を守る
+					s["stun_t"] = STUN_TIME * (1.5 if target.elem == 1 else 1.0)
+					s["full_t"] = 3.0
+					s["hp"] = float(s["hp"]) - (8.0 if target.elem == 2 else 4.0)
+					_say(s, "しびれた〜!" if target.elem == 1 else "あっちっち!")
+					if target.elem == 1:
+						target.spark_t = 0.8
+					target.flee_from(pos)
+					target.vel += (target.pos - pos).normalized() * 50.0
+					if float(s["hp"]) <= 0.0:
+						_kill(s, "サメを やっつけた!(%s)" % ("しびれた" if target.elem == 1 else "あちち"))
+				elif _rng.randf() < BITE_CHANCE * (0.35 if target.horn > 0 else 1.0) * (0.5 if target.fights() else 1.0):
 					_eat(s, target)
 				else:
 					# はずれ:くらげは びっくりして逃げ、サメは少し休む
@@ -432,9 +444,11 @@ func _whipped(s: Dictionary, c: Creature) -> void:
 	var away: Vector2 = (s["pos"] - c.pos).normalized()
 	s["hp"] = float(s["hp"]) - dmg
 	s["vel"] = s["vel"] + away * (35.0 + 25.0 * power)
-	s["stun_t"] = STUN_TIME
+	s["stun_t"] = STUN_TIME * (2.0 if c.elem == 1 else 1.0)
 	s["hurt_t"] = 0.3
 	s["full_t"] = maxf(s["full_t"], 1.0)
+	if c.elem == 1:
+		c.spark_t = 0.8
 	s["chase_t"] = 0.0
 	s["grudge"] = c
 	s["grudge_t"] = GRUDGE_TIME
@@ -445,7 +459,10 @@ func _whipped(s: Dictionary, c: Creature) -> void:
 		_kill(s, "")
 		_say(s, "もう こりごり〜!")
 	else:
-		_say(s, ["いてっ!", "ぎゃっ", "しびれる〜", "いたた…"][_rng.randi_range(0, 3)])
+		match c.elem:
+			1: _say(s, ["しびびびっ!", "ビリビリする〜!"][_rng.randi_range(0, 1)])
+			2: _say(s, ["あちちっ!", "こげる〜!"][_rng.randi_range(0, 1)])
+			_: _say(s, ["いてっ!", "ぎゃっ", "しびれる〜", "いたた…"][_rng.randi_range(0, 3)])
 	whipped.emit(s, c, hit, dmg, routed)
 
 

@@ -82,6 +82,7 @@ var _ink_warn: float = 0.0
 
 
 func _ready() -> void:
+	UiStyle.apply(self)
 	sim = SimView.create(self, display)
 	move_child(sim, 0)
 	sim.occupancy_enabled = true

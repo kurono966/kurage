@@ -12,6 +12,8 @@ const SPERM_R1 := 34.0
 
 const DOWN_BY_GRAVITY: Array[Vector2] = [Vector2(0, 1), Vector2(0, -1), Vector2(1, 0), Vector2(-1, 0)]
 
+## 夜の深さ(0 昼 〜 1 夜。牧場が入れる)。夜は くらげが うとうとしやすい
+var night: float = 0.0
 var sim: FallingSandSim
 var cell_scale: float = 4.0
 var creatures: Array[Creature] = []
@@ -376,6 +378,8 @@ func _process(delta: float) -> void:
 				if c.submerged > 0.3 and not c.grabbed:
 					current_field.drive_toward(c.pos, c.vel, c.half_size.x, WAKE_RATE * dt * c.submerged)
 			_alcohol_fx(c, dt, gv)
+			if c.elem == 2 and not c.dead:
+				_fire_fx(c, dt)
 			c.pos = c.pos.clamp(c.half_size + Vector2(1, 1), Vector2(w, h) - c.half_size - Vector2(1, 1))
 		# probe は番号順なので、並びが変わる処理(死ぬ・産む)は全員を動かした後にまとめて行う。
 		# 並びが変わったフレームの probe は捨てる(別の いきもの の様子が届いてしまうため)
@@ -442,6 +446,39 @@ func _process(delta: float) -> void:
 	queue_redraw()
 
 
+## 電気クラゲの まわりに ぱちぱち 光る 小さな いなずま、炎クラゲの 頭に ゆらめく 火の粉
+func _draw_elem() -> void:
+	var s := cell_scale
+	var tick := int(Time.get_ticks_msec() / 90)
+	for i in creatures.size():
+		var c := creatures[i]
+		if c.elem == 0 or c.dead:
+			continue
+		var rs := RandomNumberGenerator.new()
+		rs.seed = tick * 131 + i * 7919
+		var hs := c.half_size
+		if c.elem == 1:
+			var n := 3 if c.spark_t > 0.0 else 1
+			for k in n:
+				if c.spark_t <= 0.0 and rs.randf() < 0.45:
+					continue
+				var ang := rs.randf() * TAU
+				var p := c.pos + Vector2(cos(ang) * (hs.x + 1.0), sin(ang) * (hs.y + 1.0))
+				var pts := PackedVector2Array([p * s])
+				var q := p
+				for j in 3:
+					q += Vector2(cos(ang), sin(ang)) * rs.randf_range(1.0, 2.2) + Vector2(rs.randf_range(-1.2, 1.2), rs.randf_range(-1.2, 1.2))
+					pts.append(q * s)
+				var col := Color(1.6, 1.5, 0.5, 0.95) if c.spark_t > 0.0 else Color(0.9, 1.2, 1.8, 0.75)
+				draw_polyline(pts, col, s * 0.45)
+		else:
+			var top := c.pos - Vector2(0, hs.y)
+			for k in 3:
+				var off := Vector2(rs.randf_range(-hs.x * 0.6, hs.x * 0.6), -rs.randf_range(0.5, 3.0))
+				var col := Color(1.8, 0.8 + rs.randf() * 0.5, 0.2, 0.55 if c.submerged > 0.5 else 0.9)
+				draw_rect(Rect2((top + off).floor() * s, Vector2(s, s)), col)
+
+
 # ---------------- ふきだし ----------------
 
 ## 四すみの かぎ形の枠(セルの大きさのドットで)
@@ -462,6 +499,7 @@ static func draw_corners(ci: CanvasItem, s: float, r: Rect2, col: Color) -> void
 
 func _draw() -> void:
 	var font := ThemeDB.fallback_font
+	_draw_elem()
 	# 精子の雲(画面では「ハート」):小さなドットのハートが きらきら ゆらゆら広がる
 	for sp in _sperm:
 		var life: float = sp["t"] / SPERM_LIFE
@@ -572,6 +610,27 @@ func probe_for(slot: int) -> PackedInt32Array:
 
 ## よっぱらいの「ひっく」はアルコールの息(蒸気)を吐き、燃えている子の頭には青い炎が上がる。
 ## どちらも空いている所にだけ置かれるので、水の中では何も起きない
+## 炎クラゲ:水の中では まわりの水を ほんのり温め(FIRE_WARM_TO ℃ まで)、水の外では ときどき 火を ふく
+func _fire_fx(c: Creature, dt: float) -> void:
+	c.power_t -= dt
+	if c.power_t > 0.0 or c.state == Creature.State.FAINT or c.state == Creature.State.FROZEN:
+		return
+	if c.submerged > 0.5:
+		c.power_t = 0.5
+		var r := Rect2(c.pos - c.half_size, c.half_size * 2.0).grow(3.0)
+		sim.stamp(FallingSandSim.BRUSH_HEAT, FallingSandSim.SHAPE_RECT, r.position, r.end - Vector2.ONE,
+				Creature.FIRE_WARM_TO, 1 if c.baby else 2, 0)
+	elif c.submerged < 0.3:
+		c.power_t = Creature.FIRE_BREATH * randf_range(0.7, 1.3) * (1.6 if c.baby else 1.0)
+		# 向いている(動いている)ほうへ 火を ふく
+		var side := signf(c.vel.x) if absf(c.vel.x) > 2.0 else (1.0 if randf() < 0.5 else -1.0)
+		var a := c.pos + Vector2(side * (c.half_size.x + 2.0), 1.0)
+		var b := a + Vector2(side * (4.0 if c.baby else 8.0), randf_range(-2.0, 2.0))
+		sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, a, b, 1.2, MaterialDB.id_of("fire"), 0)
+		if c.emote_t <= 0.0 and randf() < 0.4:
+			c.say("ぼわっ", 0.8)
+
+
 func _alcohol_fx(c: Creature, dt: float, gv: Vector2) -> void:
 	var head := c.pos - gv * (c.half_size.y + 2.0)
 	if c.wants_hiccup:

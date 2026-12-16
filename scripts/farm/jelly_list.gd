@@ -334,9 +334,7 @@ func _button(text: String, cb: Callable) -> Button:
 	b.text = text
 	b.focus_mode = Control.FOCUS_NONE
 	b.add_theme_font_size_override("font_size", 16)
-	b.add_theme_stylebox_override("normal", _box(Color(1, 1, 1, 0.08), 6, 8))
-	b.add_theme_stylebox_override("hover", _box(Color(1, 1, 1, 0.16), 6, 8))
-	b.add_theme_stylebox_override("pressed", _box(Color(1.0, 0.62, 0.85, 0.35), 6, 8))
+	UiStyle.style_button(b, UiStyle.ACCENT, 8, 8)
 	b.add_theme_color_override("font_color", TEXT)
 	b.add_theme_color_override("font_hover_color", TEXT)
 	b.pressed.connect(cb)
@@ -353,11 +351,4 @@ func _label(text: String, size: int, col: Color) -> Label:
 
 
 func _box(bg: Color, radius: int, margin: float) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = bg
-	s.set_corner_radius_all(radius)
-	s.content_margin_left = margin
-	s.content_margin_right = margin
-	s.content_margin_top = margin
-	s.content_margin_bottom = margin
-	return s
+	return UiStyle.box(bg, radius, margin)
