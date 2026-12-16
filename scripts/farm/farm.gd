@@ -52,7 +52,7 @@ const MATERIALS := [
 	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
 	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 	# 装置は 1 台の値段(セルごとではない)
-	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0],
+	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0], ["feeder", 200.0],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
@@ -65,7 +65,7 @@ const CATEGORIES := [
 	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
 	{ "label": "火", "items": ["fire", "oil"] },
 	# 装置:かみなり発電。発電機(避雷針つき)が かみなりを受けて ⚡ を 蓄電池に ためる。蓄電池をクリックして インクに変える
-	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "air_pump", "relay"] },
+	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "air_pump", "relay", "feeder"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
@@ -1190,6 +1190,11 @@ func _refresh_power_panel() -> void:
 					ch += d["charge"]
 			hud.power_panel.show_relay(n, ch)
 			return
+		"feed":
+			var flv: Array = PowerScript.FEED_LEVELS[clampi(int(_power_bat.get("level", 1)), 0, PowerScript.FEED_LEVELS.size() - 1)]
+			hud.power_panel.show_feeder(_power_bat.get("on", true), flv[0], PowerScript.feed_state_text(_power_bat), PowerScript.FEED_INK,
+					avg_food(), int(_power_bat.get("drops", 0)))
+			return
 		"pump":
 			var plv: Array = PowerScript.PUMP_LEVELS[clampi(int(_power_bat.get("level", 0)), 0, PowerScript.PUMP_LEVELS.size() - 1)]
 			hud.power_panel.show_pump(_power_bat.get("on", true), plv[0], PowerScript.pump_state_text(_power_bat), eco.oxygen,
@@ -1230,14 +1235,14 @@ func _on_power_command(amount: float) -> void:
 ## ヒーターの パネルの操作:オン・オフ / 強さ / 設定水温
 func _on_heater_action(action: String) -> void:
 	var d := _power_bat
-	if d.is_empty() or (d["kind"] != "heat" and d["kind"] != "pump"):
+	if d.is_empty() or not (d["kind"] in ["heat", "pump", "feed"]):
 		return
 	match action:
 		"toggle":
 			d["on"] = not d["on"]
 			sfx.play("grab", 1.6 if d["on"] else 1.0, -4.0)
 		"level":
-			var nlv: int = PowerScript.PUMP_LEVELS.size() if d["kind"] == "pump" else PowerScript.HEAT_LEVELS.size()
+			var nlv: int = { "pump": PowerScript.PUMP_LEVELS.size(), "feed": PowerScript.FEED_LEVELS.size() }.get(d["kind"], PowerScript.HEAT_LEVELS.size())
 			d["level"] = (int(d["level"]) + 1) % nlv
 			sfx.play("grab", 1.2 + 0.2 * d["level"], -6.0)
 		"up":
@@ -1267,6 +1272,7 @@ func _update_power(dt: float) -> void:
 	power.update_jellies(dt, creatures.creatures)
 	power.update_solar(dt, creatures.occ, sun_weather())
 	_pump_boost = power.update_pumps(dt, creatures.occ, eco.oxygen)
+	_update_feeders(dt)
 	# 動いている ポンプは エアストーンと同じく 上向きの 水流も つくる
 	for d in power.devices:
 		if d["kind"] == "pump" and d.get("state", "") == "pump":
@@ -1507,6 +1513,53 @@ func _update_fire_watch(counts: PackedInt32Array) -> void:
 	elif _fire_alarm and fire_cells < FIRE_CALM:
 		_fire_alarm = false
 		hud.banner("火が消えた", "", Color(0.8, 1.2, 0.9), 1.2)
+
+
+## くらげの おなかの へいきん(いなければ 1)
+func avg_food() -> float:
+	var cs: Array = creatures.creatures
+	if cs.is_empty():
+		return 1.0
+	var t := 0.0
+	for c in cs:
+		t += c.food
+	return t / cs.size()
+
+
+## 自動エサやり器:間かくごとに インクを使って 下に エサを まく。みんな おなかいっぱいなら まかない
+func _update_feeders(dt: float) -> void:
+	var avg := -1.0
+	for d in power.devices:
+		if d["kind"] != "feed":
+			continue
+		if not d.get("on", true):
+			d["state"] = "off"
+			continue
+		var lv: Array = PowerScript.FEED_LEVELS[clampi(int(d.get("level", 1)), 0, PowerScript.FEED_LEVELS.size() - 1)]
+		d["_drop"] = minf(float(d.get("_drop", 0.0)) - dt, float(lv[1]))
+		if avg < 0.0:
+			avg = avg_food()
+		if avg >= PowerScript.FEED_FULL:
+			d["state"] = "full"
+			d["_drop"] = maxf(d["_drop"], 1.0)
+			continue
+		if not can_use_ink() or ink < PowerScript.FEED_INK:
+			d["state"] = "noink"
+			d["_drop"] = maxf(d["_drop"], 1.0)
+			continue
+		d["state"] = "wait"
+		if d["_drop"] > 0.0:
+			continue
+		d["_drop"] = float(lv[1])
+		d["drops"] = int(d.get("drops", 0)) + 1
+		d["glow"] = 0.8
+		ink -= PowerScript.FEED_INK
+		var r := PowerScript.body_rect(d)
+		var food_id := MaterialDB.id_of("food")
+		for k in PowerScript.FEED_DOTS:
+			var p := Vector2(r.get_center().x + rng.randf_range(-PowerScript.FEED_SPREAD, PowerScript.FEED_SPREAD), r.end.y + rng.randf_range(1.0, 4.0))
+			sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, p, p, 1.4, food_id, 0)
+		sfx.play("place", 1.6, -10.0, 0.05)
 
 
 ## 自然に流れてくるエサ(従来の受け身の供給)。生態系が育つまでの 救済として、

@@ -107,10 +107,10 @@ func _mode(kind: String) -> void:
 		set_meta("kind", kind)
 		reset_size.call_deferred()
 	_bat_box.visible = kind == "bat"
-	_heat_box.visible = kind == "heat" or kind == "pump"
+	_heat_box.visible = kind == "heat" or kind == "pump" or kind == "feed"
 	_target_row.visible = kind == "heat"
-	_bar.visible = kind != "gen" and kind != "relay"
-	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点", "sun": "ソーラーパネル", "pump": "エアポンプ" }[kind]
+	_bar.visible = kind != "gen" and kind != "relay" and kind != "feed"
+	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点", "sun": "ソーラーパネル", "pump": "エアポンプ", "feed": "自動エサやり器" }[kind]
 
 
 ## 発電機:近くの蓄電池の数・その ⚡・発電した回数
@@ -131,6 +131,16 @@ func show_solar(light: float, weather: String, rate: float, state: String, bats:
 	_total.text = "つながっている蓄電池 %d こ  ⚡ %d / %d    これまでに ためた ⚡%d" % [bats, roundi(charge), roundi(cap), roundi(made)]
 	_note.text = ("日なたで 晴れていれば 1 秒に ⚡%.1f を 近く(60 セル以内か 中継地点ごし)の蓄電池に ためる。" % 0.8) + \
 			"上に 屋根や砂が あると 日かげで 止まる(ガラスも さえぎる)。水の中は 深いほど 弱い。大雨・砂あらし・けむりの日は 弱く、あつい日は 1.5 倍"
+
+
+## 自動エサやり器:on, 間かくの名前, 状態の文, 1 回の インク, くらげの おなかの へいきん, まいた回数
+func show_feeder(on: bool, level_name: String, state: String, ink: float, avg_food: float, drops: int) -> void:
+	_mode("feed")
+	_charge.text = "いま:%s" % state
+	_total.text = "くらげの おなか へいきん %d%%    1 回に インク %d    これまでに %d 回" % [roundi(avg_food * 100.0), roundi(ink), drops]
+	_power_btn.text = "● オン" if on else "○ オフ"
+	_level_btn.text = "間かく:%s" % level_name
+	_note.text = "決まった間かくで 下に エサを ぱらぱら まく(左右 %d セルずつ)。くらげの おなかの へいきんが %d%% 以上の時は まかない(食べのこしは マリンスノーになって 酸素を へらすので)。水面の 上に 置こう。電気は いらない" % [roundi(28.0), roundi(80.0)]
 
 
 ## エアポンプ:on, 強さの名前, 状態の文, 水の酸素(0..1), つながっている蓄電池の ⚡, 使う ⚡/秒

@@ -20,7 +20,15 @@ const PUMP_COST := 150.0
 const PUMP_SIZE := Vector2(8, 6)
 ## エアポンプの強さ [名前, 使う ⚡/秒, 水面からの酸素の とけこみを ふやす量(エアストーン 1 つ = 0.5)]
 const PUMP_LEVELS := [["弱", 0.15, 1.0], ["強", 0.4, 2.5]]
-const PUMP_REST := 0.9          # 酸素が これより多いと 休む(電気を使わない)
+const PUMP_REST := 0.9
+## 自動エサやり器(電気は使わない。1 回ごとに インクを使う)。[名前, 間かく(秒)]
+const FEED_COST := 200.0
+const FEED_SIZE := Vector2(10, 7)
+const FEED_LEVELS := [["短い", 8.0], ["ふつう", 15.0], ["長い", 30.0]]
+const FEED_INK := 18.0          # 1 回に 使う インク
+const FEED_DOTS := 6            # 1 回に まく エサの つぶの かたまり
+const FEED_SPREAD := 28.0       # まく はば(左右 それぞれ)
+const FEED_FULL := 0.8          # くらげの おなかの へいきんが これ以上なら まかない(食べのこしは マリンスノーになる)          # 酸素が これより多いと 休む(電気を使わない)
 const SUN_SIZE := Vector2(16, 3)
 const SUN_RATE := 0.8           # 日なた・晴れの時に ためる ⚡/秒
 const SUN_TICK := 0.5
@@ -68,7 +76,7 @@ func reset() -> void:
 
 
 static func is_device(name: String) -> bool:
-	return name == "generator" or name == "battery" or name == "heater" or name == "relay" or name == "solar" or name == "air_pump"
+	return name == "generator" or name == "battery" or name == "heater" or name == "relay" or name == "solar" or name == "air_pump" or name == "feeder"
 
 
 static func cost_of(name: String) -> float:
@@ -78,6 +86,7 @@ static func cost_of(name: String) -> float:
 		"relay": return RELAY_COST
 		"solar": return SUN_COST
 		"air_pump": return PUMP_COST
+		"feeder": return FEED_COST
 	return BAT_COST
 
 
@@ -88,6 +97,7 @@ static func kind_of(name: String) -> String:
 		"relay": return "relay"
 		"solar": return "sun"
 		"air_pump": return "pump"
+		"feeder": return "feed"
 	return "bat"
 
 
@@ -98,6 +108,7 @@ static func size_of(kind: String) -> Vector2:
 		"relay": return RELAY_SIZE
 		"sun": return SUN_SIZE
 		"pump": return PUMP_SIZE
+		"feed": return FEED_SIZE
 	return BAT_SIZE
 
 
@@ -108,6 +119,7 @@ static func label_of(kind: String) -> String:
 		"relay": return "中継地点"
 		"sun": return "ソーラーパネル"
 		"pump": return "エアポンプ"
+		"feed": return "自動エサやり器"
 	return "蓄電池"
 
 
@@ -127,7 +139,7 @@ func place(sim: FallingSandSim, name: String, cell: Vector2) -> Dictionary:
 	var kind := kind_of(name)
 	var s: Vector2 = size_of(kind)
 	var d := { "kind": kind, "pos": (cell + Vector2(0, s.y / 2.0)).floor(), "charge": 0.0, "t": 0.0, "glow": 0.0,
-		"strikes": 0, "on": true, "level": 0 if kind == "pump" else 1, "target": 26.0, "state": "off", "water_t": NAN, "_tick": 0.0 }
+		"strikes": 0, "on": true, "level": 0 if kind == "pump" else 1, "target": 26.0, "_drop": 3.0, "drops": 0, "state": "off", "water_t": NAN, "_tick": 0.0 }
 	var rects: Array[Rect2] = [body_rect(d)]
 	if kind == "gen":
 		rects.append(rod_rect(d))
@@ -258,6 +270,9 @@ func on_strike(seen: Dictionary) -> Dictionary:
 static func linked(a: Dictionary, b: Dictionary) -> bool:
 	var ka: String = a["kind"]
 	var kb: String = b["kind"]
+	# エサやり器は 電気を使わない(つながらない)
+	if ka == "feed" or kb == "feed":
+		return false
 	var dist := body_rect(a).get_center().distance_to(body_rect(b).get_center())
 	if ka == "relay" or kb == "relay":
 		return dist <= RELAY_RANGE
@@ -496,6 +511,15 @@ func update_pumps(dt: float, occ: OccMap, oxygen: float) -> float:
 	return total
 
 
+static func feed_state_text(d: Dictionary) -> String:
+	match d.get("state", "wait"):
+		"off": return "オフ"
+		"full": return "みんな おなかいっぱい(まかずに 待つ)"
+		"noink": return "インクが 足りない"
+		"wait": return "つぎまで %d 秒" % ceili(float(d.get("_drop", 0.0)))
+	return "--"
+
+
 static func pump_state_text(d: Dictionary) -> String:
 	match d.get("state", "off"):
 		"off": return "オフ"
@@ -585,6 +609,19 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 			ci.draw_circle(top, cell_px * 1.6, lamp)
 			# 横の 腕
 			ci.draw_line(top + Vector2(-cell_px * 3.0, cell_px * 3.0), top + Vector2(cell_px * 3.0, cell_px * 3.0), Color(0.75, 0.78, 0.82), cell_px * 0.8)
+		elif d["kind"] == "feed":
+			# エサやり器:上が ひらいた ます。中に エサの つぶ。下の 口。上に つぎまでの 秒
+			var fx0 := px.position.x
+			var fx1 := px.end.x
+			var fy0 := px.position.y
+			ci.draw_rect(Rect2(fx0 + cell_px, fy0 + cell_px, px.size.x - cell_px * 2.0, cell_px * 2.5), Color(0.55, 0.85, 0.35, 0.9))
+			var gl3: float = minf(d["glow"], 1.0)
+			ci.draw_rect(Rect2(px.get_center().x - cell_px, px.end.y - cell_px, cell_px * 2.0, cell_px), Color(1.0 + gl3, 0.8 + gl3, 0.4))
+			var fst: String = d.get("state", "wait")
+			var ftxt: String = { "off": "OFF", "full": "まんぷく", "noink": "インクなし" }.get(fst, "エサ %d秒" % ceili(float(d.get("_drop", 0.0))))
+			var fcol := Color(1.2, 1.4, 0.7) if fst == "wait" else Color(0.85, 0.85, 0.95)
+			var w5 := 150.0
+			ci.draw_string(font, Vector2(px.get_center().x - w5 / 2.0, fy0 - cell_px * 1.5), ftxt, HORIZONTAL_ALIGNMENT_CENTER, w5, 17, fcol)
 		elif d["kind"] == "pump":
 			# エアポンプ:正面に まるい 窓。動いている時は 泡が のぼり、ランプが 青く光る
 			var on: bool = d.get("state", "") == "pump"
@@ -670,11 +707,11 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 		var cc := body_rect(d).get_center()
 		if kind == "relay":
 			ci.draw_arc(cc * cell_px, RELAY_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.1, 1.5, 0.45), cell_px * 0.4)
-		elif kind != "bat":
+		elif kind != "bat" and kind != "feed":
 			ci.draw_arc(cc * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.45), cell_px * 0.4)
 		else:
 			for g in devices:
-				if g["kind"] != "bat" and g["kind"] != "relay":
+				if g["kind"] != "bat" and g["kind"] != "relay" and g["kind"] != "feed":
 					ci.draw_arc(body_rect(g).get_center() * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.3), cell_px * 0.3)
 		for g in devices:
 			if linked(d, g):
