@@ -52,7 +52,7 @@ const MATERIALS := [
 	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
 	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 	# 装置は 1 台の値段(セルごとではない)
-	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0],
+	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
@@ -65,7 +65,7 @@ const CATEGORIES := [
 	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
 	{ "label": "火", "items": ["fire", "oil"] },
 	# 装置:かみなり発電。発電機(避雷針つき)が かみなりを受けて ⚡ を 蓄電池に ためる。蓄電池をクリックして インクに変える
-	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "relay"] },
+	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "air_pump", "relay"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
@@ -170,6 +170,8 @@ var theme_name: String = ""
 var _base_ambient: float = 20.0
 ## エアストーンの位置(泡の柱で上向きの水流を起こす)
 var _air_stones: Array[Vector2] = []
+## エアポンプが ふやしている 酸素の とけこみ(エアストーンの数と 同じ はかり)
+var _pump_boost: float = 0.0
 var _air_check_t: float = 0.0
 ## エアストーンの泡の柱の水流の速さ
 const AIR_LIFT := 16.0
@@ -593,7 +595,7 @@ func _process(delta: float) -> void:
 		_update_day(dt)
 		_update_ink(dt)
 		_update_food(dt)
-		eco.update(dt, sim, creatures.creatures, _air_stones.size(), rng,
+		eco.update(dt, sim, creatures.creatures, _air_stones.size() + _pump_boost * 2.0, rng,
 				Rect2(tank_l, water_top, tank_r - tank_l, floor_y - water_top))
 		_update_wind(dt)
 		_update_current(dt, cell)
@@ -1188,6 +1190,11 @@ func _refresh_power_panel() -> void:
 					ch += d["charge"]
 			hud.power_panel.show_relay(n, ch)
 			return
+		"pump":
+			var plv: Array = PowerScript.PUMP_LEVELS[clampi(int(_power_bat.get("level", 0)), 0, PowerScript.PUMP_LEVELS.size() - 1)]
+			hud.power_panel.show_pump(_power_bat.get("on", true), plv[0], PowerScript.pump_state_text(_power_bat), eco.oxygen,
+					power.charge_near(_power_bat), plv[1])
+			return
 		"sun":
 			var sb: Array = power.batteries_near(_power_bat)
 			var sc := 0.0
@@ -1223,14 +1230,15 @@ func _on_power_command(amount: float) -> void:
 ## ヒーターの パネルの操作:オン・オフ / 強さ / 設定水温
 func _on_heater_action(action: String) -> void:
 	var d := _power_bat
-	if d.is_empty() or d["kind"] != "heat":
+	if d.is_empty() or (d["kind"] != "heat" and d["kind"] != "pump"):
 		return
 	match action:
 		"toggle":
 			d["on"] = not d["on"]
 			sfx.play("grab", 1.6 if d["on"] else 1.0, -4.0)
 		"level":
-			d["level"] = (int(d["level"]) + 1) % PowerScript.HEAT_LEVELS.size()
+			var nlv: int = PowerScript.PUMP_LEVELS.size() if d["kind"] == "pump" else PowerScript.HEAT_LEVELS.size()
+			d["level"] = (int(d["level"]) + 1) % nlv
 			sfx.play("grab", 1.2 + 0.2 * d["level"], -6.0)
 		"up":
 			d["target"] = minf(d["target"] + PowerScript.TARGET_STEP, PowerScript.TARGET_MAX)
@@ -1258,6 +1266,15 @@ func _update_power(dt: float) -> void:
 	power.update_heaters(dt, sim, current)
 	power.update_jellies(dt, creatures.creatures)
 	power.update_solar(dt, creatures.occ, sun_weather())
+	_pump_boost = power.update_pumps(dt, creatures.occ, eco.oxygen)
+	# 動いている ポンプは エアストーンと同じく 上向きの 水流も つくる
+	for d in power.devices:
+		if d["kind"] == "pump" and d.get("state", "") == "pump":
+			var pc: Vector2 = PowerScript.body_rect(d).get_center()
+			var y := pc.y - 6.0
+			while y > water_top + 3.0:
+				current.drive_toward(Vector2(pc.x, y), Vector2(0, -AIR_LIFT), 4.0, minf(dt * 3.0, 1.0))
+				y -= 8.0
 	for d in power.update(dt, creatures.occ):
 		var lost := " ⚡%d が きえた" % roundi(d["charge"]) if d["kind"] == "bat" and d["charge"] >= 1.0 else ""
 		popup(PowerScript.label_of(d["kind"]) + " が こわれた" + lost, PowerScript.body_rect(d).get_center(), Color(1.6, 0.7, 0.5))

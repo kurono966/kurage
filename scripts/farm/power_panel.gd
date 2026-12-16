@@ -24,6 +24,7 @@ var _heat_box: VBoxContainer
 var _power_btn: Button
 var _level_btn: Button
 var _target_label: Label
+var _target_row: HBoxContainer
 var _bat_box: Control
 
 
@@ -86,6 +87,7 @@ func _ready() -> void:
 	var row2 := HBoxContainer.new()
 	row2.add_theme_constant_override("separation", 8)
 	_heat_box.add_child(row2)
+	_target_row = row2
 	row2.add_child(_label("設定水温", 17, DIM))
 	row2.add_child(_button("−", func() -> void: heater_action.emit("down")))
 	_target_label = _label("", 20, TEXT)
@@ -105,9 +107,10 @@ func _mode(kind: String) -> void:
 		set_meta("kind", kind)
 		reset_size.call_deferred()
 	_bat_box.visible = kind == "bat"
-	_heat_box.visible = kind == "heat"
+	_heat_box.visible = kind == "heat" or kind == "pump"
+	_target_row.visible = kind == "heat"
 	_bar.visible = kind != "gen" and kind != "relay"
-	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点", "sun": "ソーラーパネル" }[kind]
+	_title.text = { "bat": "蓄電池", "gen": "発電機", "heat": "ヒーター", "relay": "中継地点", "sun": "ソーラーパネル", "pump": "エアポンプ" }[kind]
 
 
 ## 発電機:近くの蓄電池の数・その ⚡・発電した回数
@@ -130,10 +133,23 @@ func show_solar(light: float, weather: String, rate: float, state: String, bats:
 			"上に 屋根や砂が あると 日かげで 止まる(ガラスも さえぎる)。水の中は 深いほど 弱い。大雨・砂あらし・けむりの日は 弱く、あつい日は 1.5 倍"
 
 
+## エアポンプ:on, 強さの名前, 状態の文, 水の酸素(0..1), つながっている蓄電池の ⚡, 使う ⚡/秒
+func show_pump(on: bool, level_name: String, state: String, oxygen: float, charge: float, use: float) -> void:
+	_mode("pump")
+	_charge.text = "水の酸素 %d%%   いま:%s" % [roundi(oxygen * 100.0), state]
+	_bar.max_value = 1.0
+	_bar.value = oxygen
+	_total.text = "つながっている蓄電池の ⚡ %d    使う電気 ⚡%.2f / 秒(泡を 出している時)" % [roundi(charge), use]
+	_power_btn.text = "● オン" if on else "○ オフ"
+	_level_btn.text = "強さ:%s" % level_name
+	_note.text = "水の中に 置くと 泡で 水面から 酸素が とけこみやすくなる(弱:エアストーン 2 つぶん・強:5 つぶん)。酸素が 90% を こえると 休む。" + \
+			("" if charge >= 1.0 else " つながっている蓄電池に ⚡ が ない。60 セル以内に 蓄電池を 置くか、中継地点で つなごう")
+
+
 ## 中継地点:あみの中の 装置の数(n: {gen, bat, heat, relay})と 蓄電池の ⚡ の合計
 func show_relay(n: Dictionary, charge: float) -> void:
 	_mode("relay")
-	_charge.text = "つながり:発電機 %d・ソーラー %d・蓄電池 %d・ヒーター %d・中継 %d" % [n["gen"], n.get("sun", 0), n["bat"], n["heat"], n["relay"]]
+	_charge.text = "つながり:発電機 %d・ソーラー %d・蓄電池 %d・ヒーター %d・ポンプ %d・中継 %d" % [n["gen"], n.get("sun", 0), n["bat"], n["heat"], n.get("pump", 0), n["relay"]]
 	_total.text = "あみの中の 蓄電池の ⚡ %d" % roundi(charge)
 	_note.text = "まわり 80 セル以内の 装置や 中継地点と つながる。中継地点を ならべると 遠くの 発電機・蓄電池・ヒーターを 同じ 電気の あみに できる"
 

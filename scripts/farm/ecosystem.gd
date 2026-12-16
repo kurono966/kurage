@@ -126,7 +126,7 @@ func on_counted(decomposed: int, grown: int) -> void:
 
 
 ## 毎フレーム。creatures = くらげ、eaten_other = カニなどが このフレームに食べた数
-func update(dt: float, sim: FallingSandSim, creatures: Array, air_stones: int, rng: RandomNumberGenerator,
+func update(dt: float, sim: FallingSandSim, creatures: Array, air_stones: float, rng: RandomNumberGenerator,
 		tank: Rect2) -> void:
 	# くらげ:食べた数を数え、ためた分を マリンスノーとして出す
 	for c in creatures:
@@ -173,7 +173,7 @@ func update(dt: float, sim: FallingSandSim, creatures: Array, air_stones: int, r
 		_rescue(dt, sim, rng, tank)
 
 
-func _tick(dt: float, sim: FallingSandSim, creatures: Array, air_stones: int) -> void:
+func _tick(dt: float, sim: FallingSandSim, creatures: Array, air_stones: float) -> void:
 	var w := float(water)
 	var light := 0.5 + 0.8 * daylight
 	var sun := (3.0 if sim.sun_power > 0.0 else 1.0) * light

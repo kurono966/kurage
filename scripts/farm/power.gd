@@ -16,6 +16,11 @@ const BAT_COST := 100.0
 const HEAT_COST := 200.0
 const RELAY_COST := 50.0
 const SUN_COST := 300.0
+const PUMP_COST := 150.0
+const PUMP_SIZE := Vector2(8, 6)
+## エアポンプの強さ [名前, 使う ⚡/秒, 水面からの酸素の とけこみを ふやす量(エアストーン 1 つ = 0.5)]
+const PUMP_LEVELS := [["弱", 0.15, 1.0], ["強", 0.4, 2.5]]
+const PUMP_REST := 0.9          # 酸素が これより多いと 休む(電気を使わない)
 const SUN_SIZE := Vector2(16, 3)
 const SUN_RATE := 0.8           # 日なた・晴れの時に ためる ⚡/秒
 const SUN_TICK := 0.5
@@ -63,7 +68,7 @@ func reset() -> void:
 
 
 static func is_device(name: String) -> bool:
-	return name == "generator" or name == "battery" or name == "heater" or name == "relay" or name == "solar"
+	return name == "generator" or name == "battery" or name == "heater" or name == "relay" or name == "solar" or name == "air_pump"
 
 
 static func cost_of(name: String) -> float:
@@ -72,6 +77,7 @@ static func cost_of(name: String) -> float:
 		"heater": return HEAT_COST
 		"relay": return RELAY_COST
 		"solar": return SUN_COST
+		"air_pump": return PUMP_COST
 	return BAT_COST
 
 
@@ -81,6 +87,7 @@ static func kind_of(name: String) -> String:
 		"heater": return "heat"
 		"relay": return "relay"
 		"solar": return "sun"
+		"air_pump": return "pump"
 	return "bat"
 
 
@@ -90,6 +97,7 @@ static func size_of(kind: String) -> Vector2:
 		"heat": return HEAT_SIZE
 		"relay": return RELAY_SIZE
 		"sun": return SUN_SIZE
+		"pump": return PUMP_SIZE
 	return BAT_SIZE
 
 
@@ -99,6 +107,7 @@ static func label_of(kind: String) -> String:
 		"heat": return "ヒーター"
 		"relay": return "中継地点"
 		"sun": return "ソーラーパネル"
+		"pump": return "エアポンプ"
 	return "蓄電池"
 
 
@@ -118,7 +127,7 @@ func place(sim: FallingSandSim, name: String, cell: Vector2) -> Dictionary:
 	var kind := kind_of(name)
 	var s: Vector2 = size_of(kind)
 	var d := { "kind": kind, "pos": (cell + Vector2(0, s.y / 2.0)).floor(), "charge": 0.0, "t": 0.0, "glow": 0.0,
-		"strikes": 0, "on": true, "level": 1, "target": 26.0, "state": "off", "water_t": NAN, "_tick": 0.0 }
+		"strikes": 0, "on": true, "level": 0 if kind == "pump" else 1, "target": 26.0, "state": "off", "water_t": NAN, "_tick": 0.0 }
 	var rects: Array[Rect2] = [body_rect(d)]
 	if kind == "gen":
 		rects.append(rod_rect(d))
@@ -287,7 +296,7 @@ func gens_near(bat: Dictionary) -> int:
 
 ## あみの中の 装置の数(種類ごと)
 func net_counts(dev: Dictionary) -> Dictionary:
-	var out := { "gen": 0, "bat": 0, "heat": 0, "relay": 0, "sun": 0 }
+	var out := { "gen": 0, "bat": 0, "heat": 0, "relay": 0, "sun": 0, "pump": 0 }
 	for d in network(dev):
 		if d != dev:
 			out[d["kind"]] += 1
@@ -452,6 +461,51 @@ func update_heaters(dt: float, sim: FallingSandSim, field: CurrentField) -> void
 					minf(float(d["target"]) + SURFACE_OVER, 70.0), int(lv[2]), 0)
 
 
+## エアポンプ(毎フレーム)。水の中で オンなら ⚡ を使って 泡を出し、水面から 酸素が とけこみやすくなる。
+## oxygen:いまの酸素(0..1)。返り値:酸素の とけこみを ふやす量の合計(エアストーンの数と同じ はかり)
+func update_pumps(dt: float, occ: OccMap, oxygen: float) -> float:
+	var total := 0.0
+	for d in devices:
+		if d["kind"] != "pump":
+			continue
+		var lv: Array = PUMP_LEVELS[clampi(int(d.get("level", 0)), 0, PUMP_LEVELS.size() - 1)]
+		d["_tick"] = float(d.get("_tick", 0.0)) - dt
+		if d["_tick"] <= 0.0 and occ != null:
+			d["_tick"] = 0.5
+			# 本体の 上と 横の ブロック(4 セルずつ)の どこかに 水が たっぷり あれば 水の中
+			var r := body_rect(d)
+			var a := occ.block_of(r.position)
+			var e := occ.block_of(r.end - Vector2.ONE)
+			var wet := false
+			for by in range(a.y - 3, e.y + 1):
+				for bx in range(a.x - 1, e.x + 2):
+					if OccMap.liquid(occ.raw(Vector2i(bx, by))) >= 8:
+						wet = true
+			d["wet"] = wet
+		if not d.get("on", true):
+			d["state"] = "off"
+		elif not d.get("wet", false):
+			d["state"] = "dry"
+		elif oxygen >= PUMP_REST:
+			d["state"] = "rest"
+		elif not _draw_charge(d, float(lv[1]) * dt):
+			d["state"] = "nopower"
+		else:
+			d["state"] = "pump"
+			total += float(lv[2])
+	return total
+
+
+static func pump_state_text(d: Dictionary) -> String:
+	match d.get("state", "off"):
+		"off": return "オフ"
+		"dry": return "水の中に 置こう"
+		"rest": return "酸素が たっぷりなので 休んでいる"
+		"nopower": return "電気がない"
+		"pump": return "泡を 出している"
+	return "--"
+
+
 static func state_text(d: Dictionary) -> String:
 	match d.get("state", "off"):
 		"off": return "オフ"
@@ -531,6 +585,24 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 			ci.draw_circle(top, cell_px * 1.6, lamp)
 			# 横の 腕
 			ci.draw_line(top + Vector2(-cell_px * 3.0, cell_px * 3.0), top + Vector2(cell_px * 3.0, cell_px * 3.0), Color(0.75, 0.78, 0.82), cell_px * 0.8)
+		elif d["kind"] == "pump":
+			# エアポンプ:正面に まるい 窓。動いている時は 泡が のぼり、ランプが 青く光る
+			var on: bool = d.get("state", "") == "pump"
+			var cc := px.get_center()
+			ci.draw_circle(cc, cell_px * 2.0, Color(0.15, 0.25, 0.3))
+			ci.draw_circle(cc, cell_px * 1.4, Color(0.5, 1.2, 1.6, 0.9) if on else Color(0.35, 0.45, 0.5))
+			if on:
+				var tm := Time.get_ticks_msec() / 1000.0
+				for k in 9:
+					var ph := fmod(tm * 0.7 + k / 9.0, 1.0)
+					var bx := cc.x + sin(tm * 3.0 + k * 1.7) * cell_px * 1.5
+					var by := px.position.y - ph * cell_px * 40.0
+					ci.draw_arc(Vector2(bx, by), cell_px * (0.5 + 0.5 * ph), 0.0, TAU, 10, Color(0.8, 1.1, 1.4, 0.7 * (1.0 - ph)), cell_px * 0.3)
+			var pst: String = d.get("state", "")
+			var ptxt: String = { "pump": "泡 %s" % PUMP_LEVELS[clampi(int(d.get("level", 0)), 0, 1)][0], "rest": "休み", "off": "OFF", "dry": "水の外", "nopower": "⚡なし" }.get(pst, "")
+			var pcol := Color(0.6, 1.3, 1.6) if pst == "pump" else (Color(0.8, 1.2, 0.9) if pst == "rest" else Color(1.4, 0.7, 0.6))
+			var w4 := 140.0
+			ci.draw_string(font, Vector2(cc.x - w4 / 2.0, px.position.y - cell_px * 1.5), ptxt, HORIZONTAL_ALIGNMENT_CENTER, w4, 17, pcol)
 		elif d["kind"] == "sun":
 			# ソーラーパネル:青い ます目。日が 当たると 光が すーっと すべる。上に ⚡/秒
 			var lt: float = float(d.get("rate", 0.0)) / SUN_RATE
@@ -602,7 +674,7 @@ func draw(ci: CanvasItem, cell_px: float, ghost_name: String, ghost_cell: Vector
 			ci.draw_arc(cc * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.45), cell_px * 0.4)
 		else:
 			for g in devices:
-				if g["kind"] == "gen" or g["kind"] == "heat" or g["kind"] == "sun":
+				if g["kind"] != "bat" and g["kind"] != "relay":
 					ci.draw_arc(body_rect(g).get_center() * cell_px, LINK_RANGE * cell_px, 0.0, TAU, 64, Color(0.5, 1.3, 0.9, 0.3), cell_px * 0.3)
 		for g in devices:
 			if linked(d, g):
