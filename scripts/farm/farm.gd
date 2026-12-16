@@ -18,6 +18,7 @@ const EcosystemScript := preload("res://scripts/farm/ecosystem.gd")
 const PopulationScript := preload("res://scripts/farm/population.gd")
 const CurrentViewScript := preload("res://scripts/farm/current_view.gd")
 const PowerScript := preload("res://scripts/farm/power.gd")
+const ToysScript := preload("res://scripts/farm/toys.gd")
 const FarmSave := preload("res://scripts/farm/farm_save.gd")
 const RescueScript := preload("res://scripts/farm/rescue.gd")
 const CELL := SimView.CELL_SCALE
@@ -53,6 +54,8 @@ const MATERIALS := [
 	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 	# 装置は 1 台の値段(セルごとではない)
 	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0], ["feeder", 200.0],
+	# おもちゃも 1 こ の値段
+	["toy_ball", 80.0], ["toy_hoop", 60.0],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
@@ -66,6 +69,8 @@ const CATEGORIES := [
 	{ "label": "火", "items": ["fire", "oil"] },
 	# 装置:かみなり発電。発電機(避雷針つき)が かみなりを受けて ⚡ を 蓄電池に ためる。蓄電池をクリックして インクに変える
 	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "air_pump", "relay", "feeder"] },
+	# おもちゃ:くらげが あそぶ(つかむツールで 動かせる・消すツールで クリックすると しまう)
+	{ "label": "おもちゃ", "items": ["toy_ball", "toy_hoop"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
@@ -215,6 +220,7 @@ var _food_t: float = 3.0
 var eco = EcosystemScript.new()
 ## かみなり発電(発電機・蓄電池)。power.gd
 var power = PowerScript.new()
+var toys = ToysScript.new()
 ## 雌雄の偏り・絶滅に対する 繁殖の救済。rescue.gd
 var rescue = RescueScript.new()
 var _power_bat: Dictionary = {}   # パネルで ひらいている装置(蓄電池・発電機・ヒーター)
@@ -396,7 +402,7 @@ func _ready() -> void:
 	var mats := []
 	for m in MATERIALS:
 		var d: Dictionary = MaterialDB.all()[MaterialDB.id_of(m[0])]
-		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"], "unit": "" if PowerScript.is_device(m[0]) else "/1" })
+		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"], "unit": "" if PowerScript.is_device(m[0]) or ToysScript.is_toy(m[0]) else "/1" })
 	hud.build(mats, CATEGORIES)
 	hud.eco_panel.eco = eco
 	hud.eco_panel.highlight_requested.connect(_on_highlight)
@@ -473,6 +479,7 @@ func _new_game(seed: int = -1) -> void:
 	_strikes.clear()
 	_bombs.clear()
 	power.reset()
+	toys.clear()
 	_power_bat = {}
 	if hud.power_panel != null:
 		hud.power_panel.visible = false
@@ -619,6 +626,7 @@ func _process(delta: float) -> void:
 		_update_current(dt, cell)
 		_update_bombs(dt)
 		_update_power(dt)
+		_update_toys(dt, cell)
 		_update_rescue(dt)
 		if _ink_lock > 0.0:
 			_ink_lock -= dt
@@ -1168,6 +1176,52 @@ func _on_power_strike(res: Dictionary, x: float, hit: Vector2) -> void:
 		popup("発電したけど 蓄電池に つながっていない!(%d セル以内に置くか、中継地点で つなごう)" % roundi(PowerScript.LINK_RANGE), at, Color(1.5, 1.1, 0.6))
 	else:
 		popup("蓄電池が いっぱい", at, Color(1.5, 1.1, 0.6))
+
+
+## おもちゃを置く(1 こ ぶん 先に払う)
+func _place_toy(n: String, cell: Vector2) -> void:
+	var cost := ToysScript.cost_of(n)
+	if not can_use_ink() or ink < cost:
+		hud.flash_ink()
+		sfx.play("noink")
+		popup("インクが足りない(%d いる)" % roundi(cost), cell, Color(1.6, 0.6, 0.6))
+		return
+	ink -= cost
+	toys.place(n, cell)
+	sfx.play("place", 1.3, 0.0, 0.05)
+	popup("%s を置いた" % ("ボール" if n == "toy_ball" else "わっか"), cell + Vector2(0, -12), Color(1.5, 1.1, 1.4))
+
+
+## おもちゃ:動かして、あそんだ できごとを 出す
+func _update_toys(dt: float, cell: Vector2) -> void:
+	if toys.toys.is_empty():
+		for c in creatures.creatures:
+			c.toy_near = false
+			c.play_toy = 0
+		return
+	for e in toys.update(dt, creatures, creatures.occ, current, cell, rng):
+		var c: Creature = e["c"]
+		match e["type"]:
+			"kick":
+				c.say(["ポーン!", "えいっ♪", "それ〜"][rng.randi() % 3], 1.0)
+				c.mood_event(5.0, "ボールで あそんだ")
+				sfx.play("throw", randf_range(1.4, 1.6), -6.0, 0.05)
+			"pass":
+				var o: Creature = e["other"]
+				var rally: int = e["toy"]["rally"]
+				c.say("パス!" if rally < 3 else "ラリー %d!" % rally, 1.0)
+				c.mood_event(6.0, "%s と ボールあそび" % o.nickname)
+				o.mood_event(4.0, "%s と ボールあそび" % c.nickname)
+				sfx.play("click", randf_range(1.2, 1.4), -4.0, 0.05)
+				if rally >= 3:
+					popup("ラリー %d!" % rally, e["toy"]["pos"] + Vector2(0, -10), Color(1.6, 1.3, 0.7))
+			"hoop":
+				c.say(["くぐった♪", "わ〜い!", "いぇい!"][rng.randi() % 3], 1.1)
+				c.mood_event(5.0, "わっかを くぐった")
+				sfx.play("ready", randf_range(1.2, 1.4), -6.0, 0.05)
+			"giveup":
+				if c.emote_t <= 0.0:
+					c.say("とどかない…", 1.0)
 
 
 ## 装置を置く(インクは 1 台分 先に払う)
@@ -1764,6 +1818,7 @@ func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 			"creatures": alive.map(func(c: Creature) -> Dictionary: return c.save_state()),
 			"crabs": FarmSave.plain(crabs.crabs), "sharks": FarmSave.plain(sharks.sharks),
 			"power": FarmSave.plain(power.devices),
+			"toys": FarmSave.plain(toys.toys),
 			"eco": { "nutrient": eco.nutrient, "microbes": eco.microbes, "oxygen": eco.oxygen, "history": eco.history.duplicate(true) },
 			"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v.duplicate(),
 		},
@@ -1861,6 +1916,7 @@ func load_game(slot: String) -> bool:
 	for s in sharks.sharks:
 		s["qid"] = sharks._next_key()
 	power.devices.assign(b.get("power", []))
+	toys.load_from(b.get("toys", []))
 	# 粗い地図が ロードした世界に かわるまで こわれたか 見ない(古い地図で こわれた あつかいに しない)
 	for d in power.devices:
 		d["t"] = 0.0
@@ -2129,6 +2185,21 @@ func _unhandled_input(event: InputEvent) -> void:
 				if mb.pressed:
 					_place_device(material_name, _mouse_cell())
 				return
+			if tool == Tool.MATERIAL and ToysScript.is_toy(material_name):
+				if mb.pressed:
+					_place_toy(material_name, _mouse_cell())
+				return
+			# 消すツールで おもちゃを クリック:しまう(インクが 半分 もどる)
+			if tool == Tool.ERASE and mb.pressed and not hud.mouse_over_ui():
+				var ty: Dictionary = toys.toy_at(_mouse_cell())
+				if not ty.is_empty():
+					var back: float = ToysScript.BALL_COST if ty["kind"] == "ball" else ToysScript.HOOP_COST
+					back *= 0.5
+					toys.remove(ty)
+					ink = minf(ink + back, ink_max())
+					sfx.play("erase", 1.2, -4.0, 0.05)
+					popup("%s を しまった(インク +%d)" % ["ボール" if ty["kind"] == "ball" else "わっか", roundi(back)], _mouse_cell(), Color(0.9, 1.2, 1.5))
+					return
 			if tool == Tool.GRAB:
 				if mb.pressed:
 					_grab_at(_mouse_cell())
@@ -2173,6 +2244,13 @@ func _unhandled_input(event: InputEvent) -> void:
 ## つかむ:くらげ → サメ → カニ の順に、マウスの下にいるものをつかむ。つかめたら true
 func _grab_at(cell: Vector2) -> bool:
 	var c := creatures.creature_at(cell, 4.0)
+	# くらげが いなければ おもちゃ
+	if c == null:
+		var ty: Dictionary = toys.toy_at(cell)
+		if not ty.is_empty():
+			toys.grab(ty)
+			sfx.play("grab")
+			return true
 	# くらげがいなければサメをつかむ(水から出せば やがて空へ帰る)
 	var sh: Dictionary = {} if c != null else sharks.shark_at(cell)
 	# くらげ・サメがいなければ カニをつかむ
@@ -2191,8 +2269,9 @@ func _grab_at(cell: Vector2) -> bool:
 
 
 func _release_grab() -> void:
-	if creatures.is_grabbing() or sharks.is_grabbing() or crabs.is_grabbing():
+	if creatures.is_grabbing() or sharks.is_grabbing() or crabs.is_grabbing() or toys.is_grabbing():
 		sfx.play("throw")
+	toys.release()
 	creatures.release()
 	sharks.release()
 	crabs.release()
@@ -2665,6 +2744,7 @@ func _draw_fx() -> void:
 	_draw_current_arrow()
 	var ghost: String = material_name if tool == Tool.MATERIAL and not hud.mouse_over_ui() and not (_paused or over) else ""
 	power.draw(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ink >= PowerScript.cost_of(ghost))
+	toys.draw(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ToysScript.is_toy(ghost) and ink >= ToysScript.cost_of(ghost))
 	_draw_highlight()
 	var wv := breeze + _wind_extra
 	var wl := wv.length()

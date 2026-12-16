@@ -319,6 +319,11 @@ const DEFINITIONS: Array[Dictionary] = [
 	{ "name": "feeder", "label": "自動エサやり器", "style": "metal", "conductive": true, "blast_resist": true,
 		"toughness": 3.0, "break_to": "scrap",
 		"color_a": Color(0.62, 0.5, 0.3), "color_b": Color(0.54, 0.43, 0.25) },
+	# おもちゃ(scripts/farm/toys.gd)。セルとしては 置かない(パレットの 名前と色だけ)
+	{ "name": "toy_ball", "label": "ボール", "behavior": "static",
+		"color_a": Color(1.0, 0.5, 0.65), "color_b": Color(0.4, 0.8, 1.0) },
+	{ "name": "toy_hoop", "label": "わっか", "behavior": "static",
+		"color_a": Color(0.6, 0.9, 1.0), "color_b": Color(1.0, 0.8, 0.4) },
 	{ "name": "relay", "label": "中継地点", "style": "metal", "conductive": true, "blast_resist": true,
 		"toughness": 3.0, "break_to": "scrap",
 		"color_a": Color(0.62, 0.66, 0.72), "color_b": Color(0.52, 0.56, 0.62) },

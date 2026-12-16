@@ -254,6 +254,14 @@ var quarrel_why: String = ""
 var quarrel_cd: float = 20.0     ## つぎに けんかできるまで(はじめは しない)
 var grudge: Dictionary = {}      ## まだ おこっている 相手の名前 → のこり秒
 var _avoid: Vector2 = Vector2.ZERO
+# ---- おもちゃ(scripts/farm/toys.gd が 決める)----
+var play_toy: int = 0            ## あそびに行く おもちゃの番号(0 = なし)
+var play_point: Vector2 = Vector2.ZERO
+var play_stage: int = 0          ## わっか:0 = 入り口へ / 1 = くぐる
+var play_side: float = 1.0
+var play_t: float = 0.0
+var play_cd: float = 6.0
+var toy_near: bool = false
 var _avoid_t: float = 0.0
 ## 触手ではたく:残り時間(> 0 でアニメ中)、向き、次に はたけるまで、ねらったサメ、この一振りが当たったか
 var whip_t: float = 0.0
@@ -862,7 +870,7 @@ func update(dt: float, pr: PackedInt32Array, gv: Vector2, ext: Vector2, world: N
 func _idle_calm() -> bool:
 	return state == State.SWIM and submerged > 0.8 and not grabbed and _foe_t <= 0.0 and not _was_hot \
 			and _danger_t <= 0.0 and burning_t <= 0.0 and drunk < 0.25 and hangover_t <= 0.0 \
-			and hp > 50.0 and food > 0.45 and hydration > 0.5 and whip_t <= 0.0 and rival == null
+			and hp > 50.0 and food > 0.45 and hydration > 0.5 and whip_t <= 0.0 and rival == null and play_toy == 0
 
 
 func _update_idle(dt: float, world: Node) -> void:
@@ -1113,6 +1121,9 @@ func mood_factors() -> Array:
 	# つかまれている
 	if state == State.GRABBED:
 		out.append(["つかまれている", 6.0 if p == Trait.LIVELY else (-20.0 if p == Trait.TIMID else -8.0)])
+	# おもちゃ
+	if toy_near and state == State.SWIM:
+		out.append(["おもちゃが そばにある", 8.0 if p == Trait.LIVELY else 3.0])
 	# けんか
 	if rival != null:
 		out.append(["%s と けんか中" % rival.nickname, -10.0])
@@ -1215,6 +1226,11 @@ func mood_reasons(n: int = 3) -> Array:
 		f.append([_mood_ev_why, _mood_ev])
 	f.sort_custom(func(a: Array, b: Array) -> bool: return absf(a[1]) > absf(b[1]))
 	return f.slice(0, n)
+
+
+## おなかが すいて エサを さがす くらい(くいしんぼう・食欲の 高い子は 早め)
+func wants_food() -> bool:
+	return food < (0.85 if personality == Trait.GLUTTON else 0.65) + (float(traits["appetite"]) - 1.0) * Genetics.APPETITE_SEEK
 
 
 # ---------------- けんか ----------------
@@ -1463,6 +1479,7 @@ func doom_ratio() -> float:
 func _decide(dt: float, gv: Vector2, world: Node) -> void:
 	_danger_t = maxf(_danger_t - dt, 0.0)
 	_avoid_t = maxf(_avoid_t - dt, 0.0)
+	play_cd = maxf(play_cd - dt, 0.0)
 	quarrel_cd = maxf(quarrel_cd - dt, 0.0)
 	for k in grudge.keys():
 		grudge[k] = float(grudge[k]) - dt
@@ -1547,8 +1564,7 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 					dir = tf.normalized() * 1.2 + dir * 0.5
 			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)。
 			# 少し空いているだけでも、近く(SNACK_RANGE)に エサが あれば つまみに行く
-			var seek_at := (0.85 if personality == Trait.GLUTTON else 0.65) + (float(traits["appetite"]) - 1.0) * Genetics.APPETITE_SEEK
-			var hungry := food < seek_at
+			var hungry := wants_food()
 			var snack := not hungry and food < SNACK_BELOW
 			if hungry or snack:
 				_food_search_t -= _action_t
@@ -1581,6 +1597,13 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 						say("ごはん!", 0.9)
 			else:
 				_food_target = null
+			# おもちゃで あそぶ(おなかが すいていて エサが 見つかっている時は ごはんが 先)
+			if play_toy != 0 and (not hungry or _food_target == null):
+				var tp := play_point - pos
+				if tp.length() > 1.0:
+					dir = tp.normalized() * 2.4 + dir * 0.2
+					_action_t = _rng.randf_range(0.35, 0.55)
+					_seek_pw = 1.2 if tp.length() > 12.0 else 0.8
 			# 暑い:まわりの水温をくらべて、涼しいほうへ(とても暑いと ごはんより優先)
 			var cool := _cool_dir(world)
 			if cool != Vector2.ZERO:

@@ -38,6 +38,7 @@ var _happy_label: Label
 var _event_label: Label
 var _event_bar: ProgressBar
 var _ink_bar: ProgressBar
+var _cat_count: int = 0
 var _ink_label: Label
 var _ink_rate: Label
 var _mat_info: Dictionary = {}          # 物質の名前 → {name, label, cost, color}
@@ -153,14 +154,15 @@ func build(materials: Array, categories: Array) -> void:
 	for m in materials:
 		_mat_info[m["name"]] = m
 	# 分類(親)ごとに1つのボタン。押すと 下に中の物質の枝が開く
+	_cat_count = categories.size()
 	for ci in categories.size():
 		var cat: Dictionary = categories[ci]
 		var items: Array = cat["items"]
 		var b := _swatch_button("", Color.WHITE)
 		# 分類が多い時は せまくする(上の帯が 画面の幅 1920 に おさまるように)
-		b.custom_minimum_size = Vector2(122 if categories.size() <= 5 else 94, 64)
+		b.custom_minimum_size = Vector2(122 if categories.size() <= 5 else (94 if categories.size() <= 7 else 84), 64)
 		if categories.size() > 5:
-			b.add_theme_font_size_override("font_size", 15)
+			b.add_theme_font_size_override("font_size", 15 if categories.size() <= 7 else 13)
 			b.clip_text = true
 		b.tooltip_text = "%s  [%d]" % [cat["label"], ci + 1]
 		mats.add_child(b)
@@ -204,7 +206,7 @@ func build(materials: Array, categories: Array) -> void:
 	mats.add_child(VSeparator.new())
 	for i in TOOLS.size():
 		var b := _swatch_button("%s\n%s" % [TOOLS[i][0], TOOLS[i][1]], Color(0.8, 0.8, 0.9))
-		b.custom_minimum_size = Vector2(78, 64)
+		b.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 74, 64)
 		var id := i + 1
 		b.pressed.connect(func() -> void: tool_selected.emit(id))
 		mats.add_child(b)
@@ -212,7 +214,7 @@ func build(materials: Array, categories: Array) -> void:
 	mats.add_child(VSeparator.new())
 	_speed_btn = _swatch_button("速さ\n×1  [T]", Color(1.0, 0.85, 0.4))
 	_speed_btn.toggle_mode = false
-	_speed_btn.custom_minimum_size = Vector2(78, 64)
+	_speed_btn.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 74, 64)
 	_speed_btn.tooltip_text = "時間の速さ(×1〜×4)"
 	_speed_btn.pressed.connect(func() -> void: speed_cycled.emit())
 	mats.add_child(_speed_btn)
@@ -409,7 +411,9 @@ func _refresh_category(ci: int) -> void:
 	b.add_theme_stylebox_override("pressed", on)
 	b.add_theme_stylebox_override("hover_pressed", on)
 	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	b.add_theme_font_size_override("font_size", 14 if (m["label"] as String).length() >= 6 else 15)
+	# 分類が 8 つ以上だと ボタンが せまいので 文字も 小さく
+	var fs := 15 if _cat_count <= 7 else 13
+	b.add_theme_font_size_override("font_size", fs - 1 if (m["label"] as String).length() >= 6 else fs)
 
 
 ## 分類のボタンを押した:その分類の物質を使い、中が2つ以上なら枝を開く(もう一度押すと閉じる)
