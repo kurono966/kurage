@@ -165,6 +165,8 @@ layout(push_constant, std430) uniform Params {
 #define PROBE_FIELDS 32u
 // くらげ の番号の数(falling_sand_sim.gd の MAX_CREATURES と同じ)。これより後の番号はサメなど
 #define CREATURE_SLOTS 100u
+// おもちゃの番号(falling_sand_sim.gd の TOY_SLOT_BASE と同じ)。おもちゃは エサを 食べずに おしのける
+#define TOY_SLOTS_FROM 118u
 
 // 自由粒子の種類
 #define PK_EMBER 0    // 火の粉:ふわっと昇って消える
@@ -1341,8 +1343,9 @@ void pass_body_write(uint i, bool mark) {
 	if (m != BOUNDARY && style_of(m) == ST_PLANT) return;
 	if (!conductive(m)) nc = with_charge(nc, 0u);
 	int b = beh(m);
-	bool movable = b == BEH_LIQUID || (!soft_pal(pal) && (b == BEH_POWDER || b == BEH_HEAVY));
-	if (!movable && !edible(m)) {
+	bool eats = edible(m) && id < TOY_SLOTS_FROM;
+	bool movable = b == BEH_LIQUID || (!soft_pal(pal) && (b == BEH_POWDER || b == BEH_HEAVY)) || (edible(m) && !eats);
+	if (!movable && !eats) {
 		// 触手は固いものや粉の中には描かない。体なら押し戻してもらう
 		if (!soft_pal(pal)) count_blocked(id, p);
 		return;
@@ -1351,7 +1354,7 @@ void pass_body_write(uint i, bool mark) {
 	// 両方が動かすと、押しのけた水やエサが2倍に増えてしまう
 	if (atomicCompSwap(src.cells[ci].x, cell.x, nc.x) != cell.x) return;
 	src.cells[ci].y = nc.y;
-	if (edible(m)) {
+	if (eats) {
 		atomicAdd(probe.v[id * PROBE_FIELDS + 25u], 1u);
 		return;
 	}

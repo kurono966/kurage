@@ -55,7 +55,7 @@ const MATERIALS := [
 	# 装置は 1 台の値段(セルごとではない)
 	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0], ["feeder", 200.0],
 	# おもちゃも 1 こ の値段
-	["toy_ball", 80.0], ["toy_hoop", 60.0],
+	["toy_ball", 80.0], ["toy_tunnel", 60.0],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
@@ -70,7 +70,7 @@ const CATEGORIES := [
 	# 装置:かみなり発電。発電機(避雷針つき)が かみなりを受けて ⚡ を 蓄電池に ためる。蓄電池をクリックして インクに変える
 	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "air_pump", "relay", "feeder"] },
 	# おもちゃ:くらげが あそぶ(つかむツールで 動かせる・消すツールで クリックすると しまう)
-	{ "label": "おもちゃ", "items": ["toy_ball", "toy_hoop"] },
+	{ "label": "おもちゃ", "items": ["toy_ball", "toy_tunnel"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
@@ -349,6 +349,8 @@ func _ready() -> void:
 	add_child(crabs)
 	crabs.setup(sim, creatures, CELL)
 	creatures.extra_bodies.append(crabs)
+	# おもちゃの体も 同じ格子に書く(体の番号 TOY_SLOT_BASE から)
+	creatures.extra_bodies.append(toys)
 	crabs.left.connect(func(cr: Dictionary, text: String) -> void:
 		if text != "":
 			popup(text, cr["pos"], Color(1.6, 0.9, 0.6)))
@@ -600,6 +602,7 @@ func _process(delta: float) -> void:
 	creatures.set_grab_target(cell)
 	sharks.set_grab_target(cell)
 	crabs.set_grab_target(cell)
+	toys.set_grab_target(cell)
 	_update_selection()
 	var card: Control = hud.creature_panel.card
 	hud.jelly_list.refresh(creatures.creatures, _selected, delta, card.global_position.y - 12.0 if card.visible else 1000.0)
@@ -1186,10 +1189,13 @@ func _place_toy(n: String, cell: Vector2) -> void:
 		sfx.play("noink")
 		popup("インクが足りない(%d いる)" % roundi(cost), cell, Color(1.6, 0.6, 0.6))
 		return
+	if toys.is_full():
+		popup("おもちゃは %d こまで" % FallingSandSim.MAX_TOYS, cell, Color(1.4, 0.8, 0.6))
+		return
 	ink -= cost
 	toys.place(n, cell)
 	sfx.play("place", 1.3, 0.0, 0.05)
-	popup("%s を置いた" % ("ボール" if n == "toy_ball" else "わっか"), cell + Vector2(0, -12), Color(1.5, 1.1, 1.4))
+	popup("%s を置いた" % ("ボール" if n == "toy_ball" else "トンネル"), cell + Vector2(0, -14), Color(1.5, 1.1, 1.4))
 
 
 ## おもちゃ:動かして、あそんだ できごとを 出す
@@ -1199,7 +1205,7 @@ func _update_toys(dt: float, cell: Vector2) -> void:
 			c.toy_near = false
 			c.play_toy = 0
 		return
-	for e in toys.update(dt, creatures, creatures.occ, current, cell, rng):
+	for e in toys.update(dt, creatures, current, sim.width, sim.height, rng):
 		var c: Creature = e["c"]
 		match e["type"]:
 			"kick":
@@ -1215,9 +1221,9 @@ func _update_toys(dt: float, cell: Vector2) -> void:
 				sfx.play("click", randf_range(1.2, 1.4), -4.0, 0.05)
 				if rally >= 3:
 					popup("ラリー %d!" % rally, e["toy"]["pos"] + Vector2(0, -10), Color(1.6, 1.3, 0.7))
-			"hoop":
+			"tunnel":
 				c.say(["くぐった♪", "わ〜い!", "いぇい!"][rng.randi() % 3], 1.1)
-				c.mood_event(5.0, "わっかを くぐった")
+				c.mood_event(5.0, "トンネルを くぐった")
 				sfx.play("ready", randf_range(1.2, 1.4), -6.0, 0.05)
 			"giveup":
 				if c.emote_t <= 0.0:
@@ -2193,12 +2199,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			if tool == Tool.ERASE and mb.pressed and not hud.mouse_over_ui():
 				var ty: Dictionary = toys.toy_at(_mouse_cell())
 				if not ty.is_empty():
-					var back: float = ToysScript.BALL_COST if ty["kind"] == "ball" else ToysScript.HOOP_COST
+					var back: float = ToysScript.BALL_COST if ty["kind"] == "ball" else ToysScript.TUNNEL_COST
 					back *= 0.5
 					toys.remove(ty)
 					ink = minf(ink + back, ink_max())
 					sfx.play("erase", 1.2, -4.0, 0.05)
-					popup("%s を しまった(インク +%d)" % ["ボール" if ty["kind"] == "ball" else "わっか", roundi(back)], _mouse_cell(), Color(0.9, 1.2, 1.5))
+					popup("%s を しまった(インク +%d)" % ["ボール" if ty["kind"] == "ball" else "トンネル", roundi(back)], _mouse_cell(), Color(0.9, 1.2, 1.5))
 					return
 			if tool == Tool.GRAB:
 				if mb.pressed:
@@ -2744,7 +2750,7 @@ func _draw_fx() -> void:
 	_draw_current_arrow()
 	var ghost: String = material_name if tool == Tool.MATERIAL and not hud.mouse_over_ui() and not (_paused or over) else ""
 	power.draw(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ink >= PowerScript.cost_of(ghost))
-	toys.draw(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ToysScript.is_toy(ghost) and ink >= ToysScript.cost_of(ghost))
+	toys.draw_ghost(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ToysScript.is_toy(ghost) and ink >= ToysScript.cost_of(ghost))
 	_draw_highlight()
 	var wv := breeze + _wind_extra
 	var wl := wv.length()

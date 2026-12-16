@@ -64,9 +64,12 @@ static func encode_rel(out: PackedInt32Array, d: Vector2i, col: int, slot: int) 
 
 ## くらげ の数の上限(sand_sim.glsl の CREATURE_SLOTS と同じにする)
 const MAX_CREATURES := 100
-## 格子に体を書きこめる数(くらげ 100 + サメ 8 + カニ 10)。MAX_CREATURES 番からは くらげ以外(色を染めない)。
+## 格子に体を書きこめる数(くらげ 100 + サメ 8 + カニ 10 + おもちゃ 12)。MAX_CREATURES 番からは くらげ以外(色を染めない)。
 ## 生き物番号はセルの寿命の欄(8bit)に 番号+1 で入るので 254 まで
-const MAX_BODY_SLOTS := 118
+const MAX_BODY_SLOTS := 130
+## おもちゃの 体の番号(sand_sim.glsl の TOY_SLOTS_FROM と同じ。おもちゃは エサを 食べない)
+const TOY_SLOT_BASE := 118
+const MAX_TOYS := 12
 ## 生き物ごとの情報(creature_info)の数:位置 x,y / 速さ x,y / 温度 / 半分の大きさ x,y / 色 / 体の原点 x,y / (空き 2)
 const INFO_STRIDE := 12
 ## 体のドットの数の上限。1ドット = 2つの整数(位置 / 色と生き物番号。encode_pix)
