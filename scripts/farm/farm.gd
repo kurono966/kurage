@@ -384,6 +384,7 @@ func _ready() -> void:
 		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"], "unit": "" if PowerScript.is_device(m[0]) else "/1" })
 	hud.build(mats, CATEGORIES)
 	hud.eco_panel.eco = eco
+	hud.eco_panel.highlight_requested.connect(_on_highlight)
 	hud.evo_panel.population = population
 	hud.evo_panel.creatures = creatures
 	hud.speed_cycled.connect(_cycle_speed)
@@ -444,6 +445,7 @@ func _new_game(seed: int = -1) -> void:
 	tank_seed = seed if seed >= 0 else TankGen.random_seed(rng)
 	_set_paused(false)
 	hud.close_dialog()
+	_set_highlight("")
 	over = false
 	_dev_used = hud.dev_panel.visible
 	day = 1
@@ -1273,6 +1275,7 @@ func _update_power(dt: float) -> void:
 	power.update_solar(dt, creatures.occ, sun_weather())
 	_pump_boost = power.update_pumps(dt, creatures.occ, eco.oxygen)
 	_update_feeders(dt)
+	_update_highlight(dt)
 	# 動いている ポンプは エアストーンと同じく 上向きの 水流も つくる
 	for d in power.devices:
 		if d["kind"] == "pump" and d.get("state", "") == "pump":
@@ -1513,6 +1516,60 @@ func _update_fire_watch(counts: PackedInt32Array) -> void:
 	elif _fire_alarm and fire_cells < FIRE_CALM:
 		_fire_alarm = false
 		hud.banner("火が消えた", "", Color(0.8, 1.2, 0.9), 1.2)
+
+
+## 生態系の帯・図で えらんだ物を 画面で 点滅させる(もう一度 えらぶと やめる。HIGHLIGHT_TIME 秒で 自動で やめる)
+const HIGHLIGHT_TIME := 10.0
+const HIGHLIGHT_MAT := { "snow": "marine_snow", "phyto": "plankton", "zoo": "daphnia" }
+const HIGHLIGHT_NAME := { "snow": "マリンスノー", "phyto": "植物プランクトン", "zoo": "動物プランクトン", "jelly": "くらげ" }
+var _hl_key: String = ""
+var _hl_t: float = 0.0
+
+
+func _on_highlight(key: String) -> void:
+	if key == _hl_key:
+		_set_highlight("")
+		return
+	match key:
+		"nutrient":
+			hud.toast("栄養塩は 水に とけていて 見えない(数だけ わかる)", Color(0.95, 0.85, 0.5))
+			return
+		"oxygen":
+			hud.toast("酸素は 水に とけていて 見えない(水面の 泡や 水草が ふやす)", Color(0.55, 0.8, 1.0))
+			return
+	_set_highlight(key)
+	var n: int = creatures.creatures.size() if key == "jelly" else int({ "snow": eco.snow, "phyto": eco.phyto, "zoo": eco.zoo }[key])
+	hud.toast("%s を 点滅中(%d)  もう一度 クリックで やめる" % [HIGHLIGHT_NAME[key], n], Color(1.0, 0.85, 0.35))
+	sfx.play("grab", 1.5, -8.0)
+
+
+func _set_highlight(key: String) -> void:
+	_hl_key = key
+	_hl_t = HIGHLIGHT_TIME
+	sim.highlight_mat = MaterialDB.id_of(HIGHLIGHT_MAT[key]) if HIGHLIGHT_MAT.has(key) else 0
+	hud.eco_panel.active_key = key
+	hud.eco_panel._refresh_t = 0.0
+
+
+func _update_highlight(dt: float) -> void:
+	if _hl_key == "":
+		return
+	_hl_t -= dt
+	if _hl_t <= 0.0:
+		_set_highlight("")
+
+
+## くらげを えらんだ時:まわりに 黄色い 光の わが ひろがる
+func _draw_highlight() -> void:
+	if _hl_key != "jelly":
+		return
+	var tm := Time.get_ticks_msec() / 1000.0
+	var pulse := 0.5 + 0.5 * sin(tm * 9.0)
+	for c in creatures.creatures:
+		var r: float = (c.half_size.length() + 3.0) * CELL
+		var ph := fmod(tm * 1.2, 1.0)
+		_fx.draw_arc(c.pos * CELL, r, 0.0, TAU, 32, Color(2.2, 1.7, 0.35, 0.45 + 0.5 * pulse), CELL * 0.6)
+		_fx.draw_arc(c.pos * CELL, r * (1.0 + ph * 0.8), 0.0, TAU, 32, Color(2.2, 1.7, 0.35, 0.5 * (1.0 - ph)), CELL * 0.4)
 
 
 ## くらげの おなかの へいきん(いなければ 1)
@@ -2576,6 +2633,7 @@ func _draw_fx() -> void:
 	_draw_current_arrow()
 	var ghost: String = material_name if tool == Tool.MATERIAL and not hud.mouse_over_ui() and not (_paused or over) else ""
 	power.draw(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ink >= PowerScript.cost_of(ghost))
+	_draw_highlight()
 	var wv := breeze + _wind_extra
 	var wl := wv.length()
 	if wl > 0.02:

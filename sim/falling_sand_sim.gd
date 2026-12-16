@@ -174,6 +174,9 @@ var sun_power: float = 0.0
 var night: float = 0.0
 var dusk: float = 0.0
 var _sky_sent := Vector2(-1.0, -1.0)
+## 画面で 点滅させる 物質の番号(0 = なし)
+var highlight_mat: int = 0
+var _hl_sent: int = -1
 ## 生き物ごとに 8 float:中心 xy, 速度 xy, 体温, 横半径, 縦半径, 0
 var creature_info: PackedFloat32Array = PackedFloat32Array()
 var occ_size: Vector2i
@@ -490,10 +493,11 @@ func _rt_frame(params: Dictionary) -> void:
 		_rd.buffer_clear(_cur_buf, 0, _current_size() * 8)
 	var sun: float = params["sun"]
 	var sky := Vector2(night, dusk)
-	if sun != _sun_sent or absf(sky.x - _sky_sent.x) > 0.002 or absf(sky.y - _sky_sent.y) > 0.002:
+	if sun != _sun_sent or absf(sky.x - _sky_sent.x) > 0.002 or absf(sky.y - _sky_sent.y) > 0.002 or highlight_mat != _hl_sent:
 		_sun_sent = sun
 		_sky_sent = sky
-		var sb := PackedFloat32Array([sun, sky.x, sky.y, 0.0]).to_byte_array()
+		_hl_sent = highlight_mat
+		var sb := PackedFloat32Array([sun, sky.x, sky.y, float(highlight_mat)]).to_byte_array()
 		_rd.buffer_update(_sun_buf, 0, sb.size(), sb)
 	_rd.buffer_clear(_stat_buf, 0, MaterialDB.MAX_MATERIALS * 4)
 	# 物質の値の書きかえ(生態系が 確率を変える。set_material_value)

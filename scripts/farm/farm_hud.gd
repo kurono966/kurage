@@ -466,8 +466,15 @@ func set_breed(text: String, warn: bool) -> void:
 
 
 ## 小さな おしらせ(上の帯の下、まん中に ふわっと出て 消える。朝・夕方・夜 など)
+var _toast: PanelContainer
+
+
 func toast(text: String, col: Color) -> void:
+	# 前の おしらせが 出ていたら 消して 入れかえる(かさならないように)
+	if is_instance_valid(_toast):
+		_toast.queue_free()
 	var p := PanelContainer.new()
+	_toast = p
 	var st := UiStyle.box(Color(0.05, 0.07, 0.13, 0.7), 18, 10, Color(col, 0.55))
 	st.content_margin_left = 22
 	st.content_margin_right = 22

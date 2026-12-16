@@ -47,7 +47,8 @@ layout(set = 0, binding = 17, std430) restrict readonly buffer Current { vec2 v[
 // 日ざし:power は水面が1ステップに温まる度数(0 なら日ざしなし)。col[x] は列ごとの光の届き方(pass_sun が書く)
 //   bit 0-9:水面(光が最初に液体に入る行)  10-19:光が止まる行(固体・粉)  20-29:最初のガラスの行(1023 = なし)
 // night:夜の暗さ(0 = 昼 / 1 = 夜)、dusk:朝焼け・夕焼けの強さ(0..1)。どちらも 0 なら いつもの絵(タイトル・ラボ)
-layout(set = 0, binding = 18, std430) restrict buffer Sun { float power; float night; float dusk; float pad2; uint col[]; } sunb;
+// hl:点滅させる物質の番号(0 = なし。生態系の帯などで えらんだ物を 画面で さがしやすくする)
+layout(set = 0, binding = 18, std430) restrict buffer Sun { float power; float night; float dusk; float hl; uint col[]; } sunb;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 size;
@@ -2138,6 +2139,24 @@ void pass_render(ivec2 p) {
 		// 朝・昼・夕方・夜の明るさ(生き物は 少し 明るめに残す)。夜は まわりの光の照り返しを 少し足す
 		vec3 a2 = style == ST_SPRITE ? mix(amb, vec3(1.0), 0.45) : amb;
 		col = col * a2 + light * 0.35 * night + emit;
+	}
+
+	// えらんだ物質を 点滅させる(まわり 1 セルも 少し光らせて、小さな つぶでも 見つけやすく)
+	int hlm = int(sunb.hl + 0.5);
+	if (hlm > 0) {
+		float pulse = 0.5 + 0.5 * sin(pc.time * 9.0);
+		vec3 hc = vec3(2.2, 1.7, 0.35);
+		if (int(m) == hlm) {
+			col = mix(col, hc, 0.45 + 0.5 * pulse);
+		} else {
+			bool near = false;
+			for (int dy = -1; dy <= 1 && !near; dy++) {
+				for (int dx = -1; dx <= 1; dx++) {
+					if ((dx != 0 || dy != 0) && int(mat_at(p + ivec2(dx, dy))) == hlm) { near = true; break; }
+				}
+			}
+			if (near) col = mix(col, hc, 0.4 * pulse);
+		}
 	}
 
 	// 自由粒子の残像を足し、次のフレームに向けて減衰させる

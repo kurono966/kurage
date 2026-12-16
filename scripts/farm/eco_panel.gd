@@ -18,6 +18,11 @@ const ITEMS := [
 	["oxygen", "酸素", Color(0.55, 0.8, 1.0)],
 ]
 const STRIP_W := 600.0
+## 名前をクリックすると 画面で さがす(点滅)。くらげ / マリンスノー / 植物・動物プランクトン は 見える。栄養塩・酸素は 水に とけていて 見えない
+signal highlight_requested(key: String)
+var active_key: String = ""
+var _meta_frame: int = -1
+var _node_rects: Array = []      # [[key, Rect2]](くわしい表示の めぐりの図の 箱)
 const DETAIL_SIZE := Vector2(600, 600)
 
 var eco                      # ecosystem.gd
@@ -39,9 +44,11 @@ func _ready() -> void:
 	strip.position = Vector2(1920 - 24 - STRIP_W, 112)
 	strip.mouse_filter = Control.MOUSE_FILTER_STOP
 	strip.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	strip.tooltip_text = "クリック(O キー)で 生態系のようす"
+	strip.tooltip_text = "名前を クリックで 画面の中の その物を 点滅させる / それ以外を クリック(O キー)で 生態系のようす"
 	strip.gui_input.connect(func(e: InputEvent) -> void:
 		if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+			if Engine.get_process_frames() == _meta_frame:
+				return
 			toggle())
 	add_child(strip)
 	_strip_label = RichTextLabel.new()
@@ -49,7 +56,11 @@ func _ready() -> void:
 	_strip_label.fit_content = true
 	_strip_label.scroll_active = false
 	_strip_label.autowrap_mode = TextServer.AUTOWRAP_OFF
-	_strip_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_strip_label.mouse_filter = Control.MOUSE_FILTER_PASS
+	_strip_label.meta_underlined = false
+	_strip_label.meta_clicked.connect(func(meta: Variant) -> void:
+		_meta_frame = Engine.get_process_frames()
+		highlight_requested.emit(str(meta)))
 	_strip_label.add_theme_font_size_override("normal_font_size", 16)
 	strip.add_child(_strip_label)
 	detail = Control.new()
@@ -58,6 +69,12 @@ func _ready() -> void:
 	detail.position = Vector2(1920 - 24 - DETAIL_SIZE.x, 160)
 	detail.mouse_filter = Control.MOUSE_FILTER_STOP
 	detail.draw.connect(_draw_detail)
+	detail.gui_input.connect(func(e: InputEvent) -> void:
+		if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+			for nr in _node_rects:
+				if (nr[1] as Rect2).has_point(e.position):
+					highlight_requested.emit(nr[0])
+					return)
 	detail.visible = false
 	add_child(detail)
 
@@ -84,7 +101,11 @@ func _process(delta: float) -> void:
 		var key: String = it[0]
 		var col: Color = it[2]
 		var short: String = { "snow": "❄", "nutrient": "栄", "phyto": "植", "zoo": "動", "oxygen": "O₂" }[key]
-		parts.append("[color=#%s]%s[/color] %s%s" % [col.to_html(false), short, _value_text(key), _arrow_bb(key)])
+		var item := "[color=#%s]%s[/color] %s%s" % [col.to_html(false), short, _value_text(key), _arrow_bb(key)]
+		# えらんでいる物は 明るい わくで かこむ
+		if key == active_key:
+			item = "[bgcolor=#ffd84a40]%s[/bgcolor]" % item
+		parts.append("[url=%s]%s[/url]" % [key, item])
 	var w: PackedStringArray = eco.warnings()
 	var head := "[color=#%s]⚠[/color] " % WARN.to_html(false) if w.size() > 0 else ""
 	_strip_label.text = head + "   ".join(parts)
@@ -138,6 +159,7 @@ func _draw_detail() -> void:
 	c.draw_style_box(_box(BG, 10, 0), Rect2(Vector2.ZERO, DETAIL_SIZE))
 	_text(c, Vector2(18, 34), "水そうの生態系", 24, TEXT)
 	_text(c, Vector2(DETAIL_SIZE.x - 150, 32), "水温 %d℃" % roundi(eco.water_temp), 17, DIM)
+	_text(c, Vector2(18, 58), "箱を クリックすると 水そうの中で 点滅して 見つけやすくなる", 13, DIM)
 	# ---- めぐりの図(わの形)----
 	var center := Vector2(DETAIL_SIZE.x / 2.0, 205)
 	var rx := 215.0
@@ -157,6 +179,8 @@ func _draw_detail() -> void:
 		"食べて増える",
 		"食べる %d/分" % roundi(eco.eaten_rate * 60.0),
 	]
+	var keys := ["jelly", "snow", "nutrient", "phyto", "zoo"]
+	_node_rects.clear()
 	var pts: Array[Vector2] = []
 	for i in nodes.size():
 		var a := -PI / 2.0 + TAU * i / nodes.size()
@@ -177,7 +201,13 @@ func _draw_detail() -> void:
 		var nd: Array = nodes[i]
 		var p: Vector2 = pts[i]
 		var r := Rect2(p - Vector2(70, 26), Vector2(140, 52))
-		c.draw_style_box(_box(Color(nd[1], 0.16), 8, 0), r)
+		_node_rects.append([keys[i], r])
+		var nb := _box(Color(nd[1], 0.16), 8, 0)
+		if keys[i] == active_key:
+			# えらんでいる物:黄色く 光る わく
+			nb.border_color = Color(1.0, 0.85, 0.3, 0.9)
+			nb.set_border_width_all(2)
+		c.draw_style_box(nb, r)
 		var lw := _font.get_string_size(nd[0], HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
 		_text(c, Vector2(p.x - lw / 2.0, p.y - 4), nd[0], 15, nd[1])
 		var vw := _font.get_string_size(nd[2], HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x
