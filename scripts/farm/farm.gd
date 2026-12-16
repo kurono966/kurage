@@ -2179,6 +2179,13 @@ func _unhandled_input(event: InputEvent) -> void:
 		var e := event as InputEventMouseButton
 		if e.pressed and (e.button_index == MOUSE_BUTTON_WHEEL_UP or e.button_index == MOUSE_BUTTON_WHEEL_DOWN):
 			var up := e.button_index == MOUSE_BUTTON_WHEEL_UP
+			# うごかすツール(円):ホイールで 円の 大きさ(拡大縮小は Ctrl+ホイール)
+			if tool == Tool.MOVE and mover.is_quick() and not (_paused or over):
+				if e.ctrl_pressed:
+					zoom_at(cam.zoom.x * (ZOOM_STEP if up else 1.0 / ZOOM_STEP), get_global_mouse_position())
+				else:
+					mover.change_radius(up)
+				return
 			if e.ctrl_pressed:
 				if not (_paused or over):
 					sim.brush_radius = clampf(sim.brush_radius + (1.0 if up else -1.0), 1.0, 14.0)
@@ -2920,7 +2927,8 @@ func _update_cursor() -> void:
 	cur.position = mouse
 	cur.kind = BrushCursor.Kind.BRUSH
 	cur.erase = _erasing or tool == Tool.ERASE or (_shape_anchor != null and _shape_erase)
-	cur.radius = (1.5 if tool == Tool.GRAB or tool == Tool.INSPECT or tool == Tool.MOVE else (current_radius() if tool == Tool.CURRENT else sim.brush_radius)) * CELL
+	var move_r: float = mover.radius if mover.is_quick() and mover.state == MoverScript.St.IDLE else 1.5
+	cur.radius = (move_r if tool == Tool.MOVE else 1.5 if tool == Tool.GRAB or tool == Tool.INSPECT else (current_radius() if tool == Tool.CURRENT else sim.brush_radius)) * CELL
 	cur.wind_dir = Vector2.ZERO
 	cur.anchor = null
 	if _shape_anchor != null:

@@ -1,8 +1,9 @@
 extends RefCounted
-## うごかすツール:範囲を 円・四角・なげなわ で えらび、中の 物質を ドラッグで べつの場所へ うごかす。
-##   1. 何もない所から ドラッグ:範囲を えらぶ(円は まん中から 外へ、四角は かどから かどへ、なげなわは ぐるっと かこむ)
-##   2. えらんだ 範囲の中から ドラッグ:うごかす先に 物質の かげ(ドット)が ついてくる。はなすと うごく
-##   3. 右クリック・ほかの ツール:えらぶのを やめる。もう一度 V で 形を かえる
+## うごかすツール:範囲の 中の 物質を ドラッグで べつの場所へ うごかす。形は 円・四角・なげなわ(もう一度 V で かえる)。
+##   円:ホイールで 円の 大きさを かえ、クリックして そのまま ドラッグ すると、マウスの まわりの 円の中が すぐ うごく(はなすと おく)
+##   四角・なげなわ:1. 何もない所から ドラッグで 範囲を えらぶ(四角は かどから かどへ、なげなわは ぐるっと かこむ)
+##                  2. えらんだ 範囲の中から ドラッグで うごかす。続けて 何回でも うごかせる
+##   どちらも ドラッグ中は うごかす先に 物質の かげ(ドット)が ついてくる。右クリック・ほかの ツールで やめる
 ## うごくのは 空気でない セルだけ(水・砂・木・氷・植物…)。うごかした 後の 元の場所は 空気になり、
 ## うごかす先の 物は 上書きされる。こわれない壁・生き物の体は うごかさず、その上にも 書かない(書けない セルは 元の場所に のこる)。
 ## 装置は 本体が ぜんぶ 範囲に 入っている時だけ いっしょに うごく(とちゅうで 切れた 装置の セルは のこす)。
@@ -15,8 +16,12 @@ const SHAPE_NAMES := ["円", "四角", "なげなわ"]
 enum St { IDLE, SELECTING, SELECTED, DRAGGING, WAITING }
 const MIN_SIZE := 2.0           # これより 小さい 範囲は えらばない(セル)
 const MAX_CELLS := 60000        # 一度に うごかせる セルの数
+const RADIUS_MIN := 2.0         # 円の 大きさ(半径・セル)
+const RADIUS_MAX := 60.0
 
 var shape: int = Shape.CIRCLE
+## 円の 半径(ホイールで かえる)
+var radius: float = 10.0
 var state: int = St.IDLE
 var farm: Node
 ## えらんだ 範囲(セルの 座標)。円:_center, _r / 四角:_rect / なげなわ:_poly
@@ -46,6 +51,17 @@ func shape_name() -> String:
 func next_shape() -> void:
 	shape = (shape + 1) % SHAPE_NAMES.size()
 	cancel()
+
+
+## ホイール:円を 大きく(up)・小さく
+func change_radius(up: bool) -> void:
+	var step := maxf(1.0, radius * 0.12)
+	radius = clampf(radius + (step if up else -step), RADIUS_MIN, RADIUS_MAX)
+
+
+## 円で、マウスの まわりを すぐ うごかす 形か
+func is_quick() -> bool:
+	return shape == Shape.CIRCLE
 
 
 func cancel() -> void:
@@ -120,6 +136,11 @@ func _shift_selection(off: Vector2) -> void:
 func press(cell: Vector2) -> void:
 	if state == St.WAITING:
 		return
+	# 円:マウスの まわりを その場で えらんで すぐ ドラッグ
+	if is_quick():
+		_center = cell
+		_r = radius
+		state = St.SELECTED
 	if state == St.SELECTED and contains(cell):
 		state = St.DRAGGING
 		_grab_from = cell
@@ -158,7 +179,7 @@ func release(cell: Vector2) -> void:
 		St.DRAGGING:
 			update(cell)
 			if offset == Vector2i.ZERO:
-				state = St.SELECTED
+				state = St.IDLE if is_quick() else St.SELECTED
 				_ghost = null
 				return
 			state = St.WAITING
@@ -269,7 +290,7 @@ func _on_cells_apply(data: PackedByteArray, off: Vector2i) -> void:
 				src.append(y * w + x)
 	if src.size() > MAX_CELLS:
 		farm.popup("大きすぎて うごかせない(%d セルまで)" % MAX_CELLS, Vector2(_grab_from) + Vector2(off), Color(1.5, 0.7, 0.6))
-		state = St.SELECTED
+		state = St.IDLE if is_quick() else St.SELECTED
 		_ghost = null
 		return
 	# 書けるか:うごかす先が 世界の中で、こわれない壁・体・うごかない 装置 でない
@@ -339,7 +360,8 @@ func _on_cells_apply(data: PackedByteArray, off: Vector2i) -> void:
 	last_moved = placed.size()
 	last_blocked = blocked
 	_shift_selection(fo)
-	state = St.SELECTED
+	# 円は 1 回ごとに おわり(次の クリックで また マウスの まわりを うごかす)
+	state = St.IDLE if is_quick() else St.SELECTED
 	_ghost = null
 	var msg := "%d セル うごかした" % placed.size()
 	if carried > 0:
@@ -348,7 +370,7 @@ func _on_cells_apply(data: PackedByteArray, off: Vector2i) -> void:
 		msg += "(装置 %d)" % devs.size()
 	if blocked > 0:
 		msg += "  %d セルは 先が ふさがっていて のこした" % blocked
-	farm.popup(msg, _center if shape == Shape.CIRCLE else Vector2(bounds().get_center()), Color(0.9, 1.3, 1.6))
+	farm.popup(msg, (_center if shape == Shape.CIRCLE else Vector2(bounds().get_center())) + Vector2(0, -_r - 4.0 if shape == Shape.CIRCLE else -4.0), Color(0.9, 1.3, 1.6))
 	farm.sfx.play("place", 0.8, -2.0)
 
 
