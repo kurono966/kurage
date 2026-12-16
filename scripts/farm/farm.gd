@@ -17,6 +17,7 @@ const CrabsScript := preload("res://scripts/creatures/crabs.gd")
 const EcosystemScript := preload("res://scripts/farm/ecosystem.gd")
 const PopulationScript := preload("res://scripts/farm/population.gd")
 const CurrentViewScript := preload("res://scripts/farm/current_view.gd")
+const MoverScript := preload("res://scripts/farm/mover.gd")
 const PowerScript := preload("res://scripts/farm/power.gd")
 const ToysScript := preload("res://scripts/farm/toys.gd")
 const FarmSave := preload("res://scripts/farm/farm_save.gd")
@@ -46,7 +47,7 @@ const LIGHTNING_DAMAGE := 600
 ## 避雷針:まわりより高く突き出た金属は、先端から 45° の円すいの中に落ちるかみなりを引き寄せる(左右は最大この距離まで)
 const ROD_REACH := 80.0
 
-enum Tool { MATERIAL, ERASE, GRAB, INSPECT, CURRENT }
+enum Tool { MATERIAL, ERASE, GRAB, INSPECT, CURRENT, MOVE }
 
 ## [物質名, 1セルあたりのインク]
 const MATERIALS := [
@@ -202,6 +203,8 @@ var tent_record: float = 0.0
 var _tent_best_ever: float = 0.0
 
 var _fx: Node2D
+## うごかすツール(範囲を えらんで 物質を うごかす)
+var mover: RefCounted
 var _strikes: Array[Dictionary] = []   # かみなりの予告 {x, t}
 ## 爆弾低気圧:落ちてくる爆弾 {pos, vel, landed(当たって火がついた), fuse(のこり秒), wet(水に入ってからの のこり秒。-1 = まだ)}
 var _bombs: Array[Dictionary] = []
@@ -398,6 +401,9 @@ func _ready() -> void:
 
 	_fx = Node2D.new()
 	_fx.z_index = 7
+	# うごかすツールの かげ(ドット)を くっきり
+	_fx.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	mover = MoverScript.new(self)
 	_fx.draw.connect(_draw_fx)
 	add_child(_fx)
 
@@ -430,9 +436,7 @@ func _ready() -> void:
 		sfx.play("click")
 		material_name = n
 		_set_tool(Tool.MATERIAL))
-	hud.tool_selected.connect(func(id: int) -> void:
-		sfx.play("click")
-		_set_tool(id))
+	hud.tool_selected.connect(_on_tool_button)
 	hud.resume_requested.connect(func() -> void:
 		sfx.play("click")
 		_set_paused(false))
@@ -603,6 +607,8 @@ func _process(delta: float) -> void:
 	sharks.set_grab_target(cell)
 	crabs.set_grab_target(cell)
 	toys.set_grab_target(cell)
+	if tool == Tool.MOVE:
+		mover.update(cell)
 	_update_selection()
 	var card: Control = hud.creature_panel.card
 	hud.jelly_list.refresh(creatures.creatures, _selected, delta, card.global_position.y - 12.0 if card.visible else 1000.0)
@@ -2145,6 +2151,13 @@ func _unhandled_input(event: InputEvent) -> void:
 				_set_tool(Tool.GRAB)
 			KEY_R:
 				_set_tool(Tool.INSPECT)
+			KEY_V:
+				# うごかす。もう一度 押すと 形(円・四角・なげなわ)を かえる
+				if tool == Tool.MOVE:
+					_cycle_move_shape()
+					sfx.play("click")
+				else:
+					_set_tool(Tool.MOVE)
 			KEY_Z:
 				reset_view()
 			_:
@@ -2216,6 +2229,13 @@ func _unhandled_input(event: InputEvent) -> void:
 					sfx.play("erase", 1.2, -4.0, 0.05)
 					popup("%s を しまった(インク +%d)" % ["ボール" if ty["kind"] == "ball" else "トンネル", roundi(back)], _mouse_cell(), Color(0.9, 1.2, 1.5))
 					return
+			if tool == Tool.MOVE:
+				if mb.pressed:
+					if not hud.mouse_over_ui():
+						mover.press(_mouse_cell())
+				else:
+					mover.release(_mouse_cell())
+				return
 			if tool == Tool.GRAB:
 				if mb.pressed:
 					_grab_at(_mouse_cell())
@@ -2241,6 +2261,10 @@ func _unhandled_input(event: InputEvent) -> void:
 				return
 			_on_button(mb, tool == Tool.ERASE)
 		MOUSE_BUTTON_RIGHT:
+			if tool == Tool.MOVE:
+				if mb.pressed and mover.state != MoverScript.St.WAITING:
+					mover.cancel()
+				return
 			if tool == Tool.CURRENT:
 				return   # 右ボタンは流れを しずめる(_update_current)
 			if tool == Tool.ERASE:
@@ -2255,6 +2279,22 @@ func _unhandled_input(event: InputEvent) -> void:
 			# ふだんの右クリック:スポイト(マウスの下の物質をえらぶ)
 			if mb.pressed:
 				_spoit()
+
+
+## 上の帯の ツールの ボタン。うごかすツールを 使っている時に もう一度 押すと 形を かえる
+func _on_tool_button(id: int) -> void:
+	sfx.play("click")
+	if id == Tool.MOVE and tool == Tool.MOVE:
+		_cycle_move_shape()
+		hud.select_tool(id)
+		return
+	_set_tool(id)
+
+
+func _cycle_move_shape() -> void:
+	mover.next_shape()
+	hud.set_tool_sub(Tool.MOVE, "%s [V]" % mover.shape_name())
+	popup("うごかす:%s で えらぶ" % mover.shape_name(), _mouse_cell(), Color(0.9, 1.3, 1.6))
 
 
 ## つかむ:くらげ → サメ → カニ の順に、マウスの下にいるものをつかむ。つかめたら true
@@ -2552,6 +2592,8 @@ func _no_ink(cell: Vector2) -> void:
 
 func _set_tool(t: int) -> void:
 	tool = t
+	if t != Tool.MOVE:
+		mover.cancel()
 	if t == Tool.MATERIAL:
 		hud.select_material(material_name)
 	else:
@@ -2762,6 +2804,7 @@ func _draw_fx() -> void:
 	power.draw(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ink >= PowerScript.cost_of(ghost))
 	toys.draw_ghost(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ToysScript.is_toy(ghost) and ink >= ToysScript.cost_of(ghost))
 	_draw_highlight()
+	mover.draw(_fx, CELL)
 	var wv := breeze + _wind_extra
 	var wl := wv.length()
 	if wl > 0.02:
@@ -2859,7 +2902,7 @@ func _update_cursor() -> void:
 	cur.position = mouse
 	cur.kind = BrushCursor.Kind.BRUSH
 	cur.erase = _erasing or tool == Tool.ERASE or (_shape_anchor != null and _shape_erase)
-	cur.radius = (1.5 if tool == Tool.GRAB or tool == Tool.INSPECT else (current_radius() if tool == Tool.CURRENT else sim.brush_radius)) * CELL
+	cur.radius = (1.5 if tool == Tool.GRAB or tool == Tool.INSPECT or tool == Tool.MOVE else (current_radius() if tool == Tool.CURRENT else sim.brush_radius)) * CELL
 	cur.wind_dir = Vector2.ZERO
 	cur.anchor = null
 	if _shape_anchor != null:

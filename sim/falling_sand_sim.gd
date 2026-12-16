@@ -188,6 +188,8 @@ var _stamps: Array[Dictionary] = []
 ## セーブ用:セルを まるごと読む たのみ(読めたら Callable に data を渡す)と、ロードで 書きこむ セル
 var _cell_reqs: Array[Callable] = []
 var _pending_cells: PackedByteArray = PackedByteArray()
+## セルの 一部の 書きかえ(write_cells)。[はじめの セルの番号, 8 バイト × n] の ならび
+var _pending_writes: Array = []
 var _explosions: Array[Dictionary] = []
 var _pushes: Array[Dictionary] = []
 
@@ -269,6 +271,25 @@ func load_cells(data: PackedByteArray) -> bool:
 	return true
 
 
+## セルを 一部だけ 書きかえる(うごかすツール)。runs = [[はじめの セルの番号(y × width + x), PackedByteArray(8 バイト × n)], ...]。
+## 次のフレームで 両方の バッファに 書く。はみだす物・知らない物質は すてる
+func write_cells(runs: Array) -> void:
+	var total := width * height
+	var n := MaterialDB.all().size()
+	for r in runs:
+		var at: int = r[0]
+		var b: PackedByteArray = r[1]
+		if at < 0 or b.size() % 8 != 0 or at + b.size() / 8 > total:
+			continue
+		var ok := true
+		for i in range(0, b.size(), 8):
+			if b[i] >= n:
+				ok = false
+				break
+		if ok:
+			_pending_writes.append([at, b])
+
+
 ## 直線・矩形などを一度だけ置く(確率を無視して隙間なく塗る)
 func stamp(mode: int, shape: int, from: Vector2, to: Vector2, radius: float, material: int, flags: int = STAMP_SOLID) -> void:
 	# 置く物質(と「同じ物質だけ消す」の対象)は実在する番号だけ受ける。
@@ -343,6 +364,8 @@ func _process(delta: float) -> void:
 		_pushes = []
 	var cell_reqs := _cell_reqs
 	_cell_reqs = []
+	var writes := _pending_writes
+	_pending_writes = []
 	# レンダースレッドへ渡す物はここで写し取る(共有状態を直接触らせない)
 	var floor_reqs := _floor_reqs.duplicate()
 	_floor_reqs.clear()
@@ -382,6 +405,7 @@ func _process(delta: float) -> void:
 		"dt": 0.0 if paused else minf(delta, 1.0 / 30.0) * speed,
 		"stats": _frame % 20 == 0,
 		"load_cells": load_data,
+		"writes": writes,
 		"cell_reqs": cell_reqs,
 		"mat_updates": _mat_updates,
 		"inspect": inspect_cell if inspect_cell.x >= 0 and inspect_cell.y >= 0 \
@@ -487,6 +511,10 @@ func _rt_frame(params: Dictionary) -> void:
 		var si2 := _support_init()
 		_rd.buffer_update(_sup_buf, 0, si2.size(), si2)
 		_rd.texture_clear(_trail, Color(0, 0, 0, 0), 0, 1, 0, 1)
+	for w in params["writes"]:
+		var wb: PackedByteArray = w[1]
+		for k in 2:
+			_rd.buffer_update(_cells[k], int(w[0]) * 8, wb.size(), wb)
 
 	var cur: PackedFloat32Array = params["current"]
 	if cur.size() > 0:

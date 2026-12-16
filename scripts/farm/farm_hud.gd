@@ -28,7 +28,7 @@ const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
 const ACCENT := Color(1.0, 0.62, 0.85)
 const WARN := Color(1.0, 0.75, 0.35)
-const TOOLS := [["消す", "+0.2  [E]"], ["つかむ", "[F]"], ["しらべる", "[R]"], ["水流", "[C]"]]
+const TOOLS := [["消す", "+0.2  [E]"], ["つかむ", "[F]"], ["しらべる", "[R]"], ["水流", "[C]"], ["うごかす", "円 [V]"]]
 
 var panel: PanelContainer
 var _day_label: Label
@@ -106,7 +106,8 @@ func build(materials: Array, categories: Array) -> void:
 	move_child(top_line, 1)
 	panel.resized.connect(func() -> void: top_line.position = Vector2(0, panel.size.y - 1))
 	var bar := HBoxContainer.new()
-	bar.add_theme_constant_override("separation", 16)
+	# 分類が 多い時は すきまも せまく(画面の幅 1920 に おさめる)
+	bar.add_theme_constant_override("separation", 16 if categories.size() <= 7 else 11)
 	panel.add_child(bar)
 
 	# 左:日・数・天気
@@ -206,7 +207,10 @@ func build(materials: Array, categories: Array) -> void:
 	mats.add_child(VSeparator.new())
 	for i in TOOLS.size():
 		var b := _swatch_button("%s\n%s" % [TOOLS[i][0], TOOLS[i][1]], Color(0.8, 0.8, 0.9))
-		b.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 74, 64)
+		# 分類・ツールが 多い時は せまく(上の帯が 画面の幅 1920 に おさまるように)
+		b.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 66, 64)
+		if categories.size() > 7:
+			b.add_theme_font_size_override("font_size", 13)
 		var id := i + 1
 		b.pressed.connect(func() -> void: tool_selected.emit(id))
 		mats.add_child(b)
@@ -214,7 +218,9 @@ func build(materials: Array, categories: Array) -> void:
 	mats.add_child(VSeparator.new())
 	_speed_btn = _swatch_button("速さ\n×1  [T]", Color(1.0, 0.85, 0.4))
 	_speed_btn.toggle_mode = false
-	_speed_btn.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 74, 64)
+	_speed_btn.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 66, 64)
+	if categories.size() > 7:
+		_speed_btn.add_theme_font_size_override("font_size", 13)
 	_speed_btn.tooltip_text = "時間の速さ(×1〜×4)"
 	_speed_btn.pressed.connect(func() -> void: speed_cycled.emit())
 	mats.add_child(_speed_btn)
@@ -262,7 +268,7 @@ func build(materials: Array, categories: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  1〜7:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  V:うごかす(もう一度で 円/四角/なげなわ)  1〜7:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	# 長いので 折り返す(右下の シード・風の表示に かからない幅)。下の はしに そろえる
 	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_hint.custom_minimum_size = Vector2(1920 - 48 - 420, 0)
@@ -456,6 +462,12 @@ func _input(event: InputEvent) -> void:
 		if _cat_drops[i].visible and not _cat_drops[i].get_global_rect().has_point(p) \
 				and not _cat_buttons[i].get_global_rect().has_point(p):
 			_cat_drops[i].visible = false
+
+
+## ツールの ボタンの 2 行目を かえる(うごかすツールの 形など)
+func set_tool_sub(id: int, sub: String) -> void:
+	if id >= 1 and id <= _tool_buttons.size():
+		_tool_buttons[id - 1].text = "%s\n%s" % [TOOLS[id - 1][0], sub]
 
 
 func select_tool(id: int) -> void:
