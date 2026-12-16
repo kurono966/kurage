@@ -279,6 +279,9 @@ var _quake_jolt_t: float = 0.0
 var _quake_sound_t: float = 0.0
 var _quake_cracked: bool = false
 var _pan_anchor: Variant = null   # 中ボタンでつかんだ世界の位置
+## 何もない所で 中ボタンを 押した 画面の位置(ほとんど 動かさずに はなせば、出ている 情報を とじる)
+var _mid_click: Variant = null
+const MID_CLICK_SLOP := 6.0       # これより 動かしたら 視点の ドラッグ(とじない)
 var _mid_grab: bool = false       # 中ボタンで生き物をつかんでいる
 ## スポイト:この物質の上で右クリックしたら、置ける物質のうち これをえらぶ(ぬれた落ち葉 → 落ち葉 など)
 const SPOIT_ALIAS := { "wet_leaf": "leaf" }
@@ -2192,8 +2195,13 @@ func _unhandled_input(event: InputEvent) -> void:
 					_mid_grab = true
 				else:
 					_pan_anchor = get_global_mouse_position()
+					_mid_click = get_viewport().get_mouse_position() if not hud.mouse_over_ui() else null
 			else:
 				_pan_anchor = null
+				if _mid_click != null:
+					if (_mid_click as Vector2).distance_to(get_viewport().get_mouse_position()) <= MID_CLICK_SLOP:
+						_dismiss_info()
+					_mid_click = null
 				if _mid_grab:
 					_mid_grab = false
 					_release_grab()
@@ -2279,6 +2287,16 @@ func _unhandled_input(event: InputEvent) -> void:
 			# ふだんの右クリック:スポイト(マウスの下の物質をえらぶ)
 			if mb.pressed:
 				_spoit()
+
+
+## 何もない所を 中クリック:くらげ・サメの 情報(ステータス)と 装置の パネルを とじる
+func _dismiss_info() -> void:
+	var had := _selected != null or hud.power_panel.visible
+	_select(null)
+	_power_bat = {}
+	hud.power_panel.visible = false
+	if had:
+		sfx.play("click", 0.8, -6.0)
 
 
 ## 上の帯の ツールの ボタン。うごかすツールを 使っている時に もう一度 押すと 形を かえる
