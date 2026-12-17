@@ -152,6 +152,7 @@ layout(push_constant, std430) uniform Params {
 #define ST_PLANKTON 14
 #define ST_DAPHNIA 15
 #define ST_SNOW 16
+#define ST_MESH 17   // ふるい:液体と気体だけを 1 セルずつ あずかって 通す(filter_step)
 #define ST_AIRSTONE 12
 #define ST_ROCK 13
 #define ST_CRYSTAL 8
@@ -924,6 +925,28 @@ bool can_displace(int ba, float da, int bb, float db) {
 
 uint world_mat(ivec2 q) { return inb(q) ? c_mat(dst.cells[idx(q)]) : BOUNDARY; }
 
+// ---- ふるい(フィルター)----
+// ふるいのセルは動かない固体。寿命の欄に「あずかっている物質のID」(0 = 空)、向きの欄に 横へ進む向きを持つ。
+// 液体は 上から入って 下へ(横から入ったものは 同じ向きへ)、気体は 下から入って 上へ ぬける。
+// ふるいの中では となりの 空いた ふるいへ 1 セルずつ わたしていき、出口が 空気なら そこへ もどす。
+// 粉・エサ・砂・プランクトン・いきものの体は ふつうの固体と同じに ぶつかって止まる。
+// 温度は あずからない(出てくる時は ふるいの温度)。溶岩は ふるいの中で冷えて固まってしまうので 通さない
+bool is_mesh(uint m) { return m != 0u && m != BOUNDARY && style_of(m) == ST_MESH; }
+bool sievable(uint m) {
+	if (m == 0u || m == BOUNDARY || m >= 64u) return false;
+	int b = beh(m);
+	int st = style_of(m);
+	if (b == BEH_LIQUID) return st != ST_LAVA;
+	return b == BEH_GAS && st != ST_FIRE && st != ST_SPARK && !charger(m);
+}
+uvec2 mesh_hold(uvec2 mc, uint m, uint dir) {
+	uvec2 r = with_life(mc, m);
+	return c_dir(r) == (dir & 1u) ? r : flip_dir(r);
+}
+uvec2 mesh_out(uvec2 mc, uint m, uint dir, float r) {
+	return make_cell(m, uint(r * 255.0), rand_life(m, r), dir & 1u, c_temp(mc));
+}
+
 void pass_move(ivec2 bid, bool flow_only) {
 	ivec2 o = bid * 2 - pc.offset;
 	uint salt = uint(pc.offset.x * 2 + pc.offset.y) * 100u;
@@ -941,6 +964,7 @@ void pass_move(ivec2 bid, bool flow_only) {
 		mv[k] = false;
 		int b = CB(k);
 		if (b != BEH_STATIC && b != BEH_EMPTY) any_mobile = true;
+		if (is_mesh(CM(k)) && c_life(c[k]) != 0u) any_mobile = true;
 	}
 	if (!any_mobile) return;
 	bool dirty = false;
@@ -1069,10 +1093,112 @@ void pass_move(ivec2 bid, bool flow_only) {
 					SWAP(a, tgt);
 					break;
 				}
+			} else if (is_mesh(CM(tgt)) && c_life(c[tgt]) == 0u && sievable(CM(a))) {
+				// 空いた ふるいに ぶつかったら 向きを変えない(このあと ふるいに入る)
 			} else if (!(ba == BEH_LIQUID && want == tilt_dir && rnd(bid, 110u + salt + uint(row + side)) > uphill)) {
 				// ふだんは ふさがれたら向きを変える。押されている向きにふさがれた液体は、押しつけたまま(向きを変えにくい)
 				c[a] = flip_dir(c[a]);
 				dirty = true;
+			}
+		}
+	}
+
+	// ふるい:縦(液体は下へ・気体は上へ)
+	if (!flow_only) {
+		for (int col = 0; col < 2; col++) {
+			int t = col, u = col + 2;
+			if (mv[t] || mv[u] || !ok[t] || !ok[u]) continue;
+			uint mt = CM(t), mu = CM(u);
+			float r = rnd(bid, 150u + salt + uint(col));
+			if (is_mesh(mu) && c_life(c[u]) == 0u && beh(mt) == BEH_LIQUID && sievable(mt)) {
+				// 上の液体が ふるいに入る
+				if (r < 0.6 * mp(mt, F_PHYS).w) {
+					c[u] = mesh_hold(c[u], mt, c_dir(c[t]));
+					c[t] = make_cell(0u, 0u, 0u, 0u, c_temp(c[t]));
+					mv[t] = true; mv[u] = true; dirty = true;
+				}
+			} else if (is_mesh(mt) && c_life(c[t]) != 0u && beh(c_life(c[t])) == BEH_LIQUID) {
+				uint h = c_life(c[t]);
+				if (is_mesh(mu) && c_life(c[u]) == 0u) {
+					if (r < 0.7) {
+						c[u] = mesh_hold(c[u], h, c_dir(c[t]));
+						c[t] = with_life(c[t], 0u);
+						mv[t] = true; mv[u] = true; dirty = true;
+					}
+				} else if (mu == 0u && r < 0.7) {
+					// 下が空気なら 出ていく
+					c[u] = mesh_out(c[t], h, c_dir(c[t]), rnd(bid, 154u + salt));
+					c[t] = with_life(c[t], 0u);
+					mv[t] = true; mv[u] = true; dirty = true;
+				}
+			} else if (is_mesh(mt) && c_life(c[t]) == 0u && beh(mu) == BEH_GAS && sievable(mu)) {
+				// 下の気体が ふるいに入る
+				if (r < 0.6 * mp(mu, F_PHYS).w) {
+					c[t] = mesh_hold(c[t], mu, c_dir(c[u]));
+					c[u] = make_cell(0u, 0u, 0u, 0u, c_temp(c[u]));
+					mv[t] = true; mv[u] = true; dirty = true;
+				}
+			} else if (is_mesh(mu) && c_life(c[u]) != 0u && beh(c_life(c[u])) == BEH_GAS) {
+				uint h = c_life(c[u]);
+				if (is_mesh(mt) && c_life(c[t]) == 0u) {
+					if (r < 0.7) {
+						c[t] = mesh_hold(c[t], h, c_dir(c[u]));
+						c[u] = with_life(c[u], 0u);
+						mv[t] = true; mv[u] = true; dirty = true;
+					}
+				} else if (mt == 0u && r < 0.7) {
+					c[t] = mesh_out(c[u], h, c_dir(c[u]), rnd(bid, 156u + salt));
+					c[u] = with_life(c[u], 0u);
+					mv[t] = true; mv[u] = true; dirty = true;
+				}
+			}
+		}
+	}
+	// ふるい:横(向きの欄の向きへ。横から入った液体・気体は 反対側へ ぬける)
+	for (int row = 0; row < 4; row += 2) {
+		int k0 = row, k1 = row + 1;
+		if (mv[k0] || mv[k1] || !ok[k0] || !ok[k1]) continue;
+		for (int side = 0; side < 2; side++) {
+			int a = side == 0 ? k0 : k1;
+			int tgt = side == 0 ? k1 : k0;
+			int want = side == 0 ? s : -s;
+			uint ma = CM(a), mt = CM(tgt);
+			float r = rnd(bid, 160u + salt + uint(row + side));
+			if (is_mesh(ma)) {
+				uint h = c_life(c[a]);
+				if (h == 0u) continue;
+				int cd = c_dir(c[a]) == 1u ? 1 : -1;
+				if (cd != want) {
+					// たまに向きを変える(出口が ふさがった ふるいの中で ずっと止まらないように)
+					if (r < 0.04) { c[a] = flip_dir(c[a]); dirty = true; }
+					continue;
+				}
+				if (is_mesh(mt) && c_life(c[tgt]) == 0u) {
+					if (r < 0.5) {
+						c[tgt] = mesh_hold(c[tgt], h, c_dir(c[a]));
+						c[a] = with_life(c[a], 0u);
+						mv[a] = true; mv[tgt] = true; dirty = true;
+						break;
+					}
+				} else if (mt == 0u) {
+					if (r < 0.5) {
+						c[tgt] = mesh_out(c[a], h, c_dir(c[a]), rnd(bid, 164u + salt + uint(row)));
+						c[a] = with_life(c[a], 0u);
+						mv[a] = true; mv[tgt] = true; dirty = true;
+						break;
+					}
+				} else if (r < 0.1) {
+					c[a] = flip_dir(c[a]); dirty = true;
+				}
+			} else if (is_mesh(mt) && c_life(c[tgt]) == 0u && sievable(ma)) {
+				int cd = c_dir(c[a]) == 1u ? 1 : -1;
+				if (cd != want) continue;
+				if (r < 0.5 * mp(ma, F_PHYS).z) {
+					c[tgt] = mesh_hold(c[tgt], ma, c_dir(c[a]));
+					c[a] = make_cell(0u, 0u, 0u, 0u, c_temp(c[a]));
+					mv[a] = true; mv[tgt] = true; dirty = true;
+					break;
+				}
 			}
 		}
 	}
@@ -2115,6 +2241,22 @@ void pass_render(ivec2 p) {
 			uint rm = mat_at(p + ivec2(1, 0));
 			if (lm == BOUNDARY || style_of(lm) != ST_PLANT || rm == BOUNDARY || style_of(rm) != ST_PLANT) base *= 1.12;
 			col = base * diffuse;
+		} else if (style == ST_MESH) {
+			// ふるい:針金と すきまの 市松もよう。すきまには あずかっている液体・気体の色(空なら まわりの液体の色)が見える
+			bool wire = ((p.x + p.y) & 1) == 0;
+			vec3 wc = base * diffuse;
+			if (up_open) wc *= 1.18;
+			else if (dn_open) wc *= 0.8;
+			uint hm = c_life(cell);
+			vec3 hole = bg_lit;
+			if (hm != 0u && hm < 64u) {
+				hole = mix(bg_lit, mp(hm, F_COL_A).rgb * diffuse, beh(hm) == BEH_GAS ? 0.5 : 0.9);
+			} else if (up != BOUNDARY && beh(up) == BEH_LIQUID) {
+				hole = mix(bg_lit, mp(up, F_COL_A).rgb * diffuse * 0.8, 0.7);
+			} else if (dn != BOUNDARY && beh(dn) == BEH_LIQUID) {
+				hole = mix(bg_lit, mp(dn, F_COL_A).rgb * diffuse * 0.8, 0.7);
+			}
+			col = wire ? wc : mix(hole, wc, 0.25);
 		} else if (style == ST_GLASS) {
 			if (up_open) base *= 1.18;
 			col = mix(bg_lit, base * diffuse, A.a);

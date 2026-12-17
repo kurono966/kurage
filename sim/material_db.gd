@@ -14,13 +14,15 @@ extends RefCounted
 ## style(描画の質感): flat / bevel / liquid / metal / fire / lava / gas / glass / crystal / spark / plant
 ##   plant(水草)は描き方のほかに ふるまいも特別(sand_sim.glsl):水の中で上へ育つ・葉を出す・泡を出す・
 ##   水から出ると枯れて life_to の物質になる・いきものの体は通りぬける(体は水草の後ろに隠れる)
+##   mesh(ふるい)も ふるまいが特別(sand_sim.glsl の filter_step):動かない固体だが、液体と気体だけを 1 セルずつ
+##   あずかって(寿命の欄に物質ID、向きの欄に横の向き)反対側へ わたす。粉・エサ・砂・プランクトン・いきものは通さない
 
 const MAX_MATERIALS := 64
 ## GPU 上の1物質あたりの vec4 の数(sand_sim.glsl の STRIDE と一致させる)
 const STRIDE := 11
 
 const BEHAVIORS := { "empty": 0, "static": 1, "powder": 2, "liquid": 3, "gas": 4, "heavy": 5 }
-const STYLES := { "flat": 0, "bevel": 1, "liquid": 2, "metal": 3, "fire": 4, "lava": 5, "gas": 6, "glass": 7, "crystal": 8, "spark": 9, "sprite": 10, "plant": 11, "airstone": 12, "rock": 13, "plankton": 14, "daphnia": 15, "snow": 16 }
+const STYLES := { "flat": 0, "bevel": 1, "liquid": 2, "metal": 3, "fire": 4, "lava": 5, "gas": 6, "glass": 7, "crystal": 8, "spark": 9, "sprite": 10, "plant": 11, "airstone": 12, "rock": 13, "plankton": 14, "daphnia": 15, "snow": 16, "mesh": 17 }
 ## pack_gpu の欄の番号(FallingSandSim.set_material_value で使う)
 const F_LO := 6
 const F_LIFE := 8
@@ -341,6 +343,11 @@ const DEFINITIONS: Array[Dictionary] = [
 		"spawn_temp": 1000.0, "self_heat": 1000.0,
 		"life_min": 150.0, "life_max": 255.0, "life_to": "ash", "life_to_prob": 1.0,
 		"spawn_prob": 0.3 },
+	# ふるい(フィルター):金属の あみ。液体と気体だけが 1 セルずつ 通りぬけ、粉・エサ・砂・プランクトン・いきものは 止まる。
+	# 寿命の欄は あずかっている物質に使うので、傷はつかない(toughness 0)。セーブの物質IDが ずれないよう、物質は 末尾に足す
+	{ "name": "mesh", "label": "ふるい", "palette": true, "style": "mesh",
+		"color_a": Color(0.62, 0.66, 0.70), "color_b": Color(0.52, 0.56, 0.60),
+		"conductivity": 0.5, "capacity": 1.5 },
 ]
 
 ## 接触反応:a と b が隣り合うと、1 ステップあたり prob の確率で反応する。

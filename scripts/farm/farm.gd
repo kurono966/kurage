@@ -52,7 +52,7 @@ enum Tool { MATERIAL, ERASE, GRAB, INSPECT, CURRENT, MOVE }
 ## [物質名, 1セルあたりのインク]
 const MATERIALS := [
 	["food", 0.6], ["daphnia", 0.6], ["plankton", 0.4], ["water", 0.3], ["alcohol", 0.6], ["leaf", 0.3], ["plant", 0.6], ["sand", 0.4], ["wood", 0.8], ["stone", 0.8],
-	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
+	["ice", 1.5], ["metal", 2.0], ["glass", 2.5], ["mesh", 1.5], ["lava", 3.0], ["bedrock", 1.6], ["fire", 1.0], ["oil", 0.5],
 	# 装置は 1 台の値段(セルごとではない)
 	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0], ["flow_pump", 180.0], ["feeder", 200.0],
 	# おもちゃも 1 こ の値段
@@ -64,7 +64,8 @@ const CATEGORIES := [
 	{ "label": "液体", "items": ["water", "alcohol", "lava"] },
 	# 粉体:落ちて積もる物(砂・石つぶ・落ち葉)。固体:その場から動かない物
 	{ "label": "粉体", "items": ["sand", "stone", "leaf"] },
-	{ "label": "固体", "items": ["wood", "bedrock", "ice", "metal", "glass"] },
+	# ふるい:液体と気体だけが ぬける あみ(エサや砂は 止まる)
+	{ "label": "固体", "items": ["wood", "bedrock", "ice", "metal", "glass", "mesh"] },
 	{ "label": "植物", "items": ["plant", "plankton"] },
 	# 火:置いた所で燃え、木・落ち葉・乾いた水草・油に燃えうつる。油は水に浮き、火がつくと 水面で燃えつづける
 	{ "label": "火", "items": ["fire", "oil"] },
@@ -85,7 +86,7 @@ const CURRENT_GRIP := 30.0      # 押した所の流れが ねらいの速さに
 const INK_LOCK_TIME := 1.0     # インクが 0 になったら、この秒数は置くのも消すのもできない
 ## 置く音の高さ(物質ごと)
 const PLACE_PITCH := { "food": 1.3, "plankton": 1.5, "water": 0.85, "alcohol": 1.1, "leaf": 1.4, "plant": 1.25, "sand": 1.0, "wood": 0.9, "stone": 0.7,
-		"ice": 1.5, "metal": 1.8, "glass": 1.65, "lava": 0.6, "bedrock": 0.55, "fire": 0.75, "oil": 0.8 }
+		"ice": 1.5, "metal": 1.8, "glass": 1.65, "mesh": 1.7, "lava": 0.6, "bedrock": 0.55, "fire": 0.75, "oil": 0.8 }
 ## ふきだし → 効果音
 const EMOTE_SFX := { "もぐもぐ": "eat", "ビリビリ": "zap", "あちち": "ouch", "!!": "ouch", "❄": "freeze",
 		"きゅう…": "faint", "むぎゅ": "squish", "…はっ": "ready", "ぷはっ": "ready",
