@@ -198,6 +198,8 @@ var jet: Vector2 = Vector2.ZERO
 ## 近くのサメなど、逃げたい相手の場所(_danger_t 秒のあいだ逃げる)
 var _danger: Vector2 = Vector2.ZERO
 var _danger_t: float = 0.0
+## 何から逃げているか:"shark"(サメ)/ "bomb"(爆弾)/ "jelly"(おこった くらげ)。逃げる時の ひとこと と きもちの理由が変わる
+var _danger_kind: String = "shark"
 
 var pos: Vector2
 var vel: Vector2 = Vector2.ZERO
@@ -542,16 +544,22 @@ func fertilize(father_genes: Dictionary, f_name: String, f_gen: int) -> void:
 	say("ハート キャッチ♡", 1.8)
 
 
-## 近くの こわいもの(サメ)から しばらく逃げる
-func flee_from(p: Vector2) -> void:
+## 何から逃げているか → 逃げる時の ひとこと・きもちの理由
+const DANGER_LINES := { "shark": "サメだ〜!", "bomb": "ばくだんだ〜!", "jelly": "こわい〜" }
+const DANGER_MOOD := { "shark": "サメに おいかけられた", "bomb": "爆弾が こわかった", "jelly": "おこられて にげた" }
+
+
+## 近くの こわいもの(サメ・爆弾・おこった くらげ)から しばらく逃げる。kind は DANGER_LINES の キー
+func flee_from(p: Vector2, kind: String = "shark") -> void:
 	# 水草に隠れていれば、じっとしてやりすごす
 	if is_hidden():
 		if emote_t <= 0.0:
 			say("しーっ… かくれんぼ", 1.4)
 		return
 	if _danger_t <= 0.0:
-		mood_event(-18.0 if personality == Trait.TIMID else -9.0, "サメに おいかけられた")
+		mood_event(-18.0 if personality == Trait.TIMID else -9.0, DANGER_MOOD.get(kind, DANGER_MOOD["shark"]))
 	_danger = p
+	_danger_kind = kind
 	_danger_t = 0.8
 
 
@@ -1544,7 +1552,7 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 			_stroke((away + up * (0.0 if in_water else 0.6)).normalized() * swim_power * (1.6 if personality == Trait.TIMID else 1.3))
 			pulse_t = 0.35
 			if emote_t <= 0.0:
-				say("サメだ〜!" if scared else "あちち", 1.0)
+				say(DANGER_LINES.get(_danger_kind, DANGER_LINES["shark"]) if scared else "あちち", 1.0)
 		State.SWIM:
 			# あくび・うとうと・のび・手をふる 間は その場で(泳がない)
 			if idle_kind in IDLE_HOLD:

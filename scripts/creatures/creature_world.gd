@@ -243,7 +243,7 @@ func _update_quarrels(dt: float) -> void:
 			for pair in [[a, b], [b, a]]:
 				var me: Creature = pair[0]
 				if me.personality == Creature.Trait.TIMID and _rng.randf() < 0.7:
-					me.flee_from(pair[1].pos)
+					me.flee_from(pair[1].pos, "jelly")
 					me.mood_event(-6.0, "%s に おこられた" % pair[1].nickname)
 					(pair[1] as Creature).quarrel_cd = 15.0
 					why = ""

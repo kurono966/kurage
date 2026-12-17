@@ -960,7 +960,7 @@ func _update_bombs(dt: float) -> void:
 		if b["landed"] or b["wet"] > 0.0:
 			for c in creatures.creatures:
 				if c.pos.distance_to(p) < 26.0:
-					c.flee_from(p)
+					c.flee_from(p, "bomb")
 		if p.y > sim.height or p.x < 0.0 or p.x > sim.width:
 			_bombs.erase(b)
 			sim.forget_floor(b["qid"])
