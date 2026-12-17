@@ -41,6 +41,10 @@ const RESCUE_INTERVAL := 25.0
 const PHYTO_LOW := 25           # 植物プランクトンが これより少ないと 流れつく
 const ZOO_LOW := 12             # 動物プランクトンが これより少ないと(植物プランクトンが いれば)流れつく
 const HISTORY_N := 90           # 2 秒ごと × 90 = 3 分ぶんの きろく
+# --- 水の きれいさ(マリンスノー = よごれ。そうじ役の エビ・貝が 食べる)---
+const CLEAN_RATIO := 0.0015     # 水のセル数に対する マリンスノーが これ以下なら きれい(1)
+const DIRTY_RATIO := 0.012      # これ以上なら よごれている(0)
+const SNOW_TO_NUTRIENT := 0.5   # そうじ役が 食べた マリンスノー 1 セルが 栄養塩に もどる量(ふんとして 出す)
 
 var nutrient: float = N_START
 var microbes: float = 0.2
@@ -195,8 +199,10 @@ func _tick(dt: float, sim: FallingSandSim, creatures: Array, air_stones: float) 
 	sim.set_material_value(_ids["daphnia"], MaterialDB.F_LIFE, 0, ZOO_DEATH * (1.0 + ZOO_HYPOXIA * hypoxia()))
 	# 水草のそばからも 植物プランクトンが湧く(栄養塩があって 混んでいない時だけ)
 	sim.world_flags = FallingSandSim.WORLD_PLANT_PLANKTON if nutrient >= 5.0 and crowd > 0.2 else 0
+	var clean := cleanliness()
 	for c in creatures:
 		c.env_oxygen = oxygen
+		c.env_clean = clean
 
 
 ## 0(たっぷり)〜1(とても足りない)
@@ -236,9 +242,23 @@ func trend(key: String) -> float:
 	return float(a[a.size() - 1]) - float(a[a.size() - 1 - back])
 
 
+## 水の きれいさ 0(よごれている)〜 1(きれい)。マリンスノーの 多さ(水のセル数に対する割合)で 決まる
+func cleanliness() -> float:
+	var r := float(snow) / float(maxi(water, 1))
+	return clampf(1.0 - (r - CLEAN_RATIO) / (DIRTY_RATIO - CLEAN_RATIO), 0.0, 1.0)
+
+
+## そうじ役が マリンスノーを 食べた(半分ほどは ふんとして 栄養塩に もどる)
+func on_cleaned(n: int) -> void:
+	if n > 0:
+		nutrient += n * SNOW_TO_NUTRIENT
+
+
 ## 生態系の ようす(UI に出す。いちばん大事なものから)
 func warnings() -> PackedStringArray:
 	var out := PackedStringArray()
+	if cleanliness() < 0.25:
+		out.append("水が よごれている(エビ・貝が そうじしてくれる)")
 	if oxygen < O2_LOW:
 		out.append("酸素が足りない(分解が多すぎる)" if smoke_factor() > 0.8 else "酸素が足りない(煙で 水面から とけにくい)")
 	if smoke_factor() < 0.8:

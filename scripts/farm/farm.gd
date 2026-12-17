@@ -20,6 +20,7 @@ const CurrentViewScript := preload("res://scripts/farm/current_view.gd")
 const MoverScript := preload("res://scripts/farm/mover.gd")
 const PowerScript := preload("res://scripts/farm/power.gd")
 const ToysScript := preload("res://scripts/farm/toys.gd")
+const CleanersScript := preload("res://scripts/creatures/cleaners.gd")
 const FarmSave := preload("res://scripts/farm/farm_save.gd")
 const RescueScript := preload("res://scripts/farm/rescue.gd")
 const CELL := SimView.CELL_SCALE
@@ -57,6 +58,8 @@ const MATERIALS := [
 	["generator", 500.0], ["battery", 100.0], ["heater", 200.0], ["relay", 50.0], ["solar", 300.0], ["air_pump", 150.0], ["flow_pump", 180.0], ["feeder", 200.0],
 	# おもちゃも 1 こ の値段
 	["toy_ball", 80.0], ["toy_tunnel", 60.0],
+	# そうじ役も 1 匹 の値段
+	["shrimp", 120.0], ["clam", 100.0],
 ]
 ## 上の帯の分類(親カテゴリ → 物質)。数字キー 1〜 で分類をえらび、同じキーをもう一度押すと中の物質を順に切りかえる
 const CATEGORIES := [
@@ -73,6 +76,8 @@ const CATEGORIES := [
 	{ "label": "装置", "items": ["generator", "solar", "battery", "heater", "air_pump", "flow_pump", "relay", "feeder"] },
 	# おもちゃ:くらげが あそぶ(つかむツールで 動かせる・消すツールで クリックすると しまう)
 	{ "label": "おもちゃ", "items": ["toy_ball", "toy_tunnel"] },
+	# そうじ:底の よごれ(マリンスノー)や エサの残りを 食べる なかま。水が きれいだと くらげの きもちが よくなる
+	{ "label": "そうじ", "items": ["shrimp", "clam"] },
 ]
 ## 消すと 1セルあたりこれだけインクが戻る。いちばん安い物質(砂 0.4)より少なくして、置いて消すだけで増やせないようにする。
 ## (GPU は消したセルの数しか数えていないので、物質ごとには変えていない)
@@ -151,6 +156,7 @@ var sim: FallingSandSim
 var creatures: CreatureWorld
 var sharks: Node2D   # sharks.gd(にわかサメ)
 var crabs: Node2D    # crabs.gd(蟹曜日。住みつく)
+var cleaners: Node2D # cleaners.gd(そうじ役の エビ・貝。インクで置く)
 ## 水流の場と、それを見せる表示(current_view.gd)
 var current: CurrentField
 var current_view: Node2D
@@ -356,6 +362,15 @@ func _ready() -> void:
 	add_child(crabs)
 	crabs.setup(sim, creatures, CELL)
 	creatures.extra_bodies.append(crabs)
+	cleaners = CleanersScript.new()
+	add_child(cleaners)
+	cleaners.setup(sim, creatures, CELL)
+	creatures.extra_bodies.append(cleaners)
+	cleaners.left.connect(func(cl: Dictionary, text: String) -> void:
+		if text != "":
+			popup(text, cl["pos"], Color(1.6, 0.9, 0.6)))
+	cleaners.ate.connect(func(_cl: Dictionary) -> void:
+		sfx.play("eat", 1.7, -14.0, 0.3))
 	# おもちゃの体も 同じ格子に書く(体の番号 TOY_SLOT_BASE から)
 	creatures.extra_bodies.append(toys)
 	crabs.left.connect(func(cr: Dictionary, text: String) -> void:
@@ -414,7 +429,7 @@ func _ready() -> void:
 	var mats := []
 	for m in MATERIALS:
 		var d: Dictionary = MaterialDB.all()[MaterialDB.id_of(m[0])]
-		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"], "unit": "" if PowerScript.is_device(m[0]) or ToysScript.is_toy(m[0]) else "/1" })
+		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"], "unit": "" if PowerScript.is_device(m[0]) or ToysScript.is_toy(m[0]) or CleanersScript.is_cleaner(m[0]) else "/1" })
 	hud.build(mats, CATEGORIES)
 	hud.eco_panel.eco = eco
 	hud.eco_panel.highlight_requested.connect(_on_highlight)
@@ -515,6 +530,7 @@ func _new_game(seed: int = -1) -> void:
 	creatures.clear()
 	sharks.clear()
 	crabs.clear()
+	cleaners.clear()
 	current.clear()
 	var t := _build_tank()
 	eco.reset()
@@ -610,6 +626,7 @@ func _process(delta: float) -> void:
 	creatures.set_grab_target(cell)
 	sharks.set_grab_target(cell)
 	crabs.set_grab_target(cell)
+	cleaners.set_grab_target(cell)
 	toys.set_grab_target(cell)
 	if tool == Tool.MOVE:
 		mover.update(cell)
@@ -628,6 +645,7 @@ func _process(delta: float) -> void:
 	var dt := 0.0 if (_paused or over) else delta
 	# おしまいの後も水そうは動かしておく(操作だけ止める)
 	sim.paused = _paused
+	cleaners.update(delta, sharks.sharks)
 	if dt > 0.0:
 		_check_fallen()
 		_update_day(dt)
@@ -640,6 +658,10 @@ func _process(delta: float) -> void:
 		_update_bombs(dt)
 		_update_power(dt)
 		_update_toys(dt, cell)
+		# そうじ役:食べた よごれは 栄養塩に もどる。貝が こしとれる量は 水の よごれ具合で 決まる
+		cleaners.dirt = 1.0 - eco.cleanliness()
+		eco.on_cleaned(cleaners.eaten_snow)
+		cleaners.eaten_snow = 0
 		_update_rescue(dt)
 		if _ink_lock > 0.0:
 			_ink_lock -= dt
@@ -1206,6 +1228,23 @@ func _place_toy(n: String, cell: Vector2) -> void:
 	toys.place(n, cell)
 	sfx.play("place", 1.3, 0.0, 0.05)
 	popup("%s を置いた" % ("ボール" if n == "toy_ball" else "トンネル"), cell + Vector2(0, -14), Color(1.5, 1.1, 1.4))
+
+
+## そうじ役(エビ・貝)を置く(1 匹 ぶん 先に払う)
+func _place_cleaner(n: String, cell: Vector2) -> void:
+	var cost := CleanersScript.cost_of(n)
+	if not can_use_ink() or ink < cost:
+		hud.flash_ink()
+		sfx.play("noink")
+		popup("インクが足りない(%d いる)" % roundi(cost), cell, Color(1.6, 0.6, 0.6))
+		return
+	if cleaners.is_full():
+		popup("そうじ役は %d 匹まで" % FallingSandSim.MAX_CLEANERS, cell, Color(1.4, 0.8, 0.6))
+		return
+	ink -= cost
+	cleaners.place(n, cell)
+	sfx.play("place", 1.5, 0.0, 0.05)
+	popup("%s を はなした" % CleanersScript.NAMES[n], cell + Vector2(0, -10), Color(1.1, 1.4, 1.5))
 
 
 ## おもちゃ:動かして、あそんだ できごとを 出す
@@ -1845,6 +1884,7 @@ func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 			"crabs": FarmSave.plain(crabs.crabs), "sharks": FarmSave.plain(sharks.sharks),
 			"power": FarmSave.plain(power.devices),
 			"toys": FarmSave.plain(toys.toys),
+			"cleaners": FarmSave.plain(cleaners.cleaners),
 			"eco": { "nutrient": eco.nutrient, "microbes": eco.microbes, "oxygen": eco.oxygen, "history": eco.history.duplicate(true) },
 			"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v.duplicate(),
 		},
@@ -1885,7 +1925,7 @@ func _valid_save_body(b: Dictionary) -> bool:
 	var cells: Variant = b.get("cells")
 	if not (cells is PackedByteArray) or (cells as PackedByteArray).size() != sim.width * sim.height * 8:
 		return false
-	for k in ["mats", "creatures", "crabs", "sharks", "power"]:
+	for k in ["mats", "creatures", "crabs", "sharks", "power", "cleaners"]:
 		if b.has(k) and not (b[k] is Array):
 			return false
 	for k in ["eco", "pop", "rescue"]:
@@ -1943,6 +1983,7 @@ func load_game(slot: String) -> bool:
 		s["qid"] = sharks._next_key()
 	power.devices.assign(b.get("power", []))
 	toys.load_from(b.get("toys", []))
+	cleaners.load_from(b.get("cleaners", []))
 	# 粗い地図が ロードした世界に かわるまで こわれたか 見ない(古い地図で こわれた あつかいに しない)
 	for d in power.devices:
 		d["t"] = 0.0
@@ -2234,6 +2275,20 @@ func _unhandled_input(event: InputEvent) -> void:
 				if mb.pressed:
 					_place_toy(material_name, _mouse_cell())
 				return
+			if tool == Tool.MATERIAL and CleanersScript.is_cleaner(material_name):
+				if mb.pressed:
+					_place_cleaner(material_name, _mouse_cell())
+				return
+			# 消すツールで エビ・貝を クリック:水そうから 出す(インクが 半分 もどる)
+			if tool == Tool.ERASE and mb.pressed and not hud.mouse_over_ui():
+				var cl: Dictionary = cleaners.cleaner_at(_mouse_cell())
+				if not cl.is_empty():
+					var back: float = CleanersScript.cost_of(cl["kind"]) * 0.5
+					cleaners.remove(cl)
+					ink = minf(ink + back, ink_max())
+					sfx.play("erase", 1.4, -4.0, 0.05)
+					popup("%s を 水そうから 出した(インク +%d)" % [CleanersScript.NAMES[cl["kind"]], roundi(back)], _mouse_cell(), Color(0.9, 1.2, 1.5))
+					return
 			# 消すツールで おもちゃを クリック:しまう(インクが 半分 もどる)
 			if tool == Tool.ERASE and mb.pressed and not hud.mouse_over_ui():
 				var ty: Dictionary = toys.toy_at(_mouse_cell())
@@ -2337,23 +2392,27 @@ func _grab_at(cell: Vector2) -> bool:
 	var sh: Dictionary = {} if c != null else sharks.shark_at(cell)
 	# くらげ・サメがいなければ カニをつかむ
 	var cr: Dictionary = crabs.crab_at(cell) if c == null and sh.is_empty() else {}
+	# それも いなければ エビ・貝
+	var cl: Dictionary = cleaners.cleaner_at(cell) if c == null and sh.is_empty() and cr.is_empty() else {}
 	creatures.grab(c)
 	sharks.grab(sh)
 	crabs.grab(cr)
+	cleaners.grab(cl)
 	if c != null:
 		_select(c)
 	elif not sh.is_empty():
 		_select(sh)
-	var got := c != null or not sh.is_empty() or not cr.is_empty()
+	var got := c != null or not sh.is_empty() or not cr.is_empty() or not cl.is_empty()
 	if got:
 		sfx.play("grab")
 	return got
 
 
 func _release_grab() -> void:
-	if creatures.is_grabbing() or sharks.is_grabbing() or crabs.is_grabbing() or toys.is_grabbing():
+	if creatures.is_grabbing() or sharks.is_grabbing() or crabs.is_grabbing() or toys.is_grabbing() or cleaners.is_grabbing():
 		sfx.play("throw")
 	toys.release()
+	cleaners.release()
 	creatures.release()
 	sharks.release()
 	crabs.release()
@@ -2628,6 +2687,7 @@ func _set_tool(t: int) -> void:
 		creatures.release()
 		sharks.release()
 		crabs.release()
+		cleaners.release()
 
 
 ## ステータスを出す生き物を選ぶ(null でやめる)

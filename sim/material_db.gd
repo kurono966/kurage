@@ -348,6 +348,11 @@ const DEFINITIONS: Array[Dictionary] = [
 	{ "name": "mesh", "label": "ふるい", "palette": true, "style": "mesh",
 		"color_a": Color(0.62, 0.66, 0.70), "color_b": Color(0.52, 0.56, 0.60),
 		"conductivity": 0.5, "capacity": 1.5 },
+	# そうじ役(scripts/creatures/cleaners.gd)。体は いきものの ドット(body)で 格子に書く。ここは パレットの 名前と色だけ
+	{ "name": "shrimp", "label": "エビ", "behavior": "static",
+		"color_a": Color(0.92, 0.38, 0.26), "color_b": Color(0.7, 0.24, 0.16) },
+	{ "name": "clam", "label": "貝", "behavior": "static",
+		"color_a": Color(0.5, 0.58, 0.72), "color_b": Color(0.98, 0.9, 0.7) },
 ]
 
 ## 接触反応:a と b が隣り合うと、1 ステップあたり prob の確率で反応する。
@@ -417,8 +422,9 @@ static func floor_lut() -> PackedByteArray:
 		for d in all():
 			var b: String = d["behavior"]
 			var st: String = d["style"]
+			# マリンスノーも 床にしない(ふわふわの よごれ。カニ・エビは もぐって、エビは そこで 食べる)
 			var ok: bool = (b == "static" or b == "powder" or b == "heavy") and d["name"] != "body" \
-					and st != "plant" and st != "plankton" and st != "daphnia" and not d["edible"]
+					and st != "plant" and st != "plankton" and st != "daphnia" and st != "snow" and not d["edible"]
 			_floor_lut[d["id"]] = 1 if ok else 0
 	return _floor_lut
 

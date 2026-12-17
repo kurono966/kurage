@@ -168,6 +168,8 @@ layout(push_constant, std430) uniform Params {
 #define CREATURE_SLOTS 100u
 // おもちゃの番号(falling_sand_sim.gd の TOY_SLOT_BASE と同じ)。おもちゃは エサを 食べずに おしのける
 #define TOY_SLOTS_FROM 118u
+// そうじ役(エビ・貝。cleaners.gd)の体の番号のはじめ。エサ と マリンスノー(よごれ)を 食べる
+#define CLEANER_SLOTS_FROM 130u
 
 // 自由粒子の種類
 #define PK_EMBER 0    // 火の粉:ふわっと昇って消える
@@ -1469,7 +1471,8 @@ void pass_body_write(uint i, bool mark) {
 	if (m != BOUNDARY && style_of(m) == ST_PLANT) return;
 	if (!conductive(m)) nc = with_charge(nc, 0u);
 	int b = beh(m);
-	bool eats = edible(m) && id < TOY_SLOTS_FROM;
+	bool eats = (edible(m) && (id < TOY_SLOTS_FROM || id >= CLEANER_SLOTS_FROM))
+			|| (id >= CLEANER_SLOTS_FROM && m != BOUNDARY && style_of(m) == ST_SNOW);
 	bool movable = b == BEH_LIQUID || (!soft_pal(pal) && (b == BEH_POWDER || b == BEH_HEAVY)) || (edible(m) && !eats);
 	if (!movable && !eats) {
 		// 触手は固いものや粉の中には描かない。体なら押し戻してもらう

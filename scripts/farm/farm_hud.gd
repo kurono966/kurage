@@ -161,7 +161,7 @@ func build(materials: Array, categories: Array) -> void:
 		var items: Array = cat["items"]
 		var b := _swatch_button("", Color.WHITE)
 		# 分類が多い時は せまくする(上の帯が 画面の幅 1920 に おさまるように)
-		b.custom_minimum_size = Vector2(122 if categories.size() <= 5 else (94 if categories.size() <= 7 else 84), 64)
+		b.custom_minimum_size = Vector2(122 if categories.size() <= 5 else (94 if categories.size() <= 7 else (84 if categories.size() <= 8 else 74)), 64)
 		if categories.size() > 5:
 			b.add_theme_font_size_override("font_size", 15 if categories.size() <= 7 else 13)
 			b.clip_text = true

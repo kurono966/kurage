@@ -350,6 +350,10 @@ func _on_cells_apply(data: PackedByteArray, off: Vector2i) -> void:
 		if contains(c["pos"]):
 			c["pos"] = c["pos"] + fo
 			carried += 1
+	for c in farm.cleaners.cleaners:
+		if contains(c["pos"]):
+			c["pos"] = c["pos"] + fo
+			carried += 1
 	for t in farm.toys.toys:
 		if contains(t["pos"]):
 			t["pos"] = t["pos"] + fo

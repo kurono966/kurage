@@ -123,6 +123,8 @@ var eaten: int = 0             # このフレームに食べたエサのセル�
 var snow_store: float = 0.0
 ## 生態系:まわりの水の酸素(0〜1。牧場が 水そう全体の値を入れる)。少ないと苦しい
 var env_oxygen: float = 1.0
+## 水の きれいさ 0..1(ecosystem.gd が入れる。マリンスノーが 少ないほど きれい。きもちに ひびく)
+var env_clean: float = 1.0
 const SNOW_PER_EATEN := 0.7      # 食べたセル 1 つあたり(残りは体になる)
 const SNOW_BASAL := 0.06         # 1 秒あたり(ふつうの大きさ。大きいほど多い)
 var _breed_t: float = 0.0
@@ -1118,6 +1120,12 @@ func mood_factors() -> Array:
 		out.append(["水が あつい" if temp > ph_hot else "水が つめたい", -10.0])
 	if submerged > 0.5 and env_oxygen < 0.3:
 		out.append(["いきぐるしい", -15.0])
+	# 水の きれいさ(そうじ役の エビ・貝が マリンスノーを 食べると きれいになる)
+	if submerged > 0.5:
+		if env_clean >= 0.75:
+			out.append(["水が きれいで 気もちいい", 4.0 + 6.0 * (env_clean - 0.75) / 0.25])
+		elif env_clean < 0.4:
+			out.append(["水が よごれている", -4.0 - 10.0 * (0.4 - env_clean) / 0.4])
 	if submerged < 0.3 and state != State.GRABBED:
 		out.append(["水の外で 不安", -10.0])
 	# 水の流れ:げんきな子は 流れが たのしい、のんびりな子は 落ちつかない
