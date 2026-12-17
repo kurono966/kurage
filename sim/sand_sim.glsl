@@ -2028,6 +2028,18 @@ vec3 cell_emission(uvec2 cell, uint m, ivec2 p) {
 	if (st == ST_SPRITE) {
 		vec4 pal = sprite_color(cell);
 		e = pal.rgb * pal.a;
+		// くらげの 光の個性:crt.v[id*3+2].z = 光の強さ(1 = いつも どおり。点滅の リズムは CPU が きめる)、
+		// .w = 光の色(色相 0..1)。芯(7)・触手(8)・触手の先(9)は その子の 光の色で 光る
+		uint pi = c_seed(cell);
+		uint lf = c_life(cell);
+		if (pi < 16u && lf > 0u && lf <= CREATURE_SLOTS) {
+			vec4 g = crt.v[(lf - 1u) * 3u + 2u];
+			uint k = pi & 15u;
+			if (g.z > 0.0) {
+				if (k >= 7u && k <= 9u) e = mix(e, hsv2rgb(vec3(g.w, 0.8, 1.0)) * pal.a * 1.9, 0.85);
+				e *= g.z;
+			}
+		}
 	} else if (st == ST_FIRE) {
 		vec3 fc = fire_color(lr);
 		// 色A が青い炎(アルコールの炎)は、オレンジを青に入れかえる

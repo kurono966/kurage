@@ -24,7 +24,7 @@ const SEX_MARKS := ["♂", "♀"]
 const TRAIT_DOMINANCE := [3, 2, 2, 0, 1]
 ## 遺伝子:性質ごとに [父から, 母から] の2つ
 const GENE_LOCI := ["size", "hue", "sat", "trait", "tough", "bell", "pattern", "tent", "horn", "wing", "power",
-		"swim", "appetite", "growth", "lifespan", "fertility", "heat", "cold", "starve"]
+		"swim", "appetite", "growth", "lifespan", "fertility", "heat", "cold", "starve", "glow", "tempo"]
 ## 力の遺伝子(めずらしい):0 なし / 1 電気 / 2 炎。片方でも持っていれば出る(電気と炎を 1 つずつなら 母から来たほう)
 const POWER_NAMES := ["なし", "電気", "炎"]
 const POWER_SHORT := ["", "でんき", "ほのお"]
@@ -312,6 +312,10 @@ func _init(p: Vector2, is_baby: bool = false) -> void:
 
 func set_baby(b: bool) -> void:
 	baby = b
+	if polyp:
+		half_size = POLYP_SIZE
+		swim_power = 0.0
+		return
 	half_size = BABY_SIZE if b else Vector2(body_w() / 2.0, size_height(size) / 2.0 + 0.5)
 	swim_power = (22.0 if b else 30.0 + (body_w() - 15.0) * 1.5) * _swim_mult() * ph_speed
 
@@ -350,6 +354,10 @@ func _random_allele(locus: String) -> Variant:
 			return clampf(_rng.randfn(1.0, 0.18), 0.6, 1.45)
 		"horn", "wing", "power":
 			return _rng.randi_range(1, 2) if _rng.randf() < RARE_ALLELE else 0
+		"glow":
+			return _rng.randf()
+		"tempo":
+			return clampf(_rng.randfn(1.0, 0.2), GLOW_TEMPO_MIN, GLOW_TEMPO_MAX)
 		_:
 			return Genetics.random_allele(locus, _rng)
 
@@ -382,6 +390,11 @@ func express() -> void:
 	size_class = 0 if size < 34 else (2 if size >= 67 else 1)
 	hue = (float(genes["hue"][0]) + float(genes["hue"][1])) / 2.0
 	sat = (float(genes["sat"][0]) + float(genes["sat"][1])) / 2.0
+	# 光の色:2つの まん中(色相の 輪の上で 近いほうを まわって)。光の リズム:2つの まん中
+	var g0 := float(genes["glow"][0])
+	var gd := fposmod(float(genes["glow"][1]) - g0 + 0.5, 1.0) - 0.5
+	glow_hue = fposmod(g0 + gd / 2.0, 1.0)
+	glow_tempo = (float(genes["tempo"][0]) + float(genes["tempo"][1])) / 2.0
 	# 性格:強いほうの遺伝子が出る
 	var t0: int = genes["trait"][0]
 	var t1: int = genes["trait"][1]
@@ -469,6 +482,10 @@ func _pass_allele(locus: String, allele: Variant) -> Variant:
 			return clampf(float(allele) + _rng.randf_range(-0.12, 0.12), 0.7, 1.15)
 		"trait":
 			return _rng.randi_range(0, TRAIT_NAMES.size() - 1)
+		"glow":
+			return fposmod(float(allele) + _rng.randf_range(-0.1, 0.1), 1.0)
+		"tempo":
+			return clampf(float(allele) + _rng.randf_range(-0.2, 0.2), GLOW_TEMPO_MIN, GLOW_TEMPO_MAX)
 		"bell", "pattern":
 			return _rng.randi_range(0, 3)
 		"tent":
@@ -532,7 +549,7 @@ func inherit_pool(pool: Array, s: int) -> void:
 
 ## 卵を受け取れる雌か(おとなで、卵を抱いていなくて、水の中で元気)
 func is_fertile() -> bool:
-	return lifecycle and sex == Sex.FEMALE and not baby and not brooding and not dead and food > 0.4 \
+	return lifecycle and not polyp and sex == Sex.FEMALE and not baby and not brooding and not dead and food > 0.4 \
 			and submerged > 0.5 and (state == State.SWIM or state == State.FLEE)
 
 
@@ -560,6 +577,8 @@ func flee_from(p: Vector2, kind: String = "shark") -> void:
 		return
 	if _danger_t <= 0.0:
 		mood_event(-18.0 if personality == Trait.TIMID else -9.0, DANGER_MOOD.get(kind, DANGER_MOOD["shark"]))
+		# こわい目に あった場所を おぼえる
+		remember(pos, MEM_DANGER.get(kind, -0.3), DANGER_MOOD.get(kind, DANGER_MOOD["shark"]))
 	_danger = p
 	_danger_kind = kind
 	_danger_t = 0.8
@@ -625,7 +644,8 @@ func whip_strike_due() -> bool:
 
 ## 水草の中に隠れている(サメから見えない)
 func is_hidden() -> bool:
-	return plant_n >= 3 and not dead
+	# ポリプは 底に はりついた 小さな つぶ。サメには くらげに 見えない
+	return (plant_n >= 3 or polyp) and not dead
 
 
 ## 卵を抱き終えて生まれる赤ちゃんに渡す、相手(父)の情報
@@ -866,8 +886,26 @@ func update(dt: float, pr: PackedInt32Array, gv: Vector2, ext: Vector2, world: N
 		_blink_t = _rng.randf_range(2.0, 5.0)
 	_read_probe(pr, dt)
 	_update_condition(dt)
+	if polyp:
+		_update_polyp(dt)
+		_update_glow(dt)
+		if grabbed:
+			state = State.GRABBED
+		elif state == State.GRABBED:
+			state = State.LAND
+		# ポリプは 水より 重く、すっと 底へ しずむ
+		if not grounded and not grabbed:
+			vel += gv * 30.0 * submerged * dt
+		_physics(dt, gv, ext, pr)
+		# 底に つくと はりついて 動かない
+		if grounded and not grabbed:
+			vel = Vector2.ZERO
+		jitter = Vector2.ZERO
+		return
 	_update_mood(dt, world)
 	_update_life(dt)
+	_update_memory(dt)
+	_update_glow(dt)
 	_decide(dt, gv, world)
 	_update_idle(dt, world)
 	_physics(dt, gv, ext, pr)
@@ -1145,6 +1183,16 @@ func mood_factors() -> Array:
 		out.append(["%s と けんか中" % rival.nickname, -10.0])
 	elif not grudge.is_empty():
 		out.append(["%s に まだ おこっている" % "・".join(PackedStringArray(grudge.keys())), -5.0])
+	# 思い出の場所
+	var here := mem_at(pos)
+	if here <= -MEM_FEEL:
+		var k: float = { Trait.TIMID: 1.5, Trait.CALM: 0.6 }.get(p, 1.0)
+		out.append(["こわい思い出の場所(%s)" % mem_why(pos), (-4.0 + 10.0 * here) * k])
+	elif here >= MEM_FEEL:
+		out.append(["お気に入りの場所", 3.0 + 6.0 * here])
+	# 光の リズムが 近くの 仲間と そろうと ここちいい
+	if glow_sync >= GLOW_SYNC_FEEL and near_n > 0 and submerged > 0.5:
+		out.append(["光の リズムが 仲間と そろっている", { Trait.SOCIAL: 9.0, Trait.CALM: 6.0 }.get(p, 4.0)])
 	# お酒
 	if hangover_t > 0.0:
 		out.append(["ふつかよい", -15.0])
@@ -1184,18 +1232,22 @@ func _update_mood(dt: float, world: Node) -> void:
 	var shocked := _shock_t > 0.0
 	if shocked and not _was_shocked:
 		mood_event(-8.0, "ビリビリ しびれた")
+		remember(pos, -0.3, "ビリビリ しびれた")
 	_was_shocked = shocked
 	var burning := burning_t > 0.0
 	if burning and not _was_burning and elem != 2:
 		mood_event(-12.0, "やけど しそうだった")
+		remember(pos, -0.35, "やけど しそうだった")
 	_was_burning = burning
 	var faint := state == State.FAINT
 	if faint and not _was_faint:
 		mood_event(-15.0, "きぜつ した")
+		remember(pos, -0.6, "きぜつ した")
 	_was_faint = faint
 	# 食べると うれしい(くいしんぼうは とても)
 	if eaten > 0:
 		mood_event(minf(eaten * (1.0 if personality == Trait.GLUTTON else 0.5), 4.0), "")
+		_eat_mem += eaten
 	if dead or faint or state == State.FROZEN:
 		return
 	# できごとの ぶんは だんだん うすれる
@@ -1271,7 +1323,7 @@ func temper() -> float:
 
 ## けんかを してもいい 状態(おとなで、水の中で 落ちついて 泳いでいる)
 func can_quarrel() -> bool:
-	return not dead and not baby and not grabbed and state == State.SWIM and submerged > 0.6 and rival == null \
+	return not dead and not baby and not polyp and not grabbed and state == State.SWIM and submerged > 0.6 and rival == null \
 			and quarrel_cd <= 0.0 and hp > QUARREL_MIN_HP + 15.0 and not brooding
 
 
@@ -1282,6 +1334,7 @@ func start_quarrel(o: Creature, why: String, dur: float) -> void:
 	idle_kind = ""
 	_action_t = 0.0
 	mood_event(-6.0, "%s と けんかした(%s)" % [o.nickname, why])
+	remember(pos, -0.15, "%s と けんかした" % o.nickname)
 	say(["むっ!", "ぷんぷん!", "なにさ!", "やる気?"][_rng.randi() % 4], 1.2)
 
 
@@ -1471,6 +1524,9 @@ func _update_life(dt: float) -> void:
 	if is_old() and state != State.GRABBED:
 		var over_days := (life_t - life_max) / 60.0
 		if _rng.randf() < dt * Genetics.OLD_DEATH * (1.0 + over_days):
+			# 寿命でも、水の中なら ポリプに もどって 生きなおすことがある
+			if _try_revert("年を とって 体が もたなくなった"):
+				return
 			cause = "old"
 			dead = true
 			return
@@ -1480,9 +1536,18 @@ func _update_life(dt: float) -> void:
 				or food <= 0.0 or (_charge_n > 0 and elem != 1) or load >= 6
 		_doom = _doom + dt / toughness if harsh else maxf(_doom - dt * 0.5, 0.0)
 		if _doom >= DOOM_TIME:
-			dead = true
+			if not _try_revert("つらさで 体が もたなくなった"):
+				dead = true
 	else:
 		_doom = 0.0
+	# 心が おれる:とても しょんぼりな まま 長く すごすと、ポリプに もどって やりなおす
+	if mood < DESPAIR_MOOD and submerged > 0.5 and state != State.FAINT and not grabbed:
+		_despair_t += dt
+		if _despair_t >= DESPAIR_TIME:
+			_despair_t = 0.0
+			_try_revert("こころが つかれきった", true)
+	else:
+		_despair_t = maxf(_despair_t - dt * 2.0, 0.0)
 
 
 ## いまの つらさ(0..1)。気絶中に表示する
@@ -1578,6 +1643,8 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 				var tf := friend.pos - pos
 				if tf.length() > 18.0:
 					dir = tf.normalized() * 1.2 + dir * 0.5
+			# 思い出の場所:こわい所から はなれ、ひまな時は お気に入りへ 帰る
+			dir += _memory_dir()
 			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)。
 			# 少し空いているだけでも、近く(SNACK_RANGE)に エサが あれば つまみに行く
 			var hungry := wants_food()
@@ -1738,6 +1805,376 @@ func _physics(dt: float, gv: Vector2, ext: Vector2, pr: PackedInt32Array) -> voi
 	pos += vel * dt
 
 
+
+# ---------------- 光の個性 ----------------
+# くらげは 一匹ずつ ちがう 色と リズムで 光る(遺伝子 glow・tempo)。光り方には 性格と きもちが 出る:
+#   げんきは はやく、のんびりは ゆっくり、こわがりは ちらちら。ごきげんだと あかるく、しょんぼりだと うすく。こわい時は ぴかぴか 点滅。
+# 近くの 仲間とは 光の リズムが だんだん そろっていく(なかよし・家族は はやく、けんか相手とは ずれる)。そろうと ここちいい。
+
+const GLOW_HZ := 0.3              ## ふつうの子の 光の リズム(1 秒あたり)
+const GLOW_TEMPO_MIN := 0.55
+const GLOW_TEMPO_MAX := 1.6
+const GLOW_TRAIT_HZ := [0.7, 1.35, 1.0, 1.15, 1.0]   ## 性格ごとの はやさ(のんびり・げんき・くいしんぼう・こわがり・さみしがり)
+const GLOW_PULL := 0.4            ## そばの 仲間に リズムを あわせる 強さ(1 匹あたり)
+const GLOW_SYNC_FEEL := 0.8       ## これより そろうと「光が そろって ここちいい」
+var glow_hue: float = 0.5         ## 光の色(色相 0..1)
+var glow_tempo: float = 1.0       ## 光の リズムの 倍率
+var glow_phase: float = 0.0
+var glow_level: float = 1.0       ## いまの 光の強さ(シェーダーに 渡す)
+var glow_sync: float = 0.0        ## そばの 仲間との そろい(-1..1)
+var glow_mates: Array = []        ## [[そばの 仲間, あわせる強さ], ...](くらげの世界が 1 秒ごとに 決める)
+var _flicker: float = 1.0
+var _flicker_t: float = 0.0
+
+
+## いまの 光の はやさ(1 秒あたり)
+func glow_hz() -> float:
+	if _danger_t > 0.0 or state == State.FLEE:
+		return 2.4
+	var f: float = GLOW_HZ * glow_tempo * GLOW_TRAIT_HZ[personality]
+	f *= 0.75 + 0.35 * mood / 100.0
+	return f * (0.4 if polyp else 1.0)
+
+
+func _update_glow(dt: float) -> void:
+	var pull := 0.0
+	var ss := 0.0
+	var n := 0
+	for m in glow_mates:
+		var o: Creature = m[0]
+		if o.dead:
+			continue
+		var d := wrapf(o.glow_phase - glow_phase, -PI, PI)
+		pull += float(m[1]) * sin(d)
+		if float(m[1]) > 0.0:
+			ss += cos(d)
+			n += 1
+	glow_phase = fposmod(glow_phase + TAU * glow_hz() * dt + pull * dt, TAU)
+	glow_sync = lerpf(glow_sync, ss / n if n > 0 else 0.0, minf(dt * 0.6, 1.0))
+	var wave := pow(0.5 + 0.5 * sin(glow_phase), 2.0)
+	if _danger_t > 0.0 or state == State.FLEE:
+		glow_level = 0.35 + 1.4 * wave
+		return
+	# こわがりは ときどき ちらっと ゆらぐ
+	_flicker_t -= dt
+	if _flicker_t <= 0.0:
+		_flicker_t = _rng.randf_range(0.08, 0.3)
+		_flicker = _rng.randf_range(0.6, 1.15) if personality == Trait.TIMID else 1.0
+	glow_level = (0.35 + 0.75 * mood / 100.0) * (0.45 + 0.75 * wave) * _flicker
+	if state == State.FAINT:
+		glow_level = 0.15
+	elif state == State.FROZEN:
+		glow_level = 0.1
+	if polyp:
+		glow_level *= 0.5
+
+
+## 光の色の 名前
+func glow_name() -> String:
+	var names := ["あか", "だいだい", "きいろ", "きみどり", "みどり", "エメラルド", "みずいろ", "あお", "あいいろ", "むらさき", "ふじいろ", "もも"]
+	return names[int(fposmod(glow_hue * 12.0 + 0.5, 12.0))]
+
+
+## 光の リズムの ようす
+func glow_rhythm_name() -> String:
+	var hz: float = GLOW_HZ * glow_tempo * GLOW_TRAIT_HZ[personality]
+	var r := "ゆったり" if hz < 0.24 else ("ゆっくり" if hz < 0.32 else ("ふつう" if hz < 0.42 else "はやい"))
+	if personality == Trait.TIMID:
+		r += "・ちらちら"
+	return r
+
+
+# ---------------- 思い出の場所 ----------------
+# こわい目に あった場所・ごはんが あった場所・ごきげんに すごした場所を、水そうの 区画(MEM_CELL セル四方)ごとに おぼえる。
+# こわい所は さけて、ひまな時は お気に入りへ 帰る。少しずつ うすれる。赤ちゃんは ママの 思い出を 受けつぐ。
+
+const MEM_CELL := 24.0            ## 思い出の 区画の 大きさ(セル)
+const MEM_MAX := 60               ## おぼえておける 区画の 数
+const MEM_FEAR_HALF := 300.0      ## こわい思い出が 半分に うすれるまで(秒。1 日 = 60 秒)
+const MEM_LIKE_HALF := 200.0      ## 好きな 思い出が 半分に うすれるまで(秒)
+const MEM_FEEL := 0.3             ## これより 強い思い出の 場所では きもちが 動く
+const MEM_DANGER := { "shark": -0.45, "bomb": -0.35, "jelly": -0.2 }
+var place_mem: Dictionary = {}    ## 区画 Vector2i → [強さ -1..1, わけ]
+var _mem_t: float = 0.0
+var _eat_mem: float = 0.0
+var _mem_here: float = 0.0
+var _fav: Variant = null          ## お気に入りの 区画の まん中(なければ null)
+
+
+static func mem_key(p: Vector2) -> Vector2i:
+	return Vector2i(floori(p.x / MEM_CELL), floori(p.y / MEM_CELL))
+
+
+static func mem_center(k: Vector2i) -> Vector2:
+	return (Vector2(k) + Vector2(0.5, 0.5)) * MEM_CELL
+
+
+func mem_at(p: Vector2) -> float:
+	var e: Variant = place_mem.get(mem_key(p))
+	return float(e[0]) if e != null else 0.0
+
+
+func mem_why(p: Vector2) -> String:
+	var e: Variant = place_mem.get(mem_key(p))
+	return String(e[1]) if e != null else ""
+
+
+## p の 区画を v だけ 好き(+)・こわい(-)に する(となりの 区画にも 少し)
+func remember(p: Vector2, v: float, why: String) -> void:
+	if not lifecycle or polyp or dead:
+		return
+	var k := mem_key(p)
+	for dy in range(-1, 2):
+		for dx in range(-1, 2):
+			var kk := k + Vector2i(dx, dy)
+			var w := 1.0 if dx == 0 and dy == 0 else 0.35
+			var e: Array = place_mem.get(kk, [0.0, ""])
+			var nv := clampf(float(e[0]) + v * w, -1.0, 1.0)
+			# わけは その区画で いちばん 効いている 向きの できごと
+			var nw: String = e[1]
+			if nw == "" or (w == 1.0 and signf(v) == signf(nv)):
+				nw = why
+			place_mem[kk] = [nv, nw]
+	if place_mem.size() > MEM_MAX:
+		var weakest: Variant = null
+		var wv := INF
+		for kk in place_mem:
+			var a := absf(float(place_mem[kk][0]))
+			if a < wv:
+				wv = a
+				weakest = kk
+		place_mem.erase(weakest)
+
+
+## 思い出を ぜんぶ わすれる(ポリプに もどった時)
+func forget_all() -> void:
+	place_mem.clear()
+	_fav = null
+
+
+## o の つよい 思い出を rate だけ 受けつぐ(ママから 赤ちゃんへ)
+func learn_from(o: Creature, rate: float) -> void:
+	if o == null or not lifecycle:
+		return
+	for k in o.place_mem:
+		var e: Array = o.place_mem[k]
+		if absf(float(e[0])) < 0.2:
+			continue
+		var mine: Array = place_mem.get(k, [0.0, ""])
+		var nv := lerpf(float(mine[0]), float(e[0]), rate)
+		place_mem[k] = [nv, mine[1] if mine[1] != "" and signf(float(mine[0])) == signf(nv) else "ママに おそわった:" + String(e[1]).trim_prefix("ママに おそわった:")]
+	while place_mem.size() > MEM_MAX:
+		place_mem.erase(place_mem.keys()[0])
+
+
+func _update_memory(dt: float) -> void:
+	if not lifecycle:
+		return
+	# こわい場所に 入った・お気に入りに 帰った ひとこと
+	var here := mem_at(pos)
+	if submerged > 0.5 and emote_t <= 0.0:
+		if here <= -0.4 and _mem_here > -0.4:
+			say("ここ こわい…" if _rng.randf() < 0.6 else "ここは いやだな…", 1.4)
+		elif here >= 0.45 and _mem_here < 0.45 and _rng.randf() < 0.5:
+			say("ここ すき♪", 1.2)
+	_mem_here = here
+	_mem_t -= dt
+	if _mem_t > 0.0:
+		return
+	_mem_t = 1.0
+	# うすれる(こわがりは こわい思い出が なかなか きえない)
+	var fear_k := exp(-1.0 / (MEM_FEAR_HALF * (1.5 if personality == Trait.TIMID else 1.0) / log(2.0)))
+	var like_k := exp(-1.0 / (MEM_LIKE_HALF / log(2.0)))
+	var best := 0.4
+	_fav = null
+	for k in place_mem.keys():
+		var v := float(place_mem[k][0])
+		v *= fear_k if v < 0.0 else like_k
+		if absf(v) < 0.04:
+			place_mem.erase(k)
+			continue
+		place_mem[k][0] = v
+		if v > best:
+			best = v
+			_fav = mem_center(k)
+	# いい思い出:ごはん・ごきげん・水草の かくれが
+	if submerged > 0.5 and state == State.SWIM:
+		if _eat_mem > 0.0:
+			remember(pos, minf(_eat_mem * 0.02, 0.12), "ごはんが あった")
+		elif mood >= MOOD_HIGH:
+			remember(pos, 0.015, "ごきげんに すごした")
+		if plant_n >= 3 and mood >= MOOD_LOW:
+			remember(pos, 0.02, "水草の かくれが")
+	_eat_mem = 0.0
+
+
+## 泳ぐ向きに 足す、思い出の ひっぱり
+func _memory_dir() -> Vector2:
+	if place_mem.is_empty():
+		return Vector2.ZERO
+	var out := Vector2.ZERO
+	for a in 8:
+		var d := Vector2.from_angle(a * TAU / 8.0)
+		var v := mem_at(pos + d * MEM_CELL)
+		# こわい所は 強く さける。好きな所は 少し ひかれる
+		out += d * (v * 1.2 if v < 0.0 else v * 0.4)
+	var here := mem_at(pos)
+	if here < -MEM_FEEL:
+		out *= 1.8
+	# ひまな時は お気に入りへ 帰る
+	elif _fav != null and not wants_food() and rival == null and here < 0.3:
+		var tf: Vector2 = (_fav as Vector2) - pos
+		if tf.length() > MEM_CELL * 0.6 and tf.length() < MEM_CELL * 8.0:
+			out += tf.normalized() * 0.8
+	return out
+
+
+## [[x, y, 強さ, わけ], ...](保存用)
+func memory_list() -> Array:
+	var out := []
+	for k in place_mem:
+		out.append([k.x, k.y, snappedf(float(place_mem[k][0]), 0.001), place_mem[k][1]])
+	return out
+
+
+func set_memory_list(a: Array) -> void:
+	place_mem.clear()
+	for e in a:
+		if e is Array and e.size() >= 4:
+			place_mem[Vector2i(int(e[0]), int(e[1]))] = [float(e[2]), String(e[3])]
+
+
+## 思い出の まとめ:[こわい場所の数, お気に入りの数, いちばん こわい わけ, いちばん すきな わけ]
+func memory_summary() -> Array:
+	var nf := 0
+	var nl := 0
+	var wf := ""
+	var wl := ""
+	var bf := 0.0
+	var bl := 0.0
+	for k in place_mem:
+		var v := float(place_mem[k][0])
+		if v <= -MEM_FEEL:
+			nf += 1
+			if v < bf:
+				bf = v
+				wf = place_mem[k][1]
+		elif v >= MEM_FEEL:
+			nl += 1
+			if v > bl:
+				bl = v
+				wl = place_mem[k][1]
+	return [nf, nl, wf, wl]
+
+
+# ---------------- ポリプがえり ----------------
+# くらげの なかには、体や こころが もたなくなると 死ぬかわりに 小さな ポリプ(底に はりつく つぶ)に もどり、
+# しばらくして また 赤ちゃんとして 生きなおすものがいる(本物の ベニクラゲも 若がえる)。
+# 名前・遺伝子・家族は そのまま。でも 思い出・けんか・なかよしは ぜんぶ わすれる。もどるたびに 次は もどりにくくなる。
+
+const POLYP_SIZE := Vector2(2.5, 3.0)
+const POLYP_TIME := 70.0          ## ポリプで いる 秒(水の中で)
+const POLYP_CHANCE := 0.5         ## 死ぬかわりに もどる 確率(もどった回数ぶん 半分ずつ へる)
+const DESPAIR_MOOD := 12.0        ## きもちが これより 低い まま…
+const DESPAIR_TIME := 45.0        ## これだけ つづくと こころが おれて もどる
+var polyp: bool = false
+var polyp_t: float = 0.0
+var polyp_n: int = 0              ## ポリプに もどった 回数(何回目の 一生か = polyp_n + 1)
+var polyp_why: String = ""
+var just_reverted: bool = false
+var just_budded: bool = false
+var _despair_t: float = 0.0
+
+
+## 死ぬかわりに ポリプに もどれるか ためして、もどれたら true。sure なら かならず(こころが おれた時)
+func _try_revert(why: String, sure: bool = false) -> bool:
+	if not lifecycle or polyp or baby or grabbed or submerged < 0.4:
+		return false
+	if not sure and _rng.randf() >= POLYP_CHANCE / pow(2.0, polyp_n):
+		return false
+	become_polyp(why)
+	return true
+
+
+func become_polyp(why: String) -> void:
+	polyp = true
+	polyp_t = 0.0
+	polyp_n += 1
+	polyp_why = why
+	just_reverted = true
+	dead = false
+	cause = ""
+	_doom = 0.0
+	hp = 60.0
+	food = maxf(food, 0.4)
+	state = State.LAND
+	brooding = false
+	_brood_t = 0.0
+	_breed_t = 0.0
+	idle_kind = ""
+	if rival != null and rival.rival == self:
+		rival.end_quarrel("draw")
+	rival = null
+	quarrel_t = 0.0
+	grudge.clear()
+	friend = null
+	_food_target = null
+	play_toy = 0
+	drunk = 0.0
+	hangover_t = 0.0
+	forget_all()
+	mood = 50.0
+	_mood_ev = 0.0
+	_mood_ev_t = 0.0
+	set_baby(baby)
+	say("……", 2.0)
+
+
+## ポリプの あいだ:底で じっと 育つ。水が つらいと 育たない(乾くと 弱る)
+func _update_polyp(dt: float) -> void:
+	if not lifecycle:
+		return
+	if state == State.FAINT:
+		# ポリプは ほとんど 気絶しない(つらいと 弱るだけ)
+		state = State.LAND
+		hp = maxf(hp, 5.0)
+	var ok := submerged > 0.5 and temp > ph_cold - 4.0 and temp < ph_hot + 4.0
+	if ok:
+		polyp_t += dt
+		hp = minf(hp + 2.0 * dt, 100.0)
+	if hydration <= 0.0 and submerged < 0.3:
+		_doom += dt / toughness
+		if _doom >= DOOM_TIME * 3.0:
+			cause = "dry"
+			dead = true
+			return
+	else:
+		_doom = maxf(_doom - dt, 0.0)
+	if polyp_t >= POLYP_TIME:
+		_bud()
+
+
+## ポリプから 赤ちゃんの くらげが はなれる(生きなおし)
+func _bud() -> void:
+	polyp = false
+	polyp_t = 0.0
+	just_budded = true
+	grow = 0.0
+	life_t = 0.0
+	hp = 100.0
+	food = 0.6
+	mood = MOOD_START
+	_doom = 0.0
+	set_baby(true)
+	vel = Vector2(0, -12)
+	say("ぷかっ…ここは どこ?", 2.2)
+
+
+## ポリプが くらげに もどるまでの のこり秒
+func polyp_left() -> float:
+	return maxf(POLYP_TIME - polyp_t, 0.0)
+
+
 # ---------------- 保存 ----------------
 
 ## 遺伝情報と 個体の記録を 辞書にする(保存用)
@@ -1745,14 +2182,14 @@ func to_dict() -> Dictionary:
 	return { "v": 2, "genes": genes.duplicate(true), "sex": sex, "nickname": nickname, "generation": generation,
 		"look_seed": look_seed, "life_t": life_t, "born_day": born_day, "children": children,
 		"father": father_name, "mother": mother_name, "baby": baby, "grow": grow, "mutations": mutations.duplicate(true),
-		"origin": origin }
+		"origin": origin, "polyp_n": polyp_n, "memory": memory_list() }
 
 
 ## セーブ・ロード用:to_dict(遺伝子・名前・家族)に くわえて いまの ようす(位置・おなか・元気・体温・卵 など)
 const STATE_KEYS := ["pos", "vel", "food", "hp", "temp", "hydration", "submerged", "snow_store", "state", "age",
 	"_breed_t", "brooding", "_brood_t", "_mate_genes", "_mate_name", "_mate_gen", "babies_due",
 	"drunk", "_drunk_peak", "hangover_t", "burning_t", "_faint_t", "env_oxygen", "mood", "_mood_ev", "_mood_ev_why", "_mood_ev_t",
-	"grudge", "quarrel_cd"]
+	"grudge", "quarrel_cd", "polyp", "polyp_t", "_despair_t", "glow_phase"]
 
 
 func save_state() -> Dictionary:
@@ -1771,6 +2208,8 @@ func load_state(d: Dictionary) -> void:
 	for k in s:
 		if k in STATE_KEYS:
 			set(k, s[k])
+	if polyp:
+		half_size = POLYP_SIZE
 
 
 ## 辞書から もどす。古い記録で 足りない遺伝子は ふつうの ばらつきで おぎなう(ensure_genes)
@@ -1788,5 +2227,7 @@ func from_dict(d: Dictionary) -> void:
 	mutations = (d.get("mutations", []) as Array).duplicate(true)
 	grow = float(d.get("grow", 0.0))
 	baby = bool(d.get("baby", false))
+	polyp_n = int(d.get("polyp_n", 0))
+	set_memory_list(d.get("memory", []))
 	express()
 	life_t = float(d.get("life_t", life_max * 0.2))

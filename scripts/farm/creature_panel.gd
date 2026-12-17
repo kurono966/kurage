@@ -136,6 +136,8 @@ func show_creature(c: Creature, day: int) -> void:
 	_title.text = "%s  %s" % [c.nickname, Creature.SEX_MARKS[c.sex]]
 	_title.add_theme_color_override("font_color", Color(0.6, 0.8, 1.0) if c.sex == Creature.Sex.MALE else Color(1.0, 0.65, 0.85))
 	var kind: String = "赤ちゃん(育ち %d%%)" % roundi(c.grow * 100.0) if c.baby else c.size_name()
+	if c.polyp:
+		kind = "ポリプ(あと %d秒で また くらげに)" % ceili(c.polyp_left())
 	_sub.text = "%s・%s   %d代目  %.1f日%s   たくましさ %s" % [Creature.TRAIT_NAMES[c.personality], kind, c.generation, c.age_days(), "(お年より)" if c.is_old() else "", _stars(c.toughness_stars())]
 	var look := "傘:%s" % CreatureArt.BELL_NAMES[c.bell]
 	if c.pattern != 0:
@@ -145,6 +147,8 @@ func show_creature(c: Creature, day: int) -> void:
 	_sub.text += "\n" + look
 	var dl := c.drunk_label()
 	_state.text = "%s%s   %d℃   %s" % [STATE_NAMES[c.state], ("  (%s)" % dl) if dl != "" else "", roundi(c.temp), _happy_text(c)]
+	if c.polyp:
+		_state.text = "ポリプ:底で じっと 育っている(%s)   %d℃" % [c.polyp_why, roundi(c.temp)]
 	_hp_bar.value = c.hp
 	_food_bar.value = c.food * 100.0
 	_mood_bar.value = c.mood
@@ -220,8 +224,31 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 	_line("おこりやすさ ×%.1f(性格・きもち・きゅうくつ・はらぺこ で かわる)" % c.temper(), DIM, 14)
 	_line("きもち %d 未満は しょんぼり(しあわせ に なれない・元気の もどり ×0.6)、%d 以上は ごきげん(元気の もどり ×1.25)。恋の早さ ×%.2f  インク ×%.2f" % [
 		roundi(Creature.MOOD_LOW), roundi(Creature.MOOD_HIGH), c.mood_love(), c.mood_ink()], DIM, 14)
+	_section("光")
+	_line("%s色の 光・リズム %s(遺伝 ×%.2f)  いまの 明るさ %d%%" % [c.glow_name(), c.glow_rhythm_name(), c.glow_tempo, roundi(c.glow_level * 100.0)], Color.from_hsv(c.glow_hue, 0.45, 1.0), 15)
+	if c.glow_mates.is_empty():
+		_line("そばに 仲間が いないので、ひとりで 光っている", DIM, 14)
+	else:
+		_line("そばの 仲間との 光の そろい %d%%(%d%% 以上で ここちいい。なかよし・家族とは そろいやすく、けんか相手とは ずれる)" % [
+			roundi(maxf(c.glow_sync, 0.0) * 100.0), roundi(Creature.GLOW_SYNC_FEEL * 100.0)], DIM, 14)
+	_line("光り方に 性格と きもちが 出る:げんきは はやく・のんびりは ゆっくり・こわがりは ちらちら。ごきげんだと あかるく、こわい時は ぴかぴか", DIM, 14)
+	_section("思い出の場所")
+	var ms: Array = c.memory_summary()
+	if c.polyp:
+		_line("ポリプに もどった時に 思い出は ぜんぶ わすれた", DIM, 15)
+	elif c.place_mem.is_empty():
+		_line("まだ とくべつな 場所は ない", DIM, 15)
+	else:
+		_line("こわい場所 %d・お気に入り %d" % [ms[0], ms[1]], TEXT, 15)
+		if ms[2] != "":
+			_line("いちばん こわい:%s" % ms[2], Color(1.0, 0.6, 0.5), 14)
+		if ms[3] != "":
+			_line("いちばん すき:%s" % ms[3], Color(1.0, 0.85, 0.45), 14)
+	_line("地図の 赤い わく = こわい所(さける)、金の わく = 好きな所(ひまな時に 帰る)。少しずつ うすれる。赤ちゃんは ママから 受けつぐ", DIM, 14)
 	_section("年齢")
 	var life_line := "%.1f 日 / 寿命 およそ %.1f 日" % [c.age_days(), c.life_max / 60.0]
+	if c.polyp_n > 0:
+		life_line = "%d回目の 一生  " % (c.polyp_n + 1) + life_line
 	if c.is_old():
 		life_line += "(お年より:元気が もどりにくく、泳ぎが ゆっくり)"
 	_pin_line("age", life_line, Color(1.0, 0.8, 0.6) if c.is_old() else TEXT)

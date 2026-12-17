@@ -118,6 +118,8 @@ static func palette_floats() -> PackedFloat32Array:
 ## 生き物 c のドットを out に積む(sand_sim の BodyPixels の形)
 ## 体のドットを out に積み、体の原点(傘の左上)を返す。傘と顔は 原点からの ずれで積む(作りおきを そのまま足せる)
 static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int) -> Vector2i:
+	if c.polyp:
+		return _build_polyp(c, slot, out, w, h)
 	var closed := c.pulse_t > 0.0
 	var wf := Creature.size_width(c.size)
 	var bell := bell_rows(c, closed)
@@ -256,6 +258,43 @@ static func build(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int)
 			var wave := 0.0 if still else k * (sin(base - k * 0.7) * amp + dk)
 			out.append(-2147483648 | ((roundi(x0 + wave) + 512) & 1023) | (((bh - 1 + k + 512) & 1023) << 10))
 			out.append(c_tip if k == length else c_body)
+	return o
+
+
+## ポリプ(底に はりつく 小さな つぶ):根もと・くき・芯・触手の かんむり。もうすぐ くらげに もどる時は かんむりが ふくらむ
+const POLYP_ART: Array[String] = [
+	"T.T.T",
+	".tCt.",
+	"..B..",
+	"..B..",
+	".OOO.",
+]
+const POLYP_COLORS := { "T": C_TIP, "t": C_TENTACLE, "C": C_CORE, "B": C_BELL, "O": C_OUTLINE }
+
+
+static func _build_polyp(c: Creature, slot: int, out: PackedInt32Array, w: int, h: int) -> Vector2i:
+	var tint := c.tint()
+	var bw := 5
+	var bh := POLYP_ART.size()
+	var o := Vector2i(roundi(c.pos.x), roundi(c.pos.y + c.half_size.y)) - Vector2i(bw / 2, bh - 1)
+	var sway := roundi(sin(c.age * 1.3 + float(c.look_seed % 31)) * 0.6)
+	var ripe := c.polyp_t / Creature.POLYP_TIME
+	for y in bh:
+		var row := POLYP_ART[y]
+		for x in bw:
+			var ch := row[x]
+			if ch == ".":
+				continue
+			var dx := sway if y <= 1 else 0
+			_put(out, o + Vector2i(x + dx, y), POLYP_COLORS[ch] + tint, slot, w, h)
+	# もうすぐ くらげに もどる:かんむりの 上に 小さな 芽(赤ちゃんの 傘)
+	if ripe > 0.6:
+		var bud := 1 if ripe < 0.85 else 2
+		for k in bud:
+			_put(out, o + Vector2i(2 + sway, -1 - k), C_BELL_LIGHT + tint, slot, w, h)
+		if ripe >= 0.85:
+			_put(out, o + Vector2i(1 + sway, -2), C_BELL + tint, slot, w, h)
+			_put(out, o + Vector2i(3 + sway, -2), C_BELL + tint, slot, w, h)
 	return o
 
 

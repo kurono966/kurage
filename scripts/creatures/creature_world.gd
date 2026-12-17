@@ -40,6 +40,8 @@ var lifecycle: bool = false
 signal born(c: Creature)
 signal grew(c: Creature)
 signal died(c: Creature)
+signal reverted(c: Creature)      ## 死ぬかわりに ポリプに もどった
+signal budded(c: Creature)        ## ポリプから また くらげに なった
 ## ふきだしで何か言った(効果音用)
 signal emoted(c: Creature, text: String)
 ## けんか(わけ)/ 触手が 当たった / おわった(how)/ なかなおり / なだめた
@@ -117,11 +119,16 @@ func remove(c: Creature) -> void:
 	if c == _grabbed:
 		_grabbed = null
 	creatures.erase(c)
+	# 光の あいての 表は おたがいを さしあう(輪になって 消えのこらないように、外した子の 表は からにする)
+	c.glow_mates = []
+	for o in creatures:
+		o.glow_mates = o.glow_mates.filter(func(m: Array) -> bool: return m[0] != c)
 	# probe は番号順なので、並びが変わったら今の分は捨てる(別の いきもの の様子が届かないように)
 	_probe = PackedInt32Array()
 
 
 func clear() -> void:
+	_unlink_all()
 	creatures.clear()
 	_sperm.clear()
 	_grabbed = null
@@ -355,6 +362,33 @@ func _grieve(d: Creature) -> void:
 			o.mood_event(-10.0, "そばの %s が いなくなった" % d.nickname)
 
 
+## いきもの どうしの 参照(光の あいて・なかよし・けんか相手)を はずす(おたがいを さしあう 輪が のこらないように)
+func _unlink_all() -> void:
+	for c in creatures:
+		c.glow_mates = []
+		c.friend = null
+		c.rival = null
+
+
+func _exit_tree() -> void:
+	_unlink_all()
+
+
+## ポリプに もどった子の 家族・なかよしは さみしい(でも いなくなったわけでは ない)
+func _mourn_revert(d: Creature) -> void:
+	for o in creatures:
+		if o == d or o.dead:
+			continue
+		var fam := o.nickname == d.father_name or o.nickname == d.mother_name \
+				or o.father_name == d.nickname or o.mother_name == d.nickname
+		if fam:
+			o.mood_event(-12.0, "家族の %s が ポリプに もどった" % d.nickname)
+		elif o.friend == d:
+			o.mood_event(-10.0, "なかよしの %s が ポリプに もどった" % d.nickname)
+		if o.friend == d:
+			o.friend = null
+
+
 ## 赤ちゃんが うまれると パパ・ママは うれしい
 func _rejoice(baby: Creature) -> void:
 	for o in creatures:
@@ -372,14 +406,16 @@ func _update_friends() -> void:
 			if o != c and not o.dead and c.pos.distance_squared_to(o.pos) < r2:
 				n += 1
 		c.near_n = n
+	_update_glow_mates()
+	_teach_babies()
 	for c in creatures:
-		if c.personality != Creature.Trait.SOCIAL:
+		if c.personality != Creature.Trait.SOCIAL or c.polyp:
 			c.friend = null
 			continue
 		var best: Creature = null
 		var best_d := INF
 		for o in creatures:
-			if o == c or o.dead:
+			if o == c or o.dead or o.polyp:
 				continue
 			var d := c.pos.distance_squared_to(o.pos)
 			if not c.baby and not o.baby and o.sex != c.sex:
@@ -388,6 +424,46 @@ func _update_friends() -> void:
 				best_d = d
 				best = o
 		c.friend = best
+
+
+## 光の リズムを あわせる 相手(そばの 仲間 6 匹まで)。なかよし・家族は 強く、けんか相手・おこっている相手とは ずらす
+const GLOW_MATES := 6
+
+
+func _update_glow_mates() -> void:
+	var r2 := Creature.MOOD_NEAR * Creature.MOOD_NEAR
+	for c in creatures:
+		var near: Array = []
+		for o in creatures:
+			if o == c or o.dead:
+				continue
+			var d2 := c.pos.distance_squared_to(o.pos)
+			if d2 < r2:
+				near.append([o, d2])
+		near.sort_custom(func(a: Array, b: Array) -> bool: return a[1] < b[1])
+		var mates: Array = []
+		for e in near.slice(0, GLOW_MATES):
+			var o: Creature = e[0]
+			var k := Creature.GLOW_PULL
+			var fam := o.nickname == c.father_name or o.nickname == c.mother_name \
+					or o.father_name == c.nickname or o.mother_name == c.nickname
+			if c.rival == o or c.grudge.has(o.nickname):
+				k = -0.6
+			elif fam or c.friend == o:
+				k *= 2.0
+			mates.append([o, k])
+		c.glow_mates = mates
+
+
+## ママの そばにいる 赤ちゃんは、ママの 思い出を 少しずつ おぼえる
+func _teach_babies() -> void:
+	for c in creatures:
+		if not c.baby or c.polyp or c.mother_name == "":
+			continue
+		for o in creatures:
+			if o.nickname == c.mother_name and not o.dead and not o.polyp and o.pos.distance_to(c.pos) < 40.0:
+				c.learn_from(o, 0.04)
+				break
 
 
 # ---------------- 繁殖(精子と受精) ----------------
@@ -601,6 +677,13 @@ func _process(delta: float) -> void:
 				changed = true
 			elif c.just_grew:
 				grew.emit(c)
+			if c.just_reverted:
+				c.just_reverted = false
+				_mourn_revert(c)
+				reverted.emit(c)
+			if c.just_budded:
+				c.just_budded = false
+				budded.emit(c)
 			if c.wants_spawn and not c.dead:
 				c.wants_spawn = false
 				_release_sperm(c)
@@ -613,6 +696,9 @@ func _process(delta: float) -> void:
 					var m: Array = c.mate_info()
 					var b := spawn(_birth_spot(c), true)
 					b.inherit(c, m[0], m[1], m[2])
+					# 赤ちゃんは ママの 思い出(こわい所・好きな所)を 半分くらい 受けつぐ
+					b.learn_from(c, 0.5)
+					c.remember(c.pos, 0.4, "赤ちゃんが うまれた")
 					c.children += 1
 					for o in creatures:
 						if o != b and o.nickname == m[1] and o.sex == Creature.Sex.MALE:
@@ -644,6 +730,9 @@ func _process(delta: float) -> void:
 		info[o + 5] = c.half_size.x
 		info[o + 6] = c.half_size.y
 		info[o + 7] = c.color_code()
+		# 光の個性:強さ・色(sand_sim.glsl の cell_emission)
+		info[o + 10] = maxf(c.glow_level, 0.01)
+		info[o + 11] = c.glow_hue
 	# サメなど、くらげ以外の体も同じ格子に書く(生き物番号 MAX_CREATURES から)
 	for b in extra_bodies:
 		b.append_body(px, info, w, h)
@@ -764,6 +853,8 @@ func _draw() -> void:
 			draw_string_outline(font, p3, line, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, 5, Color(0, 0, 0, 0.85))
 			draw_string(font, p3, line, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(0.85, 0.95, 1.0))
 			py -= 19.0
+	if selected != null and creatures.has(selected) and show_memory:
+		_draw_memory(selected)
 	if selected != null and creatures.has(selected):
 		# 選んでいる生き物:四すみのかぎ
 		var r := Rect2((selected.pos - selected.half_size - Vector2(3, 3)).round() * cell_scale,
@@ -785,6 +876,33 @@ func _draw() -> void:
 			draw_rect(Rect2(r.position.x, y, s, s), col)
 			draw_rect(Rect2(r.end.x - s, y, s, s), col)
 			y += s * 3.0
+
+
+## 選んだ子の 思い出の地図:こわい所は 赤、好きな所は 金色の 点の わく(強いほど こく)
+var show_memory: bool = true
+
+
+func _draw_memory(c: Creature) -> void:
+	var s := cell_scale
+	for k in c.place_mem:
+		var v := float(c.place_mem[k][0])
+		if absf(v) < 0.15:
+			continue
+		var col := Color(1.0, 0.3, 0.25) if v < 0.0 else Color(1.0, 0.85, 0.35)
+		col.a = clampf(absf(v), 0.15, 1.0) * 0.5
+		var r := Rect2(Vector2(k) * Creature.MEM_CELL * s, Vector2(Creature.MEM_CELL, Creature.MEM_CELL) * s).grow(-s)
+		# 中を うすく ぬって、わくを 点線(セルの 格子に そろえる)
+		draw_rect(r, Color(col.r, col.g, col.b, col.a * 0.25))
+		var x := r.position.x
+		while x < r.end.x:
+			draw_rect(Rect2(x, r.position.y, s, s), col)
+			draw_rect(Rect2(x, r.end.y - s, s, s), col)
+			x += s * 2.0
+		var y := r.position.y
+		while y < r.end.y:
+			draw_rect(Rect2(r.position.x, y, s, s), col)
+			draw_rect(Rect2(r.end.x - s, y, s, s), col)
+			y += s * 2.0
 
 
 ## ドット絵風のふきだし(角を欠いた四角+しっぽ)

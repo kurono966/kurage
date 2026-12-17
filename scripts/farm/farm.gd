@@ -332,6 +332,14 @@ func _ready() -> void:
 			# 赤ちゃんは少し高い声
 			sfx.play(EMOTE_SFX[text], (1.25 if c.baby else 1.0) * randf_range(0.95, 1.05), -2.0, 0.15))
 	creatures.died.connect(_on_died)
+	# ポリプがえり:死ぬかわりに 小さな ポリプに もどり、しばらくして また 赤ちゃんとして 生きなおす
+	creatures.reverted.connect(func(c: Creature) -> void:
+		sfx.play("died", 1.4, -6.0, 0.3)
+		popup("%s は ポリプに もどった…(%s)" % [c.nickname, c.polyp_why], c.pos, Color(0.8, 1.2, 1.5))
+		popup("思い出を わすれて やりなおす", c.pos + Vector2(0, -12), Color(0.9, 0.9, 1.2)))
+	creatures.budded.connect(func(c: Creature) -> void:
+		sfx.play("born", 0.9, 0.0, 0.3)
+		popup("%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], c.pos, Color(1.2, 1.4, 1.6)))
 	# けんか
 	creatures.quarrel_started.connect(func(a: Creature, b: Creature, why: String) -> void:
 		quarrels += 1
@@ -1803,6 +1811,8 @@ func _on_died(c: Creature) -> void:
 	var msg := "おほしさまに なった…"
 	if c.cause == "shark":
 		msg = "サメに食べられた…"
+	elif c.cause == "dry":
+		msg = "%s の ポリプが ひからびた…" % c.nickname
 	elif c.cause == "old":
 		msg = "%s は 寿命を まっとうした(%.1f 日)" % [c.nickname, c.age_days()]
 	popup(msg, c.pos, Color(1.3, 1.2, 0.6))
