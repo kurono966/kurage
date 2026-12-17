@@ -141,7 +141,9 @@ func update(dt: float, sim: FallingSandSim, creatures: Array, air_stones: float,
 			for k in n:
 				var p: Vector2 = c.pos + Vector2(rng.randf_range(-c.half_size.x * 0.6, c.half_size.x * 0.6),
 						c.half_size.y + rng.randf_range(1.0, 3.0))
-				sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_RECT, p, p, 1.0, _ids["marine_snow"], FallingSandSim.STAMP_SOLID)
+				# 水を 上へ おしのけて 置く(上書きすると 食べた分だけ 水が へっていく)
+				sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_RECT, p, p, 1.0, _ids["marine_snow"],
+						FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_DISPLACE)
 			_exc_acc += n
 	_flow_t += dt
 	if _flow_t >= 1.0:

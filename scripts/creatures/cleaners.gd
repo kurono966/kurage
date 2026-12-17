@@ -431,11 +431,11 @@ func _clam_feed(c: Dictionary, pos: Vector2, dt: float, active: bool, sharks: Ar
 	if c["suck_t"] > 0.0:
 		return
 	c["suck_t"] = CLAM_EVERY
-	# 口の上の まるい はんいの マリンスノーだけを 消して(こしとって)、食べたことにする。
-	# 消した数は GPU からは 返らないので、生態系の よごれの 多さから 見つもる
+	# 口の上の まるい はんいの マリンスノーだけを こしとって 水にもどす(STAMP_DISSOLVE。消すと 水が へる)。
+	# こしとった数は GPU からは 返らないので、生態系の よごれの 多さから 見つもる
 	var mouth := pos - Vector2(0, HALF.y + CLAM_REACH * 0.5)
 	sim.stamp(FallingSandSim.BRUSH_ERASE, FallingSandSim.SHAPE_ROUND, mouth, mouth, CLAM_REACH, _snow_id,
-			FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_ONLY_MAT)
+			FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_ONLY_MAT | FallingSandSim.STAMP_DISSOLVE)
 	var n := 0
 	if c["food"] < 0.97:
 		n = int(_rng.randf() < clampf(dirt * 2.0, 0.0, 1.0)) + int(_rng.randf() < clampf(dirt * 2.0 - 0.5, 0.0, 1.0))

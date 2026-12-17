@@ -295,7 +295,8 @@ const DEFINITIONS: Array[Dictionary] = [
 		"color_a": Color(0.86, 0.93, 1.0), "color_b": Color(0.70, 0.84, 1.0),
 		"emission": Color(0.16, 0.24, 0.38),
 		"density": 1.0, "dispersion": 0.3, "move_prob": 0.02, "conductivity": 0.2, "capacity": 1.0,
-		"low_temp": -1000.0, "low_prob": 0.0004,
+		# low_to は 温度では 使わない(-1000℃)。「溶かす」時の行き先(そうじ役が 食べた よごれは 水にもどる。sand_sim.glsl)
+		"low_temp": -1000.0, "low_to": "water", "low_prob": 0.0004,
 		"ignite_temp": 200.0, "burn_prob": 0.05, "burn_residue": "ash", "residue_prob": 0.5, "spawn_prob": 0.2 },
 	# かみなり発電(牧場):発電機と蓄電池の本体。電気を通す固体(避雷針の金属と つながる)。こわれると 金属くず
 	{ "name": "generator", "label": "発電機", "style": "metal", "conductive": true, "blast_resist": true,

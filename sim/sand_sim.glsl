@@ -348,6 +348,8 @@ uvec2 damage_cell(uvec2 cell, float raw, ivec2 p, uint salt) {
 
 // ---------------- BRUSH ----------------
 
+bool push_up_src(ivec2 p, uvec2 cell);
+
 void pass_brush(ivec2 p) {
 	if (pc.brush_mode == 0) return;
 	vec2 c = vec2(p) + 0.5;
@@ -391,6 +393,11 @@ void pass_brush(ivec2 p) {
 		if ((pc.brush_flags & 2) != 0 && indestructible(cm)) return;
 		// flags bit3: brush_mat と同じ物質だけ消す(消すツールの右クリック)
 		if ((pc.brush_flags & 8) != 0 && cm != uint(pc.brush_mat)) return;
+		// flags bit7: 消さずに「溶かす」:low_to の物質(マリンスノー → 水)にする。貝が こしとった よごれは 水にもどる(水が へらない)
+		if ((pc.brush_flags & 128) != 0 && cm != 0u && mp(cm, F_LO).y >= 0.0) {
+			src.cells[i] = make_cell(uint(mp(cm, F_LO).y), c_seed(cell), 0u, c_dir(cell), c_temp(cell));
+			return;
+		}
 		if (cm != 0u && (pc.brush_flags & 4) != 0) atomicAdd(blog.erased, 1u);
 		// 結晶は壊すと破片が飛び散る
 		if (cm != 0u && style_of(cm) == ST_CRYSTAL && rnd(p, 15u) < 0.35) {
@@ -422,6 +429,9 @@ void pass_brush(ivec2 p) {
 			|| (beh(cm) == BEH_LIQUID && beh(m) != BEH_LIQUID && beh(m) != BEH_GAS);
 	if (!can_place) return;
 	if ((pc.brush_flags & 1) == 0 && rnd(p, 11u) > mp(m, F_MISC).x) return;
+	// flags bit6: 液体の中に置く時は、その液体を 上へ おしのける(上書きして 消さない。くらげが出す マリンスノーなど)。
+	// おしのけられなければ 置かない
+	if ((pc.brush_flags & 64) != 0 && beh(cm) == BEH_LIQUID && !push_up_src(p, cell)) return;
 	uint seed = uint(rnd(p, 12u) * 255.0);
 	uint dir = rnd(p, 14u) < 0.5 ? 0u : 1u;
 	if ((pc.brush_flags & 4) != 0) atomicAdd(blog.placed, 1u);
@@ -1370,6 +1380,15 @@ void pass_body_clear(ivec2 p) {
 // 同じ距離なら体の後ろ(進んできた方向)を優先する
 // 液体・粉・体の中を重力と反対へたどり、最初の空き(たいていは水面)に置く。
 // 体が入った分だけ水面が上がる(押しのけた物を消さないため)。固い物にぶつかったら諦める
+// 押しのけた物の置き場所を さがす時に 通りぬけられない物:動かない固体(壁など)。
+// ただし いきものの体と 水草は 通りぬける(水草の下で 体が おしのけた水も 水草の上へ 出せるように。
+// 止まると 置き場所が なくなって、その物が 消えてしまう)
+bool stops_relocate(uint qm) {
+	if (qm == BOUNDARY) return true;
+	if (qm == 0u || qm == uint(pc.body_mat)) return false;
+	return beh(qm) == BEH_STATIC && style_of(qm) != ST_PLANT;
+}
+
 bool push_up_src(ivec2 p, uvec2 cell) {
 	ivec2 up = -gravity_vec();
 	for (int k = 1; k <= 280; k++) {
@@ -1385,7 +1404,7 @@ bool push_up_src(ivec2 p, uvec2 cell) {
 			}
 			continue;
 		}
-		if (beh(qm) == BEH_STATIC && qm != uint(pc.body_mat)) return false;
+		if (stops_relocate(qm)) return false;
 	}
 	return false;
 }
@@ -1471,10 +1490,11 @@ void pass_body_write(uint i, bool mark) {
 	if (m != BOUNDARY && style_of(m) == ST_PLANT) return;
 	if (!conductive(m)) nc = with_charge(nc, 0u);
 	int b = beh(m);
-	bool eats = (edible(m) && (id < TOY_SLOTS_FROM || id >= CLEANER_SLOTS_FROM))
-			|| (id >= CLEANER_SLOTS_FROM && m != BOUNDARY && style_of(m) == ST_SNOW);
+	bool eats = edible(m) && (id < TOY_SLOTS_FROM || id >= CLEANER_SLOTS_FROM);
+	// そうじ役は マリンスノーを 食べて 水にもどす(low_to。消すと 水が へっていく)。もどした水は 体の外へ おしのける
+	bool cleans = id >= CLEANER_SLOTS_FROM && m != BOUNDARY && style_of(m) == ST_SNOW;
 	bool movable = b == BEH_LIQUID || (!soft_pal(pal) && (b == BEH_POWDER || b == BEH_HEAVY)) || (edible(m) && !eats);
-	if (!movable && !eats) {
+	if (!movable && !eats && !cleans) {
 		// 触手は固いものや粉の中には描かない。体なら押し戻してもらう
 		if (!soft_pal(pal)) count_blocked(id, p);
 		return;
@@ -1486,6 +1506,11 @@ void pass_body_write(uint i, bool mark) {
 	if (eats) {
 		atomicAdd(probe.v[id * PROBE_FIELDS + 25u], 1u);
 		return;
+	}
+	if (cleans) {
+		atomicAdd(probe.v[id * PROBE_FIELDS + 25u], 1u);
+		if (mp(m, F_LO).y < 0.0) return;
+		cell = make_cell(uint(mp(m, F_LO).y), c_seed(cell), 0u, c_dir(cell), c_temp(cell));
 	}
 	// 運んだ物は「電気が流れた直後(しばらく流れない)」にする。
 	// 動く体が電気の波を切ると、波の切れ端が渦を巻いて止まらなくなる(興奮性媒質のスパイラル波)ので、
@@ -1737,30 +1762,61 @@ void pass_wind(ivec2 bid) {
 // 飛ぶ物質を格子に戻す。着地点から上へ空きを探す。
 // 液体・粉・体の中に着地したら(水中で生まれた粒など)、その中を上へたどって表面に置く。
 // 固い物にぶつかって置けないときだけ消える
+// 着地した 飛ぶ物質を 格子の q に置く(空気か、気体の所。置けたら true)
+bool put_matter(ivec2 q, uint m, uint seed, float t) {
+	uint i = idx(q);
+	uint x0 = dst.cells[i].x;
+	uint qm = x0 & 0xFFu;
+	if (!(qm == 0u || (beh(qm) == BEH_GAS && beh(m) != BEH_GAS))) return false;
+	uvec2 nc = make_cell(m, seed, rand_life(m, rnd(q, 600u)), seed & 1u, t);
+	// ほかの粒と同じ所に置いて片方が消えないよう、取り合いは atomic で
+	if (atomicCompSwap(dst.cells[i].x, x0, nc.x) != x0) return false;
+	dst.cells[i].y = nc.y;
+	return true;
+}
+
+// p から q まで まっすぐ、通りぬけられない物(壁など)に さえぎられていないか(dst を読む。壁の向こうへ 置かないため)
+bool clear_path_dst(ivec2 p, ivec2 q) {
+	ivec2 d = q - p;
+	int n = max(abs(d.x), abs(d.y));
+	for (int s = 1; s < n; s++) {
+		ivec2 r = p + ivec2(round(vec2(d) * float(s) / float(n)));
+		if (stops_relocate(c_mat(dst.cells[idx(r)]))) return false;
+	}
+	return true;
+}
+
 void deposit_matter(ivec2 p0, vec4 d3) {
 	uint m = uint(d3.x + 0.5);
 	ivec2 gv = gravity_vec();
 	uint seed = uint(d3.z + 0.5);
-	for (int k = 0; k < 280; k++) {
+	bool up_ok = true;
+	for (int k = 0; k < 280 && up_ok; k++) {
 		ivec2 q = p0 - gv * k;
 		if (!inb(q)) {
 			if (k < 6) continue;
-			return;
+			break;
 		}
-		uint i = idx(q);
-		uint x0 = dst.cells[i].x;
-		uint qm = x0 & 0xFFu;
-		if (qm == 0u || (beh(qm) == BEH_GAS && beh(m) != BEH_GAS)) {
-			uvec2 nc = make_cell(m, seed, rand_life(m, rnd(q, 600u)), seed & 1u, d3.y);
-			// ほかの粒と同じ所に置いて片方が消えないよう、取り合いは atomic で
-			if (atomicCompSwap(dst.cells[i].x, x0, nc.x) == x0) {
-				dst.cells[i].y = nc.y;
-				return;
+		if (put_matter(q, m, seed, d3.y)) return;
+		uint qm = c_mat(dst.cells[idx(q)]);
+		// 最初の 6 セルは今までどおり何でも越えて探す。その先は液体・粉・体・水草の中だけ
+		if (k >= 6 && stops_relocate(qm)) up_ok = false;
+	}
+	// 上に 置けなかった(水草や 屋根の下など):まわりの 近い空きを さがす。
+	// ここで あきらめると その物は 消えてしまう(くらげが 体で おしのけた水が 少しずつ へっていく原因だった)
+	if (!inb(p0)) return;
+	for (int r = 1; r <= 12; r++) {
+		for (int dy = -r; dy <= r; dy++) {
+			for (int dx = -r; dx <= r; dx++) {
+				if (max(abs(dx), abs(dy)) != r) continue;
+				ivec2 q = p0 + ivec2(dx, dy);
+				if (!inb(q)) continue;
+				uint qm = c_mat(dst.cells[idx(q)]);
+				if (!(qm == 0u || (beh(qm) == BEH_GAS && beh(m) != BEH_GAS))) continue;
+				if (!clear_path_dst(p0, q)) continue;
+				if (put_matter(q, m, seed, d3.y)) return;
 			}
-			continue;
 		}
-		// 最初の 6 セルは今までどおり何でも越えて探す。その先は液体・粉・体の中だけ
-		if (k >= 6 && beh(qm) == BEH_STATIC && qm != uint(pc.body_mat)) return;
 	}
 }
 
