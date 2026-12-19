@@ -26,8 +26,14 @@ const HUNGER := 0.004
 ## 1 セル食べると おなかが これだけ ふくれる(エサ・マリンスノー)
 const FOOD_PER_CELL := 0.04
 ## 貝が 1 回に 吸いこむ はんい(半径・セル)と 間かく(秒)
-const CLAM_REACH := 7.0
-const CLAM_EVERY := 1.6
+const CLAM_REACH := 24.0          ## 貝が 吸いこむ はんい(口の上の 円の 半径)
+const CLAM_EVERY := 0.8           ## 貝が 吸いこむ 間(秒)
+## 貝は 口を あけている間、上の 水を 下向きに 引きこむ(水流。まわりの 水が 回りこんで、ただよう よごれが 口へ 運ばれる)
+const CLAM_DRAW := 16.0           ## 引きこむ 流れの 速さ(セル/秒)
+const CLAM_DRAW_UP := 26.0        ## 口の 上 どれだけの 所を 引くか(セル)
+const CLAM_DRAW_R := 10.0
+const SHRIMP_REACH := 8.0         ## エビが 口で つまむ はんい(体の前の 円の 半径)
+const SHRIMP_EVERY := 0.35        ## エビが つまむ 間(秒)
 ## 水の外に いられる時間(秒)。こえると 弱って 動かなくなる(水にもどせば なおる)
 const DRY_LIMIT := 25.0
 const HALF := Vector2(4.5, 2.5)
@@ -71,8 +77,13 @@ var cell_scale: float = 4.0
 var cleaners: Array[Dictionary] = []
 ## このフレームまでに 食べた マリンスノーの セル数(ecosystem.gd が 受けとって 0 にもどす)
 var eaten_snow: int = 0
-## 水の よごれ具合 0..1(KurageFarm が 生態系から 毎フレーム入れる)。貝が こしとれる量の 見つもりに使う
+## 水の よごれ具合 0..1(KurageFarm が 生態系から 毎フレーム入れる)
 var dirt: float = 0.0
+## きょう(1 日)食べた よごれの セル数(生態系の パネルに 出す。KurageFarm が 日が かわると 0 にする)
+var eaten_today: int = 0
+## こしとった(STAMP_DISSOLVE を 出した)そうじ役の 待ち行列 [[そうじ役, 時刻], ...]。GPU から 数が 届いたら 分ける
+var _suck_queue: Array = []
+var _clock: float = 0.0
 var _grabbed: Dictionary = {}
 var _grab_target: Vector2 = Vector2.ZERO
 var _rng := RandomNumberGenerator.new()
@@ -95,6 +106,28 @@ func setup(s: FallingSandSim, cw: CreatureWorld, scale: float) -> void:
 	z_index = 6
 	_rng.randomize()
 	_snow_id = MaterialDB.id_of("marine_snow")
+	sim.dissolved_counted.connect(_on_dissolved)
+
+
+## GPU から 届いた「こしとった セルの数」を、さっき 吸いこんだ そうじ役で 分ける
+func _on_dissolved(n: int) -> void:
+	_suck_queue = _suck_queue.filter(func(e: Array) -> bool: return _clock - float(e[1]) < 1.0 and cleaners.has(e[0]))
+	if _suck_queue.is_empty():
+		eaten_snow += n
+		eaten_today += n
+		return
+	var share := n / _suck_queue.size()
+	var rest := n - share * _suck_queue.size()
+	for i in _suck_queue.size():
+		_fed(_suck_queue[i][0], share + (1 if i < rest else 0))
+	_suck_queue.clear()
+
+
+## 口の まわりの マリンスノーを こしとって 水にもどす(数は あとで GPU から 届く)
+func _suck(c: Dictionary, at: Vector2, r: float) -> void:
+	sim.stamp(FallingSandSim.BRUSH_ERASE, FallingSandSim.SHAPE_ROUND, at, at, r, _snow_id,
+			FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_ONLY_MAT | FallingSandSim.STAMP_DISSOLVE)
+	_suck_queue.append([c, _clock])
 
 
 func clear() -> void:
@@ -103,6 +136,7 @@ func clear() -> void:
 	cleaners.clear()
 	_grabbed = {}
 	eaten_snow = 0
+	_suck_queue.clear()
 
 
 func count() -> int:
@@ -275,6 +309,7 @@ func _disturbed(p: Vector2, sharks: Array) -> bool:
 ## sharks = サメの一覧(貝が こわがる)
 func update(delta: float, sharks: Array) -> void:
 	var dt := 0.0 if sim == null or sim.paused else minf(delta, 1.0 / 30.0) * sim.speed
+	_clock += delta
 	if dt > 0.0:
 		for i in range(cleaners.size() - 1, -1, -1):
 			if i < cleaners.size():
@@ -384,6 +419,11 @@ func _update(c: Dictionary, dt: float, slot: int, sharks: Array) -> void:
 func _shrimp_walk(c: Dictionary, pos: Vector2, dt: float, active: bool) -> float:
 	if not active or c["stun_t"] > 0.0:
 		return 0.0
+	# 歩きながら 体の前の 底を 口で つまんで、つもった よごれを 食べる(おなかが いっぱいでも そうじは つづける)
+	c["suck_t"] -= dt
+	if c["suck_t"] <= 0.0:
+		c["suck_t"] = SHRIMP_EVERY
+		_suck(c, pos + Vector2(c["dir"] * (HALF.x + 1.0), 1.0), SHRIMP_REACH)
 	c["look_t"] -= dt
 	if c["look_t"] <= 0.0:
 		c["look_t"] = 1.0
@@ -412,7 +452,8 @@ func _shrimp_walk(c: Dictionary, pos: Vector2, dt: float, active: bool) -> float
 	if c["wander_t"] <= 0.0:
 		c["wander_t"] = _rng.randf_range(1.0, 3.5)
 		var r := _rng.randf()
-		c["dir"] = 0 if r < 0.25 else (1 if r < 0.62 else -1)
+		# ほとんど 歩きつづけて 底を 見まわる(つもった よごれを 口で つまむ)
+		c["dir"] = 0 if r < 0.08 else (1 if r < 0.54 else -1)
 	return c["dir"] * WALK_SPEED * (0.6 if c["food"] < 0.15 else 1.0)
 
 
@@ -427,26 +468,24 @@ func _clam_feed(c: Dictionary, pos: Vector2, dt: float, active: bool, sharks: Ar
 		c["open"] = true
 	if not c["open"]:
 		return
+	# 上の 水を 口へ 引きこむ(水流の場。ただよう よごれが 運ばれてくる)
+	var cf: CurrentField = creatures.current_field
+	if cf != null:
+		cf.drive_toward(pos - Vector2(0, HALF.y + CLAM_DRAW_UP), Vector2(0, CLAM_DRAW), CLAM_DRAW_R, minf(dt * 3.0, 1.0))
 	c["suck_t"] -= dt
 	if c["suck_t"] > 0.0:
 		return
 	c["suck_t"] = CLAM_EVERY
 	# 口の上の まるい はんいの マリンスノーだけを こしとって 水にもどす(STAMP_DISSOLVE。消すと 水が へる)。
-	# こしとった数は GPU からは 返らないので、生態系の よごれの 多さから 見つもる
-	var mouth := pos - Vector2(0, HALF.y + CLAM_REACH * 0.5)
-	sim.stamp(FallingSandSim.BRUSH_ERASE, FallingSandSim.SHAPE_ROUND, mouth, mouth, CLAM_REACH, _snow_id,
-			FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_ONLY_MAT | FallingSandSim.STAMP_DISSOLVE)
-	var n := 0
-	if c["food"] < 0.97:
-		n = int(_rng.randf() < clampf(dirt * 2.0, 0.0, 1.0)) + int(_rng.randf() < clampf(dirt * 2.0 - 0.5, 0.0, 1.0))
-	if n > 0:
-		_fed(c, n)
+	# おなかが いっぱいでも こしとりは つづける(よけいな ぶんは 水へ)。食べた数は GPU から 届く(_on_dissolved)
+	_suck(c, pos - Vector2(0, HALF.y + CLAM_REACH * 0.5), CLAM_REACH)
 
 
 func _fed(c: Dictionary, n: int) -> void:
 	c["food"] = minf(float(c["food"]) + n * FOOD_PER_CELL, 1.0)
 	c["eaten_n"] = int(c["eaten_n"]) + n
 	eaten_snow += n
+	eaten_today += n
 	if c["say_t"] <= 0.0 and _rng.randf() < 0.25:
 		_say(c, (["もぐもぐ", "ぴかぴかに するよ", "おいしい"] if c["kind"] == "shrimp" else ["ぱくぱく", "こしこし"])[_rng.randi_range(0, 1)])
 	ate.emit(c)

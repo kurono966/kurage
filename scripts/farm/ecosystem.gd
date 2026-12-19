@@ -42,8 +42,11 @@ const PHYTO_LOW := 25           # 植物プランクトンが これより少な
 const ZOO_LOW := 12             # 動物プランクトンが これより少ないと(植物プランクトンが いれば)流れつく
 const HISTORY_N := 90           # 2 秒ごと × 90 = 3 分ぶんの きろく
 # --- 水の きれいさ(マリンスノー = よごれ。そうじ役の エビ・貝が 食べる)---
-const CLEAN_RATIO := 0.0015     # 水のセル数に対する マリンスノーが これ以下なら きれい(1)
-const DIRTY_RATIO := 0.012      # これ以上なら よごれている(0)
+# マリンスノーは 死んだ プランクトンから どんどん でき、微生物が 1 分に 数百も 分解する(1 つぶ 40 秒ほどで きえる)。
+# ふだんの 水そうは 水の 1.1〜1.5% くらいで「ふつう」(きもちに 効かない)。そうじ役 4 匹で 2〜3 割 へって
+# 0.95% より 少なくなると「きれい」(0.75 以上)に なり、くらげの きもちが 上がる
+const CLEAN_RATIO := 0.006      # 水のセル数に対する マリンスノーが これ以下なら きれい(1)
+const DIRTY_RATIO := 0.020      # これ以上なら よごれている(0)
 const SNOW_TO_NUTRIENT := 0.5   # そうじ役が 食べた マリンスノー 1 セルが 栄養塩に もどる量(ふんとして 出す)
 
 var nutrient: float = N_START
@@ -245,6 +248,17 @@ func trend(key: String) -> float:
 
 
 ## 水の きれいさ 0(よごれている)〜 1(きれい)。マリンスノーの 多さ(水のセル数に対する割合)で 決まる
+## そうじ役の 数と きょう 食べた よごれ(KurageFarm が 毎フレーム 入れる。パネルに 出す)
+var cleaner_count: int = 0
+var cleaned_today: int = 0
+
+
+## 水の きれいさの 名前(0.75 以上 きれい / 0.4 未満 よごれている。creature.gd の きもちと 同じ)
+func cleanliness_name() -> String:
+	var c := cleanliness()
+	return "きれい" if c >= 0.75 else ("よごれている" if c < 0.4 else "ふつう")
+
+
 func cleanliness() -> float:
 	var r := float(snow) / float(maxi(water, 1))
 	return clampf(1.0 - (r - CLEAN_RATIO) / (DIRTY_RATIO - CLEAN_RATIO), 0.0, 1.0)

@@ -668,6 +668,8 @@ func _process(delta: float) -> void:
 		_update_toys(dt, cell)
 		# そうじ役:食べた よごれは 栄養塩に もどる。貝が こしとれる量は 水の よごれ具合で 決まる
 		cleaners.dirt = 1.0 - eco.cleanliness()
+		eco.cleaner_count = cleaners.count()
+		eco.cleaned_today = cleaners.eaten_today
 		eco.on_cleaned(cleaners.eaten_snow)
 		cleaners.eaten_snow = 0
 		_update_rescue(dt)
@@ -711,6 +713,7 @@ func _update_day(dt: float) -> void:
 		day_t = 0.0
 		population.sample_day(creatures.creatures, day)
 		day += 1
+		cleaners.eaten_today = 0
 		event_id = ""
 		event_left = 0.0
 		hud.banner("%d日目" % day, "くらげ %d匹" % pop, Color(1.05, 0.62, 0.92), 2.0)

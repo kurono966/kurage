@@ -39,7 +39,7 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer Creatures { vec4 
 layout(set = 0, binding = 14, std430) restrict buffer Probe { uint v[]; } probe;
 // ブラシで実際に置いた / 消したセルの数(インクの計算用。毎フレーム 0 に戻す)
 // dry:試し置き(flags bit4)で置けるはずだったセルの数。tested:試し置きが動いたら 1
-layout(set = 0, binding = 15, std430) restrict buffer BrushLog { uint placed; uint erased; uint dry; uint tested; uint decomp; uint grow; uint pad0; uint pad1; } blog;
+layout(set = 0, binding = 15, std430) restrict buffer BrushLog { uint placed; uint erased; uint dry; uint tested; uint decomp; uint grow; uint dissolved; uint pad1; } blog;
 // 固体の支え:壊れない壁から何セルたどった所か(SUP_NONE = 壁につながったことがない)
 layout(set = 0, binding = 16, std430) restrict buffer Support { uint s[]; } sup;
 // 水流の場(CUR_CELL セル四方ごとの流れの速さ。セル/秒。CurrentField)
@@ -395,6 +395,7 @@ void pass_brush(ivec2 p) {
 		if ((pc.brush_flags & 8) != 0 && cm != uint(pc.brush_mat)) return;
 		// flags bit7: 消さずに「溶かす」:low_to の物質(マリンスノー → 水)にする。貝が こしとった よごれは 水にもどる(水が へらない)
 		if ((pc.brush_flags & 128) != 0 && cm != 0u && mp(cm, F_LO).y >= 0.0) {
+			atomicAdd(blog.dissolved, 1u);
 			src.cells[i] = make_cell(uint(mp(cm, F_LO).y), c_seed(cell), 0u, c_dir(cell), c_temp(cell));
 			return;
 		}

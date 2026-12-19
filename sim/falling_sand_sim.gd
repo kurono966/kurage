@@ -14,6 +14,8 @@ signal occupancy_updated(occ: PackedInt32Array)
 signal probe_updated(data: PackedInt32Array)
 ## ブラシ(マウス・stamp)で実際に置いた / 消したセルの数。毎フレーム届く(インクの計算用)
 signal brush_counted(placed: int, erased: int)
+## STAMP_DISSOLVE で 溶かした セルの数(そのフレームの 合計。そうじ役が 実際に こしとった よごれ)
+signal dissolved_counted(n: int)
 ## 生態系:このフレームに 分解された マリンスノー と 増えた 植物プランクトン のセル数(どちらかが 1 以上の時だけ)
 signal eco_counted(decomposed: int, grown: int)
 ## STAMP_TEST で試し置きした stamp が、置けるはずだったセルの数(そのフレームの試し置きの合計)
@@ -795,6 +797,8 @@ func _on_blog_read(data: PackedByteArray) -> void:
 		brush_counted.emit.call_deferred(placed, erased)
 	if data.decode_u32(12) != 0:
 		stamp_tested.emit.call_deferred(data.decode_u32(8))
+	if data.size() >= 28 and data.decode_u32(24) > 0:
+		dissolved_counted.emit.call_deferred(data.decode_u32(24))
 	if data.size() >= 24:
 		var dec := data.decode_u32(16)
 		var gro := data.decode_u32(20)

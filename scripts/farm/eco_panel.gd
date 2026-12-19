@@ -235,15 +235,19 @@ func _draw_detail() -> void:
 		_text(c, r.position + Vector2(0, r.size.y + 18), it[1], 13, it[2])
 		_text(c, r.position + Vector2(0, r.size.y + 36), _value_text(it[0]) + _arrow_txt(it[0]), 15, TEXT)
 	# ---- ようす ----
-	var sy := 512.0
+	var sy := 504.0
+	var cl: float = eco.cleanliness()
+	var clean_line := "水の きれいさ %d%%(%s)" % [roundi(cl * 100.0), eco.cleanliness_name()]
+	clean_line += "  そうじ役 %d匹が きょう よごれを %d 食べた" % [eco.cleaner_count, eco.cleaned_today] if eco.cleaner_count > 0 else "  そうじ役(エビ・貝)は いない"
+	_text(c, Vector2(18, sy), clean_line, 15, GOOD if cl >= 0.75 else (WARN if cl < 0.4 else TEXT))
 	var food_line := "えさ:動物プランクトンが 1 分に %+d、くらげ・カニが %d 食べた" % [roundi(eco.trend("zoo") * 2.0), roundi(eco.eaten_rate * 60.0)]
-	_text(c, Vector2(18, sy), food_line, 15, TEXT)
+	_text(c, Vector2(18, sy + 22), food_line, 15, TEXT)
 	var w: PackedStringArray = eco.warnings()
 	if w.is_empty():
-		_text(c, Vector2(18, sy + 26), "● めぐりは 順調", 16, GOOD)
+		_text(c, Vector2(18, sy + 48), "● めぐりは 順調", 16, GOOD)
 	else:
-		for k in mini(w.size(), 3):
-			_text(c, Vector2(18, sy + 26 + k * 22), "⚠ " + w[k], 16, WARN)
+		for k in mini(w.size(), 2):
+			_text(c, Vector2(18, sy + 48 + k * 22), "⚠ " + w[k], 16, WARN)
 
 
 func mid_out(center: Vector2, p: Vector2) -> Vector2:
