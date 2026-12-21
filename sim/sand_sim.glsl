@@ -49,9 +49,10 @@ layout(set = 0, binding = 17, std430) restrict readonly buffer Current { vec2 v[
 // night:夜の暗さ(0 = 昼 / 1 = 夜)、dusk:朝焼け・夕焼けの強さ(0..1)。どちらも 0 なら いつもの絵(タイトル・ラボ)
 // hl:点滅させる物質の番号(0 = なし。生態系の帯などで えらんだ物を 画面で さがしやすくする)
 // deep:水そうの 深さの光の 強さ(0 = なし。牧場だけ 1)。surf・bottom:水面と 底の 行、tl・tr:水そうの 左右の 列
+// murk:水の にごり(よごれ 0..1。灰みどりに くもる)、bloom:植物プランクトンの ふえすぎ(0..1。みどりに なる)
 layout(set = 0, binding = 18, std430) restrict buffer Sun {
 	float power; float night; float dusk; float hl;
-	float deep; float surf; float bottom; float tl; float tr; float pad0; float pad1; float pad2;
+	float deep; float surf; float bottom; float tl; float tr; float murk; float bloom; float pad2;
 	uint col[];
 } sunb;
 
@@ -2400,6 +2401,12 @@ void pass_render(ivec2 p) {
 			float dk2 = dd * k * (style == ST_SPRITE ? 0.5 : 1.0);
 			a2 *= mix(vec3(1.0), mix(vec3(0.6, 0.75, 0.95), vec3(0.22, 0.30, 0.5), night), dk2);
 			float day = (1.0 - night) * k;
+			// 水の にごり:よごれると 灰みどりに くもり(深いほど こく、つぶつぶ)、植物プランクトンが ふえすぎると みどりに
+			if (style == ST_LIQUID && (sunb.murk > 0.0 || sunb.bloom > 0.0)) {
+				float speck = 0.75 + 0.5 * hash_static(p, 911u);
+				col = mix(col, vec3(0.40, 0.42, 0.30), clamp(sunb.murk * 0.75 * (0.45 + 0.55 * dd) * speck, 0.0, 0.65));
+				col = mix(col, vec3(0.22, 0.52, 0.32), clamp(sunb.bloom * 0.35 * speck, 0.0, 0.4));
+			}
 			if (day > 0.01) {
 				if (style == ST_LIQUID) {
 					col *= 1.0 - 0.25 * dd * k;

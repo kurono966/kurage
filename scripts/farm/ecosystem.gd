@@ -69,6 +69,8 @@ var water_temp: float = 20.0
 var daylight: float = 1.0
 # きろく(グラフ用):{ "snow": [...], "nutrient": [...], "phyto": [...], "zoo": [...], "oxygen": [...] }
 var history: Dictionary = {}
+## 酸素の 出入りの うちわけ(しんだん用。air:水面から とける / photo:植物が つくる / decomp:分解で つかう / jelly:くらげが つかう)
+var budget: Dictionary = {}
 
 var _tick_t: float = 0.0
 var _hist_t: float = 0.0
@@ -194,6 +196,10 @@ func _tick(dt: float, sim: FallingSandSim, creatures: Array, air_stones: float) 
 			+ O2_PHOTO * sun * (phyto + plants * 0.3) / w
 	var demand := (O2_PER_DECOMP * decomp_rate + O2_PER_JELLY * creatures.size()) / w
 	oxygen = clampf(oxygen + (supply - demand) * dt, 0.0, 1.0)
+	# しんだん用:酸素の 出入りの うちわけ(1 秒あたり)
+	budget = { "air": O2_AERATION * smoke_factor() * (1.0 + 0.5 * air_stones) * (1.0 - oxygen),
+		"photo": O2_PHOTO * sun * (phyto + plants * 0.3) / w,
+		"decomp": O2_PER_DECOMP * decomp_rate / w, "jelly": O2_PER_JELLY * creatures.size() / w }
 	# GPU の確率
 	var dec := DECOMP_BASE * (0.15 + microbes) * temp_factor() * oxygen / (oxygen + 0.15) * 1.15
 	sim.set_material_value(_ids["marine_snow"], MaterialDB.F_LO, 2, dec)

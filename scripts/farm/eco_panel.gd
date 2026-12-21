@@ -20,6 +20,10 @@ const ITEMS := [
 const STRIP_W := 600.0
 ## 名前をクリックすると 画面で さがす(点滅)。くらげ / マリンスノー / 植物・動物プランクトン は 見える。栄養塩・酸素は 水に とけていて 見えない
 signal highlight_requested(key: String)
+## 帯の 先頭(しんだん)を クリックした
+signal diagnosis_requested
+## 水そうの しんだん(diagnosis.gd)。帯の 先頭に いちばん 気になる ことを 出す
+var diag
 var active_key: String = ""
 var _meta_frame: int = -1
 var _node_rects: Array = []      # [[key, Rect2]](くわしい表示の めぐりの図の 箱)
@@ -44,7 +48,7 @@ func _ready() -> void:
 	strip.position = Vector2(1920 - 24 - STRIP_W, 112)
 	strip.mouse_filter = Control.MOUSE_FILTER_STOP
 	strip.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
-	strip.tooltip_text = "名前を クリックで 画面の中の その物を 点滅させる / それ以外を クリック(O キー)で 生態系のようす"
+	strip.tooltip_text = "先頭(⚠ / ● 順調)を クリック(I キー)で 水そうの しんだん / 名前を クリックで 画面の中の その物を 点滅させる / それ以外を クリック(O キー)で 生態系のようす"
 	strip.gui_input.connect(func(e: InputEvent) -> void:
 		if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
 			if Engine.get_process_frames() == _meta_frame:
@@ -60,7 +64,10 @@ func _ready() -> void:
 	_strip_label.meta_underlined = false
 	_strip_label.meta_clicked.connect(func(meta: Variant) -> void:
 		_meta_frame = Engine.get_process_frames()
-		highlight_requested.emit(str(meta)))
+		if str(meta) == "diag":
+			diagnosis_requested.emit()
+		else:
+			highlight_requested.emit(str(meta)))
 	_strip_label.add_theme_font_size_override("normal_font_size", 16)
 	strip.add_child(_strip_label)
 	detail = Control.new()
@@ -79,10 +86,16 @@ func _ready() -> void:
 	add_child(detail)
 
 
+## くわしい表示を 開いた時に よぶ(同じ 場所に 出る しんだんの 画面を とじる)
+var on_open: Callable
+
+
 func toggle() -> void:
 	_detail_open = not _detail_open
 	detail.visible = _detail_open
 	_refresh_t = 0.0
+	if _detail_open and on_open.is_valid():
+		on_open.call()
 
 
 func is_point_over(p: Vector2) -> bool:
@@ -106,11 +119,22 @@ func _process(delta: float) -> void:
 		if key == active_key:
 			item = "[bgcolor=#ffd84a40]%s[/bgcolor]" % item
 		parts.append("[url=%s]%s[/url]" % [key, item])
-	var w: PackedStringArray = eco.warnings()
-	var head := "[color=#%s]⚠[/color] " % WARN.to_html(false) if w.size() > 0 else ""
-	_strip_label.text = head + "   ".join(parts)
+	_strip_label.text = _diag_head() + "   ".join(parts)
 	if detail.visible:
 		detail.queue_redraw()
+
+
+## 帯の 先頭:しんだんの いちばん 気になる こと(クリックで しんだんの 画面)
+func _diag_head() -> String:
+	if diag == null:
+		var w: PackedStringArray = eco.warnings()
+		return "[color=#%s]⚠[/color] " % WARN.to_html(false) if w.size() > 0 else ""
+	var top: Dictionary = diag.top()
+	if top.is_empty():
+		return "[url=diag][color=#%s]● 順調[/color][/url]    " % GOOD.to_html(false)
+	var col := BAD if int(top["level"]) >= 2 else WARN
+	var more := "  ほか%d" % (diag.issues.size() - 1) if diag.issues.size() > 1 else ""
+	return "[url=diag][color=#%s]⚠ %s[/color][color=#%s]%s[/color][/url]    " % [col.to_html(false), top["title"], DIM.to_html(false), more]
 
 
 func _value(key: String) -> float:

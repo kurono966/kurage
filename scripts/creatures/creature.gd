@@ -921,7 +921,7 @@ func _idle_calm() -> bool:
 	return state == State.SWIM and submerged > 0.8 and not grabbed and _foe_t <= 0.0 and not _was_hot \
 			and _danger_t <= 0.0 and burning_t <= 0.0 and drunk < 0.25 and hangover_t <= 0.0 \
 			and hp > 50.0 and food > 0.45 and hydration > 0.5 and whip_t <= 0.0 and rival == null and play_toy == 0 \
-			and not (trust <= TRUST_FEAR and _hand_d < 40.0) \
+			and not (trust <= TRUST_FEAR and _hand_d < 40.0) and env_oxygen >= 0.3 \
 			and not (trust >= TRUST_LIKE and _hand_d < HAND_SEE and _hand_d > HAND_NEAR * 0.6)
 
 
@@ -1734,6 +1734,10 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 				if tf.length() > 4.0:
 					dir = tf.normalized() * 2.0 + dir * 0.2
 					_action_t *= 0.5
+			# 酸素が たりない:ごはんより いき。水面の 近く(空気から 酸素が とけこむ 所)へ あがる(サメから にげる時は べつ)
+			if env_oxygen < 0.3 and submerged > 0.5 and _liquid_above > 3 and _foe_t <= 0.0:
+				dir = dir.normalized() * 0.35 + up * 1.5
+				_action_t = minf(_action_t, 0.7)
 			dir = _drunk_dir(dir.normalized())
 			var pw := swim_power * _seek_pw * (1.0 if hydration > 0.3 else 0.6)
 			_seek_pw = 1.0 * (0.6 if hangover_t > 0.0 else 1.0) * (0.8 if is_old() else 1.0)
@@ -1887,6 +1891,9 @@ func _update_glow(dt: float) -> void:
 		_flicker_t = _rng.randf_range(0.08, 0.3)
 		_flicker = _rng.randf_range(0.6, 1.15) if personality == Trait.TIMID else 1.0
 	glow_level = (0.35 + 0.75 * mood / 100.0) * (0.45 + 0.75 * wave) * _flicker
+	# 酸素が たりないと 光が よわる(見ただけで 苦しいと わかる)
+	if submerged > 0.5 and env_oxygen < 0.3:
+		glow_level *= 0.4 + 2.0 * env_oxygen
 	if state == State.FAINT:
 		glow_level = 0.15
 	elif state == State.FROZEN:

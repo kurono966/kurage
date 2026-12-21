@@ -15,6 +15,10 @@ signal save_requested(slot: String)
 signal load_requested(slot: String)
 ## 新しい水そうで始める(シード値。-1 ならランダム)
 signal new_tank_requested(seed: int)
+## ポーズ画面で 天気の きびしさを えらんだ(0 のんびり / 1 ふつう / 2 きびしい)
+signal weather_level_chosen(k: int)
+## いまの 天気の きびしさ(牧場が 入れる)
+var weather_level: Callable
 
 const TankGen := preload("res://scripts/farm/tank_gen.gd")
 const CreaturePanel := preload("res://scripts/farm/creature_panel.gd")
@@ -26,6 +30,8 @@ const PowerPanel := preload("res://scripts/farm/power_panel.gd")
 const ResearchPanel := preload("res://scripts/farm/research_panel.gd")
 const MemorialPanel := preload("res://scripts/farm/memorial_panel.gd")
 const JournalPanel := preload("res://scripts/farm/journal_panel.gd")
+const DiagnosisPanel := preload("res://scripts/farm/diagnosis_panel.gd")
+const WeatherScript := preload("res://scripts/farm/weather.gd")
 const PANEL_BG := Color(0.04, 0.05, 0.08, 0.82)
 const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
@@ -84,6 +90,8 @@ var research_panel: Control
 var memorial_panel: Control
 ## 観察ノート(journal_panel.gd)
 var journal_panel: Control
+## 水そうの しんだん(diagnosis_panel.gd。I キー・右上の 帯の 先頭)
+var diagnosis_panel: Control
 ## 研究で まだ 使えない 物質・道具:名前 → 解放する 研究の名前(使えるなら "")。KurageFarm が 入れる
 var item_lock: Callable = func(_n: String) -> String: return ""
 var tool_lock: Callable = func(_id: int) -> String: return ""
@@ -153,6 +161,8 @@ func build(materials: Array, categories: Array) -> void:
 	row.add_child(_happy_label)
 	_event_label = _label("", 18, TEXT_DIM)
 	_event_label.clip_text = true
+	# マウスを のせると 天気よほうの くわしい 説明
+	_event_label.mouse_filter = Control.MOUSE_FILTER_STOP
 	left.add_child(_event_label)
 	_event_bar = _bar(Color(0.55, 0.85, 1.0), Vector2(340, 8))
 	left.add_child(_event_bar)
@@ -282,7 +292,7 @@ func build(materials: Array, categories: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  V:うごかす(もう一度で 円/四角/なげなわ)  1〜7:物質  R:しらべる  K:研究  J:観察ノート  H:鑑賞モード  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  N:光の音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  V:うごかす(もう一度で 円/四角/なげなわ)  1〜7:物質  R:しらべる  K:研究  J:観察ノート  I:しんだん  H:鑑賞モード  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  N:光の音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	# 長いので 折り返す(右下の シード・風の表示に かからない幅)。下の はしに そろえる
 	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_hint.custom_minimum_size = Vector2(1920 - 48 - 420, 0)
@@ -327,6 +337,9 @@ func build(materials: Array, categories: Array) -> void:
 	add_child(memorial_panel)
 	journal_panel = JournalPanel.new()
 	add_child(journal_panel)
+	diagnosis_panel = DiagnosisPanel.new()
+	add_child(diagnosis_panel)
+	eco_panel.on_open = diagnosis_panel.close
 	jelly_list.memorial_requested.connect(memorial_panel.toggle_list)
 	breed_strip = PanelContainer.new()
 	breed_strip.add_theme_stylebox_override("panel", _box(Color(0.04, 0.05, 0.08, 0.75), 6, 6))
@@ -389,6 +402,7 @@ func set_status(s: Dictionary) -> void:
 		_pop_short = short
 		_fit_pop_label.call_deferred()
 	_event_label.text = s["event_text"]
+	_event_label.tooltip_text = s.get("event_tip", "")
 	_event_label.add_theme_color_override("font_color", WARN if s["event_warn"] else TEXT_DIM)
 	_event_bar.value = s["event_progress"] * 100.0
 	_ink_bar.value = s["ink"] / s["ink_max"] * 100.0
@@ -631,6 +645,8 @@ func is_point_over_ui(p: Vector2) -> bool:
 		return true
 	if journal_panel != null and journal_panel.is_point_over(p):
 		return true
+	if diagnosis_panel != null and diagnosis_panel.is_point_over(p):
+		return true
 	for d in _cat_drops:
 		if d.visible and d.get_global_rect().has_point(p):
 			return true
@@ -667,6 +683,7 @@ func show_pause() -> void:
 	_dialog_button(lv, "ロード", func() -> void: show_slots(false))
 	_dialog_button(vb, "おなじ水そうで はじめから", func() -> void: retry_requested.emit())
 	_add_seed_controls(vb)
+	_add_weather_controls(vb)
 	_dialog_button(vb, "タイトルへ", func() -> void: title_requested.emit())
 	vb.add_child(Sfx.volume_slider(sfx, 20, 300))
 	vb.add_child(preload("res://scripts/farm/glow_music.gd").volume_slider(20, 300))
@@ -762,6 +779,30 @@ func _open_dialog(title: String) -> VBoxContainer:
 		if _dialog != null:
 			_dialog.position = (Vector2(1920, 1080) - _dialog.size) / 2.0)
 	return vb
+
+
+## 天気の きびしさ(のんびり / ふつう / きびしい)。えらぶと これからの 天気が たて直される
+func _add_weather_controls(vb: VBoxContainer) -> void:
+	var cur: int = weather_level.call() if weather_level.is_valid() else 1
+	vb.add_child(_label("天気の きびしさ:%s" % WeatherScript.LEVEL_HINTS[cur], 16, TEXT_DIM))
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	vb.add_child(row)
+	for k in 3:
+		var b := Button.new()
+		b.text = WeatherScript.LEVEL_NAMES[k]
+		b.focus_mode = Control.FOCUS_NONE
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		b.custom_minimum_size = Vector2(0, 44)
+		b.add_theme_font_size_override("font_size", 19)
+		UiStyle.style_button(b, UiStyle.ACCENT if k == cur else Color(0.45, 0.5, 0.6), 10, 8)
+		if k == cur:
+			b.add_theme_color_override("font_color", Color(1.0, 0.9, 0.5))
+		var lv := k
+		b.pressed.connect(func() -> void:
+			weather_level_chosen.emit(lv)
+			show_pause())
+		row.add_child(b)
 
 
 func _dialog_button(vb: VBoxContainer, text: String, cb: Callable) -> void:

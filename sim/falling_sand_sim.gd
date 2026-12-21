@@ -190,6 +190,9 @@ var deep_surf: float = 0.0
 var deep_bottom: float = 0.0
 var deep_left: float = 0.0
 var deep_right: float = 0.0
+## 水の にごり(描画だけ。牧場が 入れる):murk よごれ 0..1、bloom 植物プランクトンの ふえすぎ 0..1
+var murk: float = 0.0
+var bloom: float = 0.0
 var _deep_sent := PackedFloat32Array()
 ## 画面で 点滅させる 物質の番号(0 = なし)
 var highlight_mat: int = 0
@@ -538,7 +541,7 @@ func _rt_frame(params: Dictionary) -> void:
 		_rd.buffer_clear(_cur_buf, 0, _current_size() * 8)
 	var sun: float = params["sun"]
 	var sky := Vector2(night, dusk)
-	var dp := PackedFloat32Array([deep, deep_surf, deep_bottom, deep_left, deep_right, 0.0, 0.0, 0.0])
+	var dp := PackedFloat32Array([deep, deep_surf, deep_bottom, deep_left, deep_right, snappedf(murk, 0.01), snappedf(bloom, 0.01), 0.0])
 	if sun != _sun_sent or absf(sky.x - _sky_sent.x) > 0.002 or absf(sky.y - _sky_sent.y) > 0.002 or highlight_mat != _hl_sent \
 			or dp != _deep_sent:
 		_sun_sent = sun

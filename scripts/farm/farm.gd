@@ -27,6 +27,8 @@ const ResearchScript := preload("res://scripts/farm/research.gd")
 const ViewerScript := preload("res://scripts/farm/viewer.gd")
 const GlowMusicScript := preload("res://scripts/farm/glow_music.gd")
 const JournalScript := preload("res://scripts/farm/journal.gd")
+const WeatherScript := preload("res://scripts/farm/weather.gd")
+const DiagnosisScript := preload("res://scripts/farm/diagnosis.gd")
 const MemorialScript := preload("res://scripts/farm/memorial.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
@@ -248,6 +250,15 @@ var memorial = MemorialScript.new()
 var research = ResearchScript.new()
 ## 観察ノート(journal.gd):水そうで あった ことを 日ごとに 書きとめる
 var journal = JournalScript.new()
+## 天気の めぐり(おだやかな 時期 / あれる 時期・2日先までの 予報)
+var weather = WeatherScript.new()
+## 水そうの しんだん(右上の 帯の 先頭・I キーの 画面・あぶない時の 知らせ)
+var diagnosis = DiagnosisScript.new()
+var _diag_t: float = 0.0
+var _diag_alerted: Dictionary = {}     ## しんだんの id → 知らせた 時(ゲームの 秒)
+var _game_time: float = 0.0
+## 水もれ・地震で あいた 穴 [[セル, 大きさ]](ふさがれたか しんだんで しらべる)
+var holes: Array = []
 ## 発見「光の 合唱」・「夜の 水そう」を 見はる 時間
 var _find_t: float = 0.0
 var _night_watch_t: float = 0.0
@@ -524,6 +535,13 @@ func _ready() -> void:
 	hud.journal_panel.research = research
 	journal.added.connect(hud.journal_panel.on_added)
 	hud.eco_panel.eco = eco
+	hud.eco_panel.diag = diagnosis
+	hud.eco_panel.diagnosis_requested.connect(_toggle_diagnosis)
+	hud.diagnosis_panel.diag = diagnosis
+	hud.diagnosis_panel.research = research
+	hud.diagnosis_panel.look_requested.connect(_look_at)
+	hud.weather_level_chosen.connect(set_weather_level)
+	hud.weather_level = func() -> int: return weather.level
 	hud.eco_panel.highlight_requested.connect(_on_highlight)
 	hud.evo_panel.population = population
 	hud.evo_panel.creatures = creatures
@@ -592,6 +610,10 @@ func _new_game(seed: int = -1) -> void:
 	research.reset()
 	memorial.reset()
 	journal.reset()
+	weather.reset(weather_default())
+	diagnosis.reset()
+	_diag_alerted.clear()
+	holes.clear()
 	_find_t = 0.0
 	_night_watch_t = 0.0
 	research.dev = hud.dev_panel.visible
@@ -772,6 +794,7 @@ func _process(delta: float) -> void:
 		_update_food(dt)
 		eco.update(dt, sim, creatures.creatures, _air_stones.size() + _pump_boost * 2.0, rng,
 				Rect2(tank_l, water_top, tank_r - tank_l, floor_y - water_top))
+		_update_diagnosis(dt)
 		_update_wind(dt)
 		_update_current(dt, cell)
 		_update_bombs(dt)
@@ -807,8 +830,10 @@ func _update_day(dt: float) -> void:
 		return
 
 	# 予報 → 出来事 → 終わり
-	if day >= 2 and event_id == "" and day_t >= EVENT_START - WARN_TIME and day_t < EVENT_START:
-		event_id = _pick_event()
+	weather.plan(day, EVENTS, rng)
+	if day >= 2 and event_id == "" and day_t >= EVENT_START - WARN_TIME and day_t < EVENT_START and weather.event_on(day) != "":
+		event_id = weather.event_on(day)
+		_last_event = event_id
 		var e: Array = EVENTS[event_id]
 		hud.banner("予報:もうすぐ %s" % e[0], e[1], e[2], 3.0)
 		sfx.play("warn")
@@ -827,19 +852,15 @@ func _update_day(dt: float) -> void:
 		cleaners.eaten_today = 0
 		event_id = ""
 		event_left = 0.0
-		hud.banner("%d日目" % day, "くらげ %d匹" % pop, Color(1.05, 0.62, 0.92), 2.0)
+		var was_rough: bool = bool(weather.on(day - 1)[1])
+		weather.plan(day, EVENTS, rng)
+		var w: Array = weather.on(day)
+		if bool(w[1]) != was_rough:
+			journal.add(day, "event", "あれる 時期に 入った(出来事が つづきそう)" if bool(w[1]) else "おだやかな 時期に もどった")
+		var today := "きょうは %s" % (EVENTS[w[0]][0] if String(w[0]) != "" else "おだやか")
+		hud.banner("%d日目" % day, "くらげ %d匹 ・ %s" % [pop, today], Color(1.05, 0.62, 0.92), 2.0)
 		sfx.play("day")
 		save_game("auto", true)
-
-
-func _pick_event() -> String:
-	var pool := []
-	for id in EVENTS:
-		if day >= EVENTS[id][3] and id != _last_event:
-			pool.append(id)
-	var id: String = pool[rng.randi_range(0, pool.size() - 1)]
-	_last_event = id
-	return id
 
 
 ## 1日の うち いまは どこか(0..1)
@@ -985,6 +1006,9 @@ func _make_hole(size: float, text: String) -> void:
 	sim.stamp(FallingSandSim.BRUSH_ERASE, FallingSandSim.SHAPE_RECT, Vector2(x - 1, y), Vector2(x + 4, y + size), 1, 0,
 			FallingSandSim.STAMP_SOLID)
 	popup(text, Vector2(x + 1.5, y - 4), Color(0.6, 0.9, 1.8))
+	holes.append([Vector2(x + 1.5, y + size * 0.5), size])
+	if holes.size() > 12:
+		holes.pop_front()
 
 
 func _tick_event(dt: float) -> void:
@@ -1970,6 +1994,131 @@ func _on_died(c: Creature) -> void:
 	add_child(wave)
 
 
+# ---------------- 天気の めぐり ----------------
+
+## 天気の きびしさの きまり(設定に のこる。新しい 水そうは これで はじまる)
+func weather_default() -> int:
+	var cfg := ConfigFile.new()
+	if cfg.load(Sfx.SETTINGS_PATH) == OK:
+		return clampi(int(cfg.get_value("farm", "weather", 1)), 0, 2)
+	return 1
+
+
+## ポーズ画面で きびしさを えらんだ:この 水そうの これからの 天気を たて直す(きょう・あしたは 予報どおり)
+func set_weather_level(k: int) -> void:
+	weather.set_level(k, day, EVENTS, rng)
+	if _records_writable():
+		var cfg := ConfigFile.new()
+		cfg.load(Sfx.SETTINGS_PATH)
+		cfg.set_value("farm", "weather", weather.level)
+		cfg.save(Sfx.SETTINGS_PATH)
+
+
+func _weather_name(d: int) -> String:
+	var ev := weather.event_on(d)
+	return EVENTS[ev][0] if ev != "" else "おだやか"
+
+
+## 予報に マウスを のせた時の くわしい 説明
+func _forecast_tip() -> String:
+	var lines := PackedStringArray(["天気よほう(%s)" % weather.spell_text(day)])
+	for k in 3:
+		var d := day + k
+		var ev := weather.event_on(d)
+		var head: String = ["きょう", "あした", "あさって"][k]
+		if ev == "":
+			lines.append("%s(%d日目):おだやか" % [head, d])
+		else:
+			lines.append("%s(%d日目):%s … %s" % [head, d, EVENTS[ev][0], EVENTS[ev][1]])
+	lines.append("天気の きびしさ:%s(ポーズ画面で かえられる)" % WeatherScript.LEVEL_NAMES[weather.level])
+	return "\n".join(lines)
+
+
+# ---------------- 水そうの しんだん ----------------
+
+## 1 秒ごとに しらべる。あぶない(level 2)ことが 新しく おきたら 知らせる(同じ ことは 2 分に 1 回まで)
+func _update_diagnosis(dt: float) -> void:
+	_game_time += dt
+	_diag_t -= dt
+	if _diag_t > 0.0:
+		return
+	_diag_t = 1.0
+	diagnosis.update(1.0, self)
+	# 水の にごり(見ただけで わかるように):よごれ と 植物プランクトンの ふえすぎ
+	sim.murk = clampf((0.65 - eco.cleanliness()) / 0.65, 0.0, 1.0)
+	sim.bloom = clampf((float(eco.phyto) / maxf(eco.PHYTO_CAP_FRAC * eco.water, 1.0) - 0.6) / 0.4, 0.0, 1.0)
+	for i in diagnosis.issues:
+		if int(i["level"]) < 2:
+			continue
+		var id: String = i["id"]
+		if _game_time - float(_diag_alerted.get(id, -999.0)) < 120.0:
+			_diag_alerted[id] = maxf(float(_diag_alerted.get(id, -999.0)), _game_time - 60.0)
+			continue
+		_diag_alerted[id] = _game_time
+		var why: String = i["why"][0] if not (i["why"] as Array).is_empty() else ""
+		journal.add(day, "event", "しんだん:%s%s" % [i["title"], ("(%s)" % i["value"]) if String(i["value"]) != "" else ""])
+		if viewer.on:
+			continue
+		hud.banner("⚠ %s" % i["title"], "%s   [I] しんだん" % why, Color(1.6, 0.75, 0.6), 3.0)
+		sfx.play("warn", 0.8)
+
+
+func _toggle_diagnosis() -> void:
+	if not hud.diagnosis_panel.is_open() and hud.eco_panel._detail_open:
+		hud.eco_panel.toggle()
+	hud.diagnosis_panel.toggle()
+	sfx.play("click")
+
+
+## しんだんの「見る」:カメラを その場所へ
+func _look_at(cell: Vector2) -> void:
+	_follow = false
+	cam.position = cell * CELL
+	_clamp_camera()
+	popup("ここ", cell + Vector2(0, -6), Color(1.6, 1.2, 0.6))
+
+
+## 水そうの 中の 液体の セル数(しんだん用。もれて 外へ 出た 水は 数えない)
+func tank_water() -> int:
+	var occ = creatures.occ
+	var n := 0
+	var b0: Vector2i = occ.block_of(Vector2(tank_l, tank_top))
+	var b1: Vector2i = occ.block_of(Vector2(tank_r - 1.0, floor_y))
+	for by in range(b0.y, b1.y + 1):
+		for bx in range(b0.x, b1.x + 1):
+			n += OccMap.liquid(occ.raw(Vector2i(bx, by)))
+	return n
+
+
+## まだ ふさがれていない 穴(なければ null)。{ "pos": セル, "broken": 穴から 上の かべが くずれ落ちたか }
+## 穴の 下の かべと くらべる。水面の すぐ下の かべ(固い 物。つくりなおした かべが 少し ずれていても よい)が 半分 なければ
+## くずれている。穴の ブロックが 半分 あいていれば あいている。つまった 砂・がれきは いまは ふさいでいる ものと 数えるが、
+## また 流れ出すので、一覧から 消すのは 固い 物で ふさがった 時だけ
+func open_hole() -> Variant:
+	var occ = creatures.occ
+	var hard := func(c: Vector2) -> int:
+		var r: int = occ.raw(occ.block_of(c))
+		return OccMap.solid(r) + OccMap.hard(r)
+	for k in range(holes.size() - 1, -1, -1):
+		var p: Vector2 = holes[k][0]
+		# 下の かべ(床の 近くなら 壊れない 床も かべと 数える)
+		var half := mini(hard.call(p + Vector2(0, 10)), 16) * 0.5
+		var top_y := minf(p.y - 10.0, water_top + 4.0)
+		var wall_up := 0
+		for dx in [-4.0, 0.0, 4.0]:
+			wall_up = maxi(wall_up, hard.call(Vector2(p.x + dx, top_y)))
+		var ra: int = occ.raw(occ.block_of(p + Vector2(0, -10)))
+		if wall_up < half or OccMap.solid(ra) + OccMap.hard(ra) + OccMap.powder(ra) < half:
+			return { "pos": p, "broken": true }
+		var rh: int = occ.raw(occ.block_of(p))
+		var here: int = hard.call(p)
+		if here + OccMap.powder(rh) < half:
+			return { "pos": p, "broken": false }
+		if here >= half:
+			holes.remove_at(k)
+	return null
+
+
 ## 墓碑の「さいご」
 func _death_reason(c: Creature) -> String:
 	match c.cause:
@@ -1987,6 +2136,10 @@ func _death_reason(c: Creature) -> String:
 		return "暑さに たえられなかった"
 	if c.temp < c.ph_cold - 6.0:
 		return "寒さに たえられなかった"
+	if c.submerged > 0.5 and c.env_oxygen < 0.3:
+		return "水の 酸素が たりなかった"
+	if c.load >= 6:
+		return "砂に うもれた"
 	if c.food <= 0.02:
 		return "おなかが すきすぎた"
 	return "力つきた"
@@ -2070,6 +2223,7 @@ func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 			"research": research.to_dict(),
 			"memorial": memorial.to_dict(),
 			"journal": journal.to_array(),
+			"weather": weather.to_dict(), "holes": holes.duplicate(true),
 		},
 	}
 	sim.request_cells(_on_cells_for_save.bind(snap))
@@ -2179,6 +2333,11 @@ func load_game(slot: String) -> bool:
 	rescue.from_dict(b.get("rescue", {}))
 	memorial.from_array(b.get("memorial", []))
 	journal.from_array(b.get("journal", []))
+	weather.from_dict(b.get("weather", {}), weather_default())
+	weather.plan(day, EVENTS, rng)
+	holes = (b.get("holes", []) as Array).duplicate(true)
+	diagnosis.reset()
+	_diag_alerted.clear()
 	# 研究の きろくが ない 古いセーブは ぜんぶ 解放済み
 	if b.has("research"):
 		research.from_dict(b["research"])
@@ -2545,8 +2704,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				if not (_paused or over):
 					_set_viewing(true)
 			KEY_O:
+				if hud.diagnosis_panel.is_open():
+					hud.diagnosis_panel.close()
 				hud.eco_panel.toggle()
 				sfx.play("click")
+			KEY_I:
+				_toggle_diagnosis()
 			KEY_T:
 				_cycle_speed()
 			KEY_G:
@@ -3335,15 +3498,19 @@ func _update_hud() -> void:
 			text += "   水面 %d℃ / 底 %d℃" % [roundi(_surf_t), roundi(_deep_t)]
 		warn = true
 		prog = event_left / event_len
-	elif day == 1:
-		text = "きょうは おだやかな日"
-		prog = day_t / DAY_LENGTH
 	elif event_id != "":
 		text = "もうすぐ %s(あと %d秒)" % [EVENTS[event_id][0], ceili(EVENT_START - day_t)]
 		warn = true
 		prog = (day_t - (EVENT_START - WARN_TIME)) / WARN_TIME
 	else:
-		text = "つぎの日まで %d秒" % ceili(DAY_LENGTH - day_t)
+		# 予報:きょう(まだなら)・あした・あさって
+		var parts := PackedStringArray()
+		var ev_today := weather.event_on(day)
+		if ev_today != "" and day_t < EVENT_START:
+			parts.append("きょう %s" % EVENTS[ev_today][0])
+		parts.append("あした %s" % _weather_name(day + 1))
+		parts.append("あさって %s" % _weather_name(day + 2))
+		text = "  ".join(parts)
 		prog = day_t / DAY_LENGTH
 	var males := 0
 	for c in creatures.creatures:
@@ -3354,7 +3521,7 @@ func _update_hud() -> void:
 	hud.set_status({ "day": day, "pop": creatures.creatures.size(), "babies": babies, "happy": creatures.happy_count(),
 			"males": males, "females": creatures.creatures.size() - males,
 			"ink": ink, "ink_max": ink_max(), "ink_rate": ink_rate(), "ink_lock": _ink_lock,
-			"event_text": "%s   %s" % [phase_text(), text], "event_warn": warn, "event_progress": clampf(prog, 0.0, 1.0), "wind": wind_text(), "seed": tank_seed, "theme": theme_name })
+			"event_text": "%s   %s" % [phase_text(), text], "event_warn": warn, "event_tip": _forecast_tip(), "event_progress": clampf(prog, 0.0, 1.0), "wind": wind_text(), "seed": tank_seed, "theme": theme_name })
 
 
 ## 空から物がふってくる高さ:世界のいちばん上(画面の外の上から来る)。
