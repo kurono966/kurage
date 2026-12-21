@@ -25,6 +25,7 @@ const EvoPanel := preload("res://scripts/farm/evo_panel.gd")
 const PowerPanel := preload("res://scripts/farm/power_panel.gd")
 const ResearchPanel := preload("res://scripts/farm/research_panel.gd")
 const MemorialPanel := preload("res://scripts/farm/memorial_panel.gd")
+const JournalPanel := preload("res://scripts/farm/journal_panel.gd")
 const PANEL_BG := Color(0.04, 0.05, 0.08, 0.82)
 const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
@@ -81,6 +82,8 @@ var power_panel: PanelContainer
 var research_panel: Control
 ## 一生の ふりかえり(memorial_panel.gd)
 var memorial_panel: Control
+## 観察ノート(journal_panel.gd)
+var journal_panel: Control
 ## 研究で まだ 使えない 物質・道具:名前 → 解放する 研究の名前(使えるなら "")。KurageFarm が 入れる
 var item_lock: Callable = func(_n: String) -> String: return ""
 var tool_lock: Callable = func(_id: int) -> String: return ""
@@ -279,7 +282,7 @@ func build(materials: Array, categories: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  V:うごかす(もう一度で 円/四角/なげなわ)  1〜7:物質  R:しらべる  K:研究  H:鑑賞モード  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  N:光の音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  V:うごかす(もう一度で 円/四角/なげなわ)  1〜7:物質  R:しらべる  K:研究  J:観察ノート  H:鑑賞モード  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  N:光の音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	# 長いので 折り返す(右下の シード・風の表示に かからない幅)。下の はしに そろえる
 	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_hint.custom_minimum_size = Vector2(1920 - 48 - 420, 0)
@@ -322,6 +325,8 @@ func build(materials: Array, categories: Array) -> void:
 	add_child(research_panel)
 	memorial_panel = MemorialPanel.new()
 	add_child(memorial_panel)
+	journal_panel = JournalPanel.new()
+	add_child(journal_panel)
 	jelly_list.memorial_requested.connect(memorial_panel.toggle_list)
 	breed_strip = PanelContainer.new()
 	breed_strip.add_theme_stylebox_override("panel", _box(Color(0.04, 0.05, 0.08, 0.75), 6, 6))
@@ -623,6 +628,8 @@ func is_point_over_ui(p: Vector2) -> bool:
 	if research_panel != null and research_panel.is_point_over(p):
 		return true
 	if memorial_panel != null and memorial_panel.is_point_over(p):
+		return true
+	if journal_panel != null and journal_panel.is_point_over(p):
 		return true
 	for d in _cat_drops:
 		if d.visible and d.get_global_rect().has_point(p):

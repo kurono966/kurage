@@ -26,6 +26,7 @@ const RescueScript := preload("res://scripts/farm/rescue.gd")
 const ResearchScript := preload("res://scripts/farm/research.gd")
 const ViewerScript := preload("res://scripts/farm/viewer.gd")
 const GlowMusicScript := preload("res://scripts/farm/glow_music.gd")
+const JournalScript := preload("res://scripts/farm/journal.gd")
 const MemorialScript := preload("res://scripts/farm/memorial.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
@@ -245,6 +246,13 @@ var rescue = RescueScript.new()
 var memorial = MemorialScript.new()
 ## 研究(はじめは 最低限の物だけ。研究で 使える物が ふえる)
 var research = ResearchScript.new()
+## 観察ノート(journal.gd):水そうで あった ことを 日ごとに 書きとめる
+var journal = JournalScript.new()
+## 発見「光の 合唱」・「夜の 水そう」を 見はる 時間
+var _find_t: float = 0.0
+var _night_watch_t: float = 0.0
+## しらべるツールで 見ている 所の 温度(発見「冷えた 溶岩」)
+var _cursor_temp: float = 0.0
 ## 道具の番号 → 研究の 名前
 const TOOL_KEYS := { Tool.ERASE: "erase", Tool.GRAB: "grab", Tool.INSPECT: "inspect", Tool.CURRENT: "current", Tool.MOVE: "move" }
 var _power_bat: Dictionary = {}   # パネルで ひらいている装置(蓄電池・発電機・ヒーター)
@@ -344,13 +352,22 @@ func _ready() -> void:
 		if c.rare_look() != "":
 			popup("めずらしい! %sの赤ちゃん" % c.rare_look(), c.pos + Vector2(0, -12), Color(1.6, 1.4, 0.6))
 		_check_tent_record(c)
-		_research_give(ResearchScript.BONUS_BORN, c.pos + Vector2(0, -22)))
+		_research_give(research.born_bonus(), c.pos + Vector2(0, -22))
+		var parents := ""
+		if c.mother_name != "" or c.father_name != "":
+			parents = "(パパ %s・ママ %s)" % [c.father_name if c.father_name != "" else "?", c.mother_name if c.mother_name != "" else "?"]
+		journal.add(day, "life", "%s が うまれた%s%s" % [c.nickname, parents, "  めずらしい %s!" % c.rare_look() if c.rare_look() != "" else ""])
+		_discover("first_baby", c.pos)
+		if c.rare_look() != "":
+			_discover("rare", c.pos)
+		if c.generation >= 3:
+			_discover("third_gen", c.pos))
 	creatures.grew.connect(func(c: Creature) -> void:
 		sfx.play("grow", 1.0, 0.0, 0.3)
 		popup("おとなに なった", c.pos, Color(1.2, 1.2, 1.5))
 		c.note(day, "おとなに なった")
 		viewer.notify(c, "%s が おとなに なった" % c.nickname, 1)
-		_research_give(ResearchScript.BONUS_GROW, c.pos))
+		_research_give(research.grow_bonus(), c.pos))
 	creatures.emoted.connect(func(c: Creature, text: String) -> void:
 		if EMOTE_SFX.has(text):
 			# 赤ちゃんは少し高い声
@@ -363,13 +380,17 @@ func _ready() -> void:
 		popup("思い出を わすれて やりなおす", c.pos + Vector2(0, -12), Color(0.9, 0.9, 1.2))
 		var rec: Dictionary = memorial.add(c.ended_life, day, "ポリプに もどった(%s)" % c.polyp_why, "polyp")
 		hud.memorial_panel.announce(rec)
-		viewer.notify(c, "%s は ポリプに もどった。%s" % [c.nickname, MemorialScript.epitaph(rec)], 3))
+		viewer.notify(c, "%s は ポリプに もどった。%s" % [c.nickname, MemorialScript.epitaph(rec)], 3)
+		journal.add(day, "life", "%s が ポリプに もどった(%s)" % [c.nickname, c.polyp_why])
+		_discover("polyp", c.pos))
 	creatures.budded.connect(func(c: Creature) -> void:
 		c.begin_life(day)
 		c.note(day, "ポリプから うまれなおした(%d回目の 一生)" % (c.polyp_n + 1))
 		sfx.play("born", 0.9, 0.0, 0.3)
 		popup("%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], c.pos, Color(1.2, 1.4, 1.6))
-		viewer.notify(c, "%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], 3))
+		viewer.notify(c, "%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], 3)
+		journal.add(day, "life", "%s が ポリプから うまれなおした(%d回目の 一生)" % [c.nickname, c.polyp_n + 1])
+		_discover("rebirth", c.pos))
 	# けんか
 	creatures.quarrel_started.connect(func(a: Creature, b: Creature, why: String) -> void:
 		quarrels += 1
@@ -377,7 +398,8 @@ func _ready() -> void:
 		b.note(day, "%s と けんか(%s)" % [a.nickname, why])
 		sfx.play("ouch", 0.8, -4.0, 0.3)
 		popup("けんか!(%s)" % why, (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.7, 0.7, 0.5))
-		viewer.notify(a, "%s と %s が けんか(%s)" % [a.nickname, b.nickname, why], 2, 2.0))
+		viewer.notify(a, "%s と %s が けんか(%s)" % [a.nickname, b.nickname, why], 2, 2.0)
+		journal.add(day, "life", "%s と %s が けんか(%s)" % [a.nickname, b.nickname, why]))
 	creatures.quarrel_hit.connect(func(a: Creature, b: Creature, at: Vector2, dmg: float) -> void:
 		sfx.play("whip", randf_range(1.2, 1.4), -6.0, 0.05)
 		var wave := Shockwave.new()
@@ -390,7 +412,9 @@ func _ready() -> void:
 		b.note(day, "%s と なかなおり" % a.nickname)
 		sfx.play("ready", 1.2, -4.0, 0.3)
 		popup("なかなおり♡", (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.6, 0.9, 1.3))
-		viewer.caption_only("%s と %s が なかなおり" % [a.nickname, b.nickname]))
+		viewer.caption_only("%s と %s が なかなおり" % [a.nickname, b.nickname])
+		journal.add(day, "life", "%s と %s が なかなおり" % [a.nickname, b.nickname])
+		_discover("make_up", (a.pos + b.pos) / 2.0))
 
 	current = CurrentField.new(WORLD)
 	creatures.current_field = current
@@ -458,7 +482,9 @@ func _ready() -> void:
 	var readout := TempReadout.new()
 	add_child(readout)
 	readout.setup(sim, func(screen: Vector2) -> bool: return over or hud.is_point_over_ui(screen))
-	sim.cell_inspected.connect(func(m: int, _t: float) -> void: _cursor_mat = m)
+	sim.cell_inspected.connect(func(m: int, t: float) -> void:
+		_cursor_mat = m
+		_cursor_temp = t)
 	sim.stats_updated.connect(_on_sim_stats)
 	sim.eco_counted.connect(eco.on_counted)
 
@@ -487,6 +513,10 @@ func _ready() -> void:
 	hud.research_panel.label_of = func(n: String) -> String: return MaterialDB.all()[MaterialDB.id_of(n)]["label"]
 	hud.research_panel.chosen.connect(_on_research_chosen)
 	hud.memorial_panel.memorial = memorial
+	hud.research_panel.notebook_requested.connect(_toggle_notebook)
+	hud.journal_panel.journal = journal
+	hud.journal_panel.research = research
+	journal.added.connect(hud.journal_panel.on_added)
 	hud.eco_panel.eco = eco
 	hud.eco_panel.highlight_requested.connect(_on_highlight)
 	hud.evo_panel.population = population
@@ -555,6 +585,9 @@ func _new_game(seed: int = -1) -> void:
 	_dev_used = hud.dev_panel.visible
 	research.reset()
 	memorial.reset()
+	journal.reset()
+	_find_t = 0.0
+	_night_watch_t = 0.0
 	research.dev = hud.dev_panel.visible
 	hud.refresh_locks()
 	if TOOL_KEYS.has(tool) and not research.tool_unlocked(TOOL_KEYS[tool]):
@@ -620,8 +653,11 @@ func _new_game(seed: int = -1) -> void:
 		c.note(1, "この水そうに やってきた")
 		population.add_founder(c)
 		n += 1
+	var names := PackedStringArray()
 	for c in creatures.creatures:
 		tent_record = maxf(tent_record, c.tent_len)
+		names.append(c.nickname)
+	journal.add(1, "life", "新しい 水そう(%s・シード %d)に くらげが やってきた:%s" % [theme_name, tank_seed, "・".join(names)])
 	var tcfg := ConfigFile.new()
 	tcfg.load(SAVE_PATH)
 	_tent_best_ever = tcfg.get_value("farm", "tent", 0.0)
@@ -904,6 +940,7 @@ func _start_event() -> void:
 	_event_timer = 0.0
 	var e: Array = EVENTS[event_id]
 	hud.banner(e[0] + "!", e[1], e[2], 2.0)
+	journal.add(day, "event", "%s が きた。%s" % [e[0], String(e[1]).get_slice("。", 0)])
 	viewer.notify(Vector2((tank_l + tank_r) * 0.5, (tank_top + floor_y) * 0.5 - 10.0), "%s!  %s" % [e[0], String(e[1]).get_slice("。", 0)], 3, 0.9, 10.0)
 	sfx.play("event")
 	match event_id:
@@ -1253,6 +1290,7 @@ func _rescue_spawn(sexes: Array, cost: float) -> void:
 		population.add_rescued(c, day)
 		c.begin_life(day)
 		c.note(day, "海から ながれついた")
+		journal.add(day, "life", "%s が 海から ながれついた" % c.nickname)
 		sim.push(p, 10.0, 40.0)
 		got.append(c)
 	if got.is_empty():
@@ -1678,9 +1716,14 @@ func wind_text() -> String:
 func _end_event() -> void:
 	# 出来事を のりこえた(一生の きろく)
 	if EVENTS.has(event_id):
+		var alive := 0
 		for c in creatures.creatures:
 			if not c.dead and not c.polyp:
 				c.note(day, "%sを のりこえた" % EVENTS[event_id][0])
+				alive += 1
+		journal.add(day, "event", "%s が おさまった(くらげ %d匹)" % [EVENTS[event_id][0], alive])
+		if alive > 0:
+			_discover("storm", Vector2((tank_l + tank_r) * 0.5, water_top + 20.0))
 	event_active = false
 	_ambient_target = _base_ambient
 	_sun_target = 0.0
@@ -1907,6 +1950,7 @@ func _on_died(c: Creature) -> void:
 	# 一生の ふりかえり(墓碑)。長く いっしょに いた 仲間は「おわかれ」を おぼえておく
 	var rec: Dictionary = memorial.add(c.life_snapshot(), day, _death_reason(c), "died")
 	hud.memorial_panel.announce(rec)
+	journal.add(day, "life", "%s が なくなった(%s・%s)" % [c.nickname, _death_reason(c), MemorialScript.dates(rec)])
 	for o in creatures.creatures:
 		if o != c and not o.dead and float(o.company.get(c.nickname, 0.0)) >= 60.0:
 			o.note(day, "%s と おわかれ" % c.nickname)
@@ -2018,6 +2062,7 @@ func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 			"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v.duplicate(),
 			"research": research.to_dict(),
 			"memorial": memorial.to_dict(),
+			"journal": journal.to_array(),
 		},
 	}
 	sim.request_cells(_on_cells_for_save.bind(snap))
@@ -2126,6 +2171,7 @@ func load_game(slot: String) -> bool:
 	population.from_dict(b.get("pop", {}))
 	rescue.from_dict(b.get("rescue", {}))
 	memorial.from_array(b.get("memorial", []))
+	journal.from_array(b.get("journal", []))
 	# 研究の きろくが ない 古いセーブは ぜんぶ 解放済み
 	if b.has("research"):
 		research.from_dict(b["research"])
@@ -2320,8 +2366,9 @@ func _update_research(dt: float) -> void:
 	if research.dev != hud.dev_panel.visible:
 		research.dev = hud.dev_panel.visible
 		hud.refresh_locks()
-	hud.research_panel.hide_strip = hud.jelly_list.visible
+	hud.research_panel.hide_strip = hud.jelly_list.visible or hud.journal_panel.is_open()
 	_research_finished(research.tick(dt, creatures.happy_weight()))
+	_check_finds(dt)
 
 
 ## ボーナスの ひらめき(赤ちゃん・おとなに なった)
@@ -2330,13 +2377,70 @@ func _research_give(amount: float, at: Vector2) -> void:
 	_research_finished(research.give(amount))
 
 
+## 発見「光の 合唱」:そばに 仲間が いて、光が これだけ そろった くらげが 2 匹(なかよし・家族ほど そろいやすい)
+const CHORUS_SYNC := 0.8
+
+
+## ときどき 見はる 発見:光の 合唱(そばの 仲間と 光が そろった くらげが 2 匹)・夜の 水そう(夜に 鑑賞モードで 20 秒)
+func _check_finds(dt: float) -> void:
+	if viewer.on and phase_name() == "night":
+		_night_watch_t += dt
+		if _night_watch_t >= 20.0:
+			_discover("night_watch", Vector2((tank_l + tank_r) * 0.5, water_top + 20.0))
+	_find_t -= dt
+	if _find_t > 0.0:
+		return
+	_find_t = 1.0
+	if not research.is_found("chorus"):
+		var n := 0
+		var at := Vector2.ZERO
+		for c in creatures.creatures:
+			if not c.dead and not c.polyp and c.near_n >= 1 and c.glow_sync >= CHORUS_SYNC:
+				n += 1
+				at = c.pos
+		if n >= 2:
+			_discover("chorus", at)
+
+
+## 発見した(はじめての 時だけ):ひらめき・研究が すすむ・ノートに 書く・おしらせ
+func _discover(id: String, at: Vector2) -> void:
+	var res: Dictionary = research.discover(id, day)
+	if res.is_empty():
+		return
+	var d: Dictionary = res["d"]
+	var sub := "ひらめき +%d" % roundi(float(d["bonus"]))
+	var boosted: PackedStringArray = res["boosted"]
+	if not boosted.is_empty():
+		sub += "・研究が すすんだ:" + "・".join(boosted)
+	for p in ResearchScript.PROJECTS:
+		if p.get("find", "") == id:
+			sub += "・かくれた 研究「%s」が あらわれた" % p["name"]
+	journal.add(day, "find", "発見「%s」:%s" % [d["name"], d["text"]])
+	hud.banner("発見!  %s" % d["name"], String(d["text"]) + "\n" + sub + "   (J:観察ノート)", Color(1.0, 0.85, 0.5), 4.0)
+	popup("★ 発見:%s" % d["name"], at + Vector2(0, -16), Color(1.7, 1.4, 0.6))
+	viewer.caption_only("発見:%s  %s" % [d["name"], d["text"]])
+	sfx.play("ready", 1.5, -2.0, 0.2)
+	hud.refresh_locks()
+	_research_finished(res["finished"])
+
+
+## J キー・研究の 一覧の ボタン:観察ノート(研究の 一覧と かさならないように とじる)
+func _toggle_notebook() -> void:
+	if hud.research_panel.is_open():
+		hud.research_panel.toggle()
+	hud.journal_panel.toggle()
+	sfx.play("click")
+
+
 func _research_finished(id: String) -> void:
 	if id == "":
 		return
 	var p := ResearchScript.project(id)
 	hud.refresh_locks()
 	viewer.caption_only("研究 完了:%s" % p["name"])
-	hud.banner("研究 完了!  %s" % p["name"], "使えるようになった:" + ResearchScript.unlock_names(p, hud.research_panel.label_of) + "   (K:次の研究を えらぶ)",
+	var un := ResearchScript.unlock_names(p, hud.research_panel.label_of)
+	journal.add(day, "research", "研究「%s」が 完了。%s" % [p["name"], ("使えるように なった:" + un) if un != "" else p["desc"]])
+	hud.banner("研究 完了!  %s" % p["name"], ("使えるようになった:" + un if un != "" else p["desc"]) + "   (K:次の研究を えらぶ)",
 			Color(0.7, 1.4, 1.0), 3.5)
 	sfx.play("grow", 1.3, -2.0)
 
@@ -2424,8 +2528,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				hud.jelly_list.toggle()
 				sfx.play("click")
 			KEY_K:
+				if hud.journal_panel.is_open():
+					hud.journal_panel.close()
 				hud.research_panel.toggle()
 				sfx.play("click")
+			KEY_J:
+				_toggle_notebook()
 			KEY_H:
 				if not (_paused or over):
 					_set_viewing(true)
@@ -2590,10 +2698,13 @@ func _unhandled_input(event: InputEvent) -> void:
 					var sh: Dictionary = {} if c != null else sharks.shark_at(_mouse_cell())
 					if c != null:
 						_select(c)
+						_discover("jelly", c.pos)
 					elif not sh.is_empty():
 						_select(sh)
+						_discover("shark", _mouse_cell())
 					else:
 						_select(null)
+						_inspect_cell()
 				return
 			_on_button(mb, tool == Tool.ERASE)
 		MOUSE_BUTTON_RIGHT:
@@ -2615,6 +2726,17 @@ func _unhandled_input(event: InputEvent) -> void:
 			# ふだんの右クリック:スポイト(マウスの下の物質をえらぶ)
 			if mb.pressed:
 				_spoit()
+
+
+## しらべるツールで 物質を クリック:はじめて 見た 物なら 発見
+func _inspect_cell() -> void:
+	var all := MaterialDB.all()
+	if _cursor_mat <= 0 or _cursor_mat >= all.size():
+		return
+	var n: String = all[_cursor_mat].get("name", "")
+	var id: String = research.inspect_match(n, _cursor_temp)
+	if id != "":
+		_discover(id, _mouse_cell())
 
 
 ## 何もない所を 中クリック:くらげ・サメの 情報(ステータス)と 装置の パネルを とじる

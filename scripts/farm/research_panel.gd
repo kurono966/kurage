@@ -2,6 +2,8 @@ extends Control
 ## 研究の 表示(research.gd)。
 ##   - 小さな帯(いつも 左上):いまの 研究と すすみ具合。えらんでいない時は「研究を えらぼう」。クリック(K キー)で 研究の 一覧
 ##   - 一覧:段階ごとの 列に 研究の ボタン。えらべる 研究を クリックすると その研究を はじめる。マウスを 乗せると くわしい 説明
+##   - 発見:見つけた 発見は 名前、まだの 発見は「？？？」。マウスを 乗せると 見つけた こと / ヒント
+##   - かくれた 研究は、その 発見を するまで「？？？」
 
 const Research := preload("res://scripts/farm/research.gd")
 const BG := Color(0.04, 0.05, 0.08, 0.94)
@@ -11,10 +13,12 @@ const DONE_COL := Color(0.55, 0.95, 0.6)
 const CUR_COL := Color(1.0, 0.62, 0.85)
 const OPEN_COL := Color(0.6, 0.85, 1.0)
 const LOCK_COL := Color(0.45, 0.48, 0.56)
-const PANEL_SIZE := Vector2(1180, 640)
+const PANEL_SIZE := Vector2(1180, 760)
+const FIND_COL := Color(1.0, 0.85, 0.5)
 const TIER_NAMES := ["", "段階 1", "段階 2", "段階 3", "段階 4"]
 
 signal chosen(id: String)
+signal notebook_requested
 
 var research                       ## research.gd
 var label_of: Callable             ## 物質の 名前 → 表示名
@@ -25,7 +29,10 @@ var panel: PanelContainer
 var _head: Label
 var _detail: Label
 var _buttons: Dictionary = {}      ## id → Button
+var _finds: Dictionary = {}        ## 発見の id → Button
+var _find_head: Label
 var _hover: String = ""
+var _hover_find: String = ""
 var _refresh_t: float = 0.0
 ## くらげ一覧が 開いている時は 帯を かくす(同じ 場所に 出るので)
 var hide_strip: bool = false
@@ -80,6 +87,11 @@ func _ready() -> void:
 	var title := _label("研究", 26, TEXT)
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title_row.add_child(title)
+	var note := Button.new()
+	note.text = "観察ノート [J]"
+	note.focus_mode = Control.FOCUS_NONE
+	note.pressed.connect(func() -> void: notebook_requested.emit())
+	title_row.add_child(note)
 	var close := Button.new()
 	close.text = "とじる [K]"
 	close.focus_mode = Control.FOCUS_NONE
@@ -116,6 +128,30 @@ func _ready() -> void:
 					_refresh())
 			col.add_child(b)
 			_buttons[id] = b
+	# ---- 発見 ----
+	_find_head = _label("", 17, FIND_COL)
+	vb.add_child(_find_head)
+	var grid := GridContainer.new()
+	grid.columns = 6
+	grid.add_theme_constant_override("h_separation", 8)
+	grid.add_theme_constant_override("v_separation", 6)
+	vb.add_child(grid)
+	for d in Research.DISCOVERIES:
+		var fid: String = d["id"]
+		var fb := Button.new()
+		fb.focus_mode = Control.FOCUS_NONE
+		fb.custom_minimum_size = Vector2(184, 34)
+		fb.add_theme_font_size_override("font_size", 14)
+		fb.clip_text = true
+		fb.mouse_entered.connect(func() -> void:
+			_hover_find = fid
+			_refresh())
+		fb.mouse_exited.connect(func() -> void:
+			if _hover_find == fid:
+				_hover_find = ""
+				_refresh())
+		grid.add_child(fb)
+		_finds[fid] = fb
 	_detail = _label("", 16, TEXT)
 	_detail.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_detail.custom_minimum_size = Vector2(PANEL_SIZE.x - 40, 72)
@@ -169,14 +205,25 @@ func _refresh() -> void:
 	strip.reset_size()
 	if not panel.visible:
 		return
-	_head.text = "研究力 %.1f / 秒(いつも %.1f + しあわせな くらげ 1 匹ごとに %.1f)   たくわえ %d   完了 %d / %d   赤ちゃんが うまれると +%d、おとなになると +%d" % [
-		r.rate, Research.RATE_BASE, Research.RATE_PER_HAPPY, roundi(r.stored), r.done_count(), Research.PROJECTS.size(),
-		roundi(Research.BONUS_BORN), roundi(Research.BONUS_GROW)]
+	var per_happy: float = Research.RATE_PER_HAPPY * (Research.PERK_RATE if r.is_done("light_lang") else 1.0)
+	_head.text = "研究力 %.1f / 秒(いつも %.1f + しあわせな くらげ 1 匹ごとに %.2f)   たくわえ %d   完了 %d / %d   赤ちゃんが うまれると +%d、おとなになると +%d" % [
+		r.rate, Research.RATE_BASE, per_happy, roundi(r.stored), r.done_count(), Research.PROJECTS.size(),
+		roundi(r.born_bonus()), roundi(r.grow_bonus())]
 	for id in _buttons:
 		var b: Button = _buttons[id]
 		var p := Research.project(id)
 		var state := ""
 		var col := LOCK_COL
+		if r.hidden(id):
+			b.text = "？？？\nかくれた 研究(発見で あらわれる)"
+			b.disabled = true
+			b.add_theme_color_override("font_disabled_color", LOCK_COL)
+			var hs := _box(Color(LOCK_COL, 0.03), 6, 8)
+			hs.border_color = Color(LOCK_COL, 0.25)
+			hs.set_border_width_all(1)
+			for s in ["normal", "disabled", "pressed", "hover"]:
+				b.add_theme_stylebox_override(s, hs)
+			continue
 		if r.is_done(id):
 			state = "✔ 完了"
 			col = DONE_COL
@@ -202,15 +249,54 @@ func _refresh() -> void:
 		var hv := sb.duplicate()
 		hv.bg_color = Color(col, 0.22)
 		b.add_theme_stylebox_override("hover", hv)
+	# 発見
+	_find_head.text = "発見 %d / %d   水そうを よく 見よう。しらべるツール(R)で 見た 物や、はじめての できごとで 見つかる(ひらめき+関係する 研究が すすむ)" % [
+		r.found.size(), Research.DISCOVERIES.size()]
+	for fid in _finds:
+		var fb: Button = _finds[fid]
+		var d := Research.discovery(fid)
+		var got: bool = r.is_found(fid)
+		fb.text = ("★ " + d["name"]) if got else "？？？"
+		var fc := FIND_COL if got else LOCK_COL
+		fb.add_theme_color_override("font_color", fc)
+		fb.add_theme_color_override("font_hover_color", TEXT)
+		var fs := _box(Color(fc, 0.12 if got else 0.04), 6, 6)
+		fs.border_color = Color(fc, 0.4)
+		fs.set_border_width_all(1)
+		for s in ["normal", "pressed"]:
+			fb.add_theme_stylebox_override(s, fs)
+		var fh := fs.duplicate()
+		fh.bg_color = Color(fc, 0.22)
+		fb.add_theme_stylebox_override("hover", fh)
+	if _hover_find != "":
+		var d := Research.discovery(_hover_find)
+		if r.is_found(_hover_find):
+			_detail.text = "★ %s(%d日目):%s%s" % [d["name"], int(r.found[_hover_find]), d["text"], _boost_text(d)]
+		else:
+			_detail.text = "？？？  ヒント:%s%s" % [d["hint"], _boost_text(d)]
+		return
 	var show: String = _hover if _hover != "" else r.current
+	if r.hidden(show):
+		show = ""
 	if show == "":
 		_detail.text = "研究を えらぶと、くらげが しあわせな ほど はやく すすむ。マウスを 乗せると くわしい 説明"
 	else:
 		var p := Research.project(show)
-		var t := "%s:%s\n使えるようになる:%s" % [p["name"], p["desc"], Research.unlock_names(p, label_of)]
+		var un := Research.unlock_names(p, label_of)
+		var t := "%s:%s" % [p["name"], p["desc"]] + ("\n使えるようになる:" + un if un != "" else "")
 		if not (p["needs"] as Array).is_empty():
 			t += "   さきに ひつよう:" + _needs_text(p, true)
 		_detail.text = t
+
+
+## 発見で すすむ 研究(表示用)
+func _boost_text(d: Dictionary) -> String:
+	var parts := PackedStringArray()
+	for pid in d["boost"]:
+		var p := Research.project(pid)
+		if not p.is_empty():
+			parts.append(p["name"])
+	return ("\n見つけると:ひらめき +%d" % roundi(float(d["bonus"]))) + ("、すすむ 研究:" + "・".join(parts) if not parts.is_empty() else "")
 
 
 ## 前の研究の 名前(all = false なら まだ 終わっていない物だけ)
