@@ -2067,6 +2067,60 @@ func memory_summary() -> Array:
 	return [nf, nl, wf, wl]
 
 
+# ---------------- 一生の きろく(墓碑に 使う)----------------
+# この一生の おもな できごと(日 と ひとこと)と、だれと 長く いっしょに いたか。ポリプに もどると 新しい 一生として やりなおす
+
+const STORY_MAX := 14
+var story: Array = []             ## [[日, ひとこと], ...](さいしょの 1 つ = うまれた は いつも のこす)
+var company: Dictionary = {}      ## 仲間の 名前 → そばに いた 秒(この一生)
+var life_start_day: int = 1       ## この一生が はじまった日
+var _kids0: int = 0               ## この一生が はじまった時の 子どもの数
+var ended_life: Dictionary = {}   ## ポリプに もどった時の この一生の まとめ(墓碑に 使う)
+
+
+## できごとを 書きとめる(同じ ひとことが つづく時は 書かない)
+func note(day: int, text: String) -> void:
+	if not story.is_empty() and story[-1][1] == text:
+		return
+	story.append([day, text])
+	if story.size() > STORY_MAX:
+		story.remove_at(1)
+
+
+## 新しい 一生の はじまり(うまれた・ポリプから もどった)
+func begin_life(day: int) -> void:
+	story.clear()
+	company.clear()
+	life_start_day = day
+	_kids0 = children
+
+
+## そばに いた 仲間を 数える(くらげの世界が 1 秒ごとに 呼ぶ)
+func add_company(o: Creature, sec: float) -> void:
+	company[o.nickname] = float(company.get(o.nickname, 0.0)) + sec
+	if company.size() > 16:
+		var keys := company.keys()
+		keys.sort_custom(func(a: String, b: String) -> bool: return company[a] > company[b])
+		for k in keys.slice(10):
+			company.erase(k)
+
+
+## いちばん 長く いっしょに いた 仲間(n 匹まで。min_sec 秒より 長い子だけ)
+func best_company(n: int, min_sec: float = 30.0) -> Array:
+	var keys := company.keys().filter(func(k: String) -> bool: return float(company[k]) >= min_sec)
+	keys.sort_custom(func(a: String, b: String) -> bool: return company[a] > company[b])
+	return keys.slice(0, n)
+
+
+## この一生の まとめ(墓碑の もと)
+func life_snapshot() -> Dictionary:
+	var ms := memory_summary()
+	return { "name": nickname, "sex": sex, "trait": personality, "gen": generation, "life": polyp_n + 1,
+		"start_day": life_start_day, "age": age_days(), "kids": children - _kids0, "father": father_name, "mother": mother_name,
+		"glow": glow_name(), "rhythm": glow_rhythm_name(), "rare": rare_look(), "size": size_name().get_slice("(", 0), "baby": baby, "origin": origin,
+		"friends": best_company(3), "fear": ms[2], "like": ms[3], "story": story.duplicate(true) }
+
+
 # ---------------- ポリプがえり ----------------
 # くらげの なかには、体や こころが もたなくなると 死ぬかわりに 小さな ポリプ(底に はりつく つぶ)に もどり、
 # しばらくして また 赤ちゃんとして 生きなおすものがいる(本物の ベニクラゲも 若がえる)。
@@ -2097,6 +2151,11 @@ func _try_revert(why: String, sure: bool = false) -> bool:
 
 
 func become_polyp(why: String) -> void:
+	# わすれる前に この一生を まとめておく(墓碑に 使う)。次の 一生は うまれなおした時に はじまる
+	ended_life = life_snapshot()
+	story.clear()
+	company.clear()
+	_kids0 = children
 	polyp = true
 	polyp_t = 0.0
 	polyp_n += 1
@@ -2182,7 +2241,8 @@ func to_dict() -> Dictionary:
 	return { "v": 2, "genes": genes.duplicate(true), "sex": sex, "nickname": nickname, "generation": generation,
 		"look_seed": look_seed, "life_t": life_t, "born_day": born_day, "children": children,
 		"father": father_name, "mother": mother_name, "baby": baby, "grow": grow, "mutations": mutations.duplicate(true),
-		"origin": origin, "polyp_n": polyp_n, "memory": memory_list() }
+		"origin": origin, "polyp_n": polyp_n, "memory": memory_list(),
+		"story": story.duplicate(true), "company": company.duplicate(), "life_start_day": life_start_day, "kids0": _kids0 }
 
 
 ## セーブ・ロード用:to_dict(遺伝子・名前・家族)に くわえて いまの ようす(位置・おなか・元気・体温・卵 など)
@@ -2229,5 +2289,9 @@ func from_dict(d: Dictionary) -> void:
 	baby = bool(d.get("baby", false))
 	polyp_n = int(d.get("polyp_n", 0))
 	set_memory_list(d.get("memory", []))
+	story = (d.get("story", []) as Array).duplicate(true)
+	company = (d.get("company", {}) as Dictionary).duplicate()
+	life_start_day = int(d.get("life_start_day", born_day if born_day > 0 else 1))
+	_kids0 = int(d.get("kids0", 0))
 	express()
 	life_t = float(d.get("life_t", life_max * 0.2))

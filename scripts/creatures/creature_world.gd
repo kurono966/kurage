@@ -405,6 +405,9 @@ func _update_friends() -> void:
 		for o in creatures:
 			if o != c and not o.dead and c.pos.distance_squared_to(o.pos) < r2:
 				n += 1
+				# 一生の きろく:だれと 長く いっしょに いたか(ポリプは 数えない)
+				if not c.polyp and not o.polyp:
+					c.add_company(o, 1.0)
 		c.near_n = n
 	_update_glow_mates()
 	_teach_babies()

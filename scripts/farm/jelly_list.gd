@@ -4,6 +4,7 @@ extends PanelContainer
 ## しらべる画面(くわしく)で ☑ を付けた項目は、各行の下に 色つきの札で ならべる(pin_items で もらう)
 
 signal picked(c: Creature)
+signal memorial_requested
 
 const BG := Color(0.04, 0.05, 0.08, 0.92)
 const TEXT := Color(0.92, 0.94, 1.0)
@@ -64,6 +65,9 @@ func _ready() -> void:
 	_sort_menu.add_theme_font_size_override("font_size", 17)
 	_sort_menu.id_pressed.connect(_on_sort_picked)
 	add_child(_sort_menu)
+	var mem := _button("おもいで", func() -> void: memorial_requested.emit())
+	mem.tooltip_text = "一生を おえた くらげたちの ふりかえり"
+	head.add_child(mem)
 	head.add_child(_button("×", func() -> void: visible = false))
 	_pin_hint = _label("", 14, DIM)
 	vb.add_child(_pin_hint)

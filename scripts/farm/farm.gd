@@ -25,6 +25,7 @@ const FarmSave := preload("res://scripts/farm/farm_save.gd")
 const RescueScript := preload("res://scripts/farm/rescue.gd")
 const ResearchScript := preload("res://scripts/farm/research.gd")
 const ViewerScript := preload("res://scripts/farm/viewer.gd")
+const MemorialScript := preload("res://scripts/farm/memorial.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
 ## 世界の広さ(セル)。画面(480×270)より広く、カメラで拡大縮小・移動して見る。
@@ -237,6 +238,8 @@ var power = PowerScript.new()
 var toys = ToysScript.new()
 ## 雌雄の偏り・絶滅に対する 繁殖の救済。rescue.gd
 var rescue = RescueScript.new()
+## 一生の ふりかえり(墓碑の 記録)
+var memorial = MemorialScript.new()
 ## 研究(はじめは 最低限の物だけ。研究で 使える物が ふえる)
 var research = ResearchScript.new()
 ## 道具の番号 → 研究の 名前
@@ -325,6 +328,11 @@ func _ready() -> void:
 	creatures.setup(sim, CELL)
 	creatures.born.connect(func(c: Creature) -> void:
 		born_count += 1
+		c.begin_life(day)
+		c.note(day, "うまれた")
+		for o in creatures.creatures:
+			if o != c and (o.nickname == c.mother_name or o.nickname == c.father_name):
+				o.note(day, "子どもの %s が うまれた" % c.nickname)
 		sfx.play("born", 1.0, 0.0, 0.3)
 		c.born_day = day
 		population.on_born(c, day)
@@ -337,6 +345,7 @@ func _ready() -> void:
 	creatures.grew.connect(func(c: Creature) -> void:
 		sfx.play("grow", 1.0, 0.0, 0.3)
 		popup("おとなに なった", c.pos, Color(1.2, 1.2, 1.5))
+		c.note(day, "おとなに なった")
 		viewer.notify(c, "%s が おとなに なった" % c.nickname, 1)
 		_research_give(ResearchScript.BONUS_GROW, c.pos))
 	creatures.emoted.connect(func(c: Creature, text: String) -> void:
@@ -349,14 +358,20 @@ func _ready() -> void:
 		sfx.play("died", 1.4, -6.0, 0.3)
 		popup("%s は ポリプに もどった…(%s)" % [c.nickname, c.polyp_why], c.pos, Color(0.8, 1.2, 1.5))
 		popup("思い出を わすれて やりなおす", c.pos + Vector2(0, -12), Color(0.9, 0.9, 1.2))
-		viewer.notify(c, "%s は ポリプに もどった。思い出を わすれて やりなおす" % c.nickname, 3))
+		var rec: Dictionary = memorial.add(c.ended_life, day, "ポリプに もどった(%s)" % c.polyp_why, "polyp")
+		hud.memorial_panel.announce(rec)
+		viewer.notify(c, "%s は ポリプに もどった。%s" % [c.nickname, MemorialScript.epitaph(rec)], 3))
 	creatures.budded.connect(func(c: Creature) -> void:
+		c.begin_life(day)
+		c.note(day, "ポリプから うまれなおした(%d回目の 一生)" % (c.polyp_n + 1))
 		sfx.play("born", 0.9, 0.0, 0.3)
 		popup("%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], c.pos, Color(1.2, 1.4, 1.6))
 		viewer.notify(c, "%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], 3))
 	# けんか
 	creatures.quarrel_started.connect(func(a: Creature, b: Creature, why: String) -> void:
 		quarrels += 1
+		a.note(day, "%s と けんか(%s)" % [b.nickname, why])
+		b.note(day, "%s と けんか(%s)" % [a.nickname, why])
 		sfx.play("ouch", 0.8, -4.0, 0.3)
 		popup("けんか!(%s)" % why, (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.7, 0.7, 0.5))
 		viewer.notify(a, "%s と %s が けんか(%s)" % [a.nickname, b.nickname, why], 2, 2.0))
@@ -368,6 +383,8 @@ func _ready() -> void:
 		add_child(wave))
 	creatures.quarrel_ended.connect(_on_quarrel_ended)
 	creatures.made_up.connect(func(a: Creature, b: Creature) -> void:
+		a.note(day, "%s と なかなおり" % b.nickname)
+		b.note(day, "%s と なかなおり" % a.nickname)
 		sfx.play("ready", 1.2, -4.0, 0.3)
 		popup("なかなおり♡", (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.6, 0.9, 1.3))
 		viewer.caption_only("%s と %s が なかなおり" % [a.nickname, b.nickname]))
@@ -464,6 +481,7 @@ func _ready() -> void:
 	hud.research_panel.research = research
 	hud.research_panel.label_of = func(n: String) -> String: return MaterialDB.all()[MaterialDB.id_of(n)]["label"]
 	hud.research_panel.chosen.connect(_on_research_chosen)
+	hud.memorial_panel.memorial = memorial
 	hud.eco_panel.eco = eco
 	hud.eco_panel.highlight_requested.connect(_on_highlight)
 	hud.evo_panel.population = population
@@ -531,6 +549,7 @@ func _new_game(seed: int = -1) -> void:
 	over = false
 	_dev_used = hud.dev_panel.visible
 	research.reset()
+	memorial.reset()
 	research.dev = hud.dev_panel.visible
 	hud.refresh_locks()
 	if TOOL_KEYS.has(tool) and not research.tool_unlocked(TOOL_KEYS[tool]):
@@ -592,6 +611,8 @@ func _new_game(seed: int = -1) -> void:
 			c.sex = first_sex[n]
 		# はじめの3匹は 若い
 		c.life_t = c.life_max * randf_range(0.0, 0.1)
+		c.begin_life(1)
+		c.note(1, "この水そうに やってきた")
 		population.add_founder(c)
 		n += 1
 	for c in creatures.creatures:
@@ -1218,6 +1239,8 @@ func _rescue_spawn(sexes: Array, cost: float) -> void:
 		c.vel = Vector2(14.0 if left else -14.0, 3.0)
 		c.say("ぷかぁ…", 1.6)
 		population.add_rescued(c, day)
+		c.begin_life(day)
+		c.note(day, "海から ながれついた")
 		sim.push(p, 10.0, 40.0)
 		got.append(c)
 	if got.is_empty():
@@ -1641,6 +1664,11 @@ func wind_text() -> String:
 
 
 func _end_event() -> void:
+	# 出来事を のりこえた(一生の きろく)
+	if EVENTS.has(event_id):
+		for c in creatures.creatures:
+			if not c.dead and not c.polyp:
+				c.note(day, "%sを のりこえた" % EVENTS[event_id][0])
 	event_active = false
 	_ambient_target = _base_ambient
 	_sun_target = 0.0
@@ -1864,13 +1892,41 @@ func _on_died(c: Creature) -> void:
 	elif c.cause == "old":
 		msg = "%s は 寿命を まっとうした(%.1f 日)" % [c.nickname, c.age_days()]
 	popup(msg, c.pos, Color(1.3, 1.2, 0.6))
-	viewer.notify(c.pos, "%s  %s" % [c.nickname, msg] if not msg.contains(c.nickname) else msg, 3, 2.0, 8.0)
+	# 一生の ふりかえり(墓碑)。長く いっしょに いた 仲間は「おわかれ」を おぼえておく
+	var rec: Dictionary = memorial.add(c.life_snapshot(), day, _death_reason(c), "died")
+	hud.memorial_panel.announce(rec)
+	for o in creatures.creatures:
+		if o != c and not o.dead and float(o.company.get(c.nickname, 0.0)) >= 60.0:
+			o.note(day, "%s と おわかれ" % c.nickname)
+	viewer.notify(c.pos, "%s(%s)  %s" % [c.nickname, MemorialScript.dates(rec), MemorialScript.epitaph(rec)], 3, 2.0, 9.0)
 	population.on_died(c, day)
 	sfx.play("died", 1.0, 0.0, 0.3)
 	var wave := Shockwave.new()
 	wave.radius = 30.0
 	wave.position = c.pos * CELL
 	add_child(wave)
+
+
+## 墓碑の「さいご」
+func _death_reason(c: Creature) -> String:
+	match c.cause:
+		"shark":
+			return "サメに 食べられた"
+		"dry":
+			return "ポリプのまま ひからびた"
+		"old":
+			return "寿命を まっとうした"
+	if c.hydration < 0.2:
+		return "水の外で ひからびた"
+	if c.burning_t > 0.0:
+		return "燃えてしまった"
+	if c.temp > c.ph_hot + 6.0:
+		return "暑さに たえられなかった"
+	if c.temp < c.ph_cold - 6.0:
+		return "寒さに たえられなかった"
+	if c.food <= 0.02:
+		return "おなかが すきすぎた"
+	return "力つきた"
 
 
 func _game_over() -> void:
@@ -1949,6 +2005,7 @@ func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 			"eco": { "nutrient": eco.nutrient, "microbes": eco.microbes, "oxygen": eco.oxygen, "history": eco.history.duplicate(true) },
 			"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v.duplicate(),
 			"research": research.to_dict(),
+			"memorial": memorial.to_dict(),
 		},
 	}
 	sim.request_cells(_on_cells_for_save.bind(snap))
@@ -2056,6 +2113,7 @@ func load_game(slot: String) -> bool:
 	eco.history = (e.get("history", {}) as Dictionary).duplicate(true)
 	population.from_dict(b.get("pop", {}))
 	rescue.from_dict(b.get("rescue", {}))
+	memorial.from_array(b.get("memorial", []))
 	# 研究の きろくが ない 古いセーブは ぜんぶ 解放済み
 	if b.has("research"):
 		research.from_dict(b["research"])

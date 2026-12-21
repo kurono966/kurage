@@ -24,6 +24,7 @@ const EcoPanel := preload("res://scripts/farm/eco_panel.gd")
 const EvoPanel := preload("res://scripts/farm/evo_panel.gd")
 const PowerPanel := preload("res://scripts/farm/power_panel.gd")
 const ResearchPanel := preload("res://scripts/farm/research_panel.gd")
+const MemorialPanel := preload("res://scripts/farm/memorial_panel.gd")
 const PANEL_BG := Color(0.04, 0.05, 0.08, 0.82)
 const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
@@ -78,6 +79,8 @@ var _breed_label: Label
 var power_panel: PanelContainer
 ## 研究(research_panel.gd)
 var research_panel: Control
+## 一生の ふりかえり(memorial_panel.gd)
+var memorial_panel: Control
 ## 研究で まだ 使えない 物質・道具:名前 → 解放する 研究の名前(使えるなら "")。KurageFarm が 入れる
 var item_lock: Callable = func(_n: String) -> String: return ""
 var tool_lock: Callable = func(_id: int) -> String: return ""
@@ -317,6 +320,9 @@ func build(materials: Array, categories: Array) -> void:
 	add_child(power_panel)
 	research_panel = ResearchPanel.new()
 	add_child(research_panel)
+	memorial_panel = MemorialPanel.new()
+	add_child(memorial_panel)
+	jelly_list.memorial_requested.connect(memorial_panel.toggle_list)
 	breed_strip = PanelContainer.new()
 	breed_strip.add_theme_stylebox_override("panel", _box(Color(0.04, 0.05, 0.08, 0.75), 6, 6))
 	breed_strip.position = Vector2(24, 112)
@@ -615,6 +621,8 @@ func is_point_over_ui(p: Vector2) -> bool:
 	if power_panel != null and power_panel.is_point_over(p):
 		return true
 	if research_panel != null and research_panel.is_point_over(p):
+		return true
+	if memorial_panel != null and memorial_panel.is_point_over(p):
 		return true
 	for d in _cat_drops:
 		if d.visible and d.get_global_rect().has_point(p):
