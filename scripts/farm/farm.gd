@@ -25,6 +25,7 @@ const FarmSave := preload("res://scripts/farm/farm_save.gd")
 const RescueScript := preload("res://scripts/farm/rescue.gd")
 const ResearchScript := preload("res://scripts/farm/research.gd")
 const ViewerScript := preload("res://scripts/farm/viewer.gd")
+const GlowMusicScript := preload("res://scripts/farm/glow_music.gd")
 const MemorialScript := preload("res://scripts/farm/memorial.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
@@ -217,6 +218,8 @@ var _fx: Node2D
 var mover: RefCounted
 ## 鑑賞モード(H キー。表示を かくして カメラが 見どころを 追う)
 var viewer: Node
+## 光の音(glow_music.gd):くらげが 光るたびに その子の 色の 高さの 音
+var glow_music: Node
 var _strikes: Array[Dictionary] = []   # かみなりの予告 {x, t}
 ## 爆弾低気圧:落ちてくる爆弾 {pos, vel, landed(当たって火がついた), fuse(のこり秒), wet(水に入ってからの のこり秒。-1 = まだ)}
 var _bombs: Array[Dictionary] = []
@@ -466,6 +469,8 @@ func _ready() -> void:
 	mover = MoverScript.new(self)
 	viewer = ViewerScript.new(self)
 	add_child(viewer)
+	glow_music = GlowMusicScript.new()
+	add_child(glow_music)
 	_fx.draw.connect(_draw_fx)
 	add_child(_fx)
 
@@ -690,6 +695,7 @@ func _process(delta: float) -> void:
 	var real_delta := delta / maxf(Engine.time_scale, 0.01)
 	_update_camera(real_delta)
 	viewer.update(real_delta)
+	glow_music.update(real_delta, creatures.creatures, _view_cells(), 1.0 - daylight(), viewer.on)
 	var cell := _mouse_cell()
 	_update_input(real_delta, cell)
 	creatures.set_grab_target(cell)
@@ -854,6 +860,12 @@ func _update_phase() -> void:
 	var ph := phase_name()
 	sim.night = 1.0 - daylight()
 	sim.dusk = dusk_glow()
+	# 深さの光:水面から 底へ むかって 暗く 青く(描画だけ)
+	sim.deep = 1.0
+	sim.deep_surf = water_top
+	sim.deep_bottom = floor_y
+	sim.deep_left = tank_l
+	sim.deep_right = tank_r
 	creatures.night = 1.0 - daylight()
 	eco.daylight = daylight()
 	if ph == _last_phase:
@@ -2263,6 +2275,8 @@ func _viewing_input(event: InputEvent) -> void:
 				_cycle_speed()
 			KEY_M:
 				Sfx.toggle_mute()
+			KEY_N:
+				_toggle_glow_music()
 			KEY_F11:
 				var fs := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN
 				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if fs else DisplayServer.WINDOW_MODE_FULLSCREEN)
@@ -2426,6 +2440,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_M:
 				var muted := Sfx.toggle_mute()
 				popup("音:オフ" if muted else "音:オン", _mouse_cell(), Color(1.2, 1.2, 1.4))
+			KEY_N:
+				_toggle_glow_music()
 			KEY_F11:
 				var fs := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN
 				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if fs else DisplayServer.WINDOW_MODE_FULLSCREEN)
@@ -3103,6 +3119,21 @@ func _clamp_camera() -> void:
 
 func _mouse_cell() -> Vector2:
 	return get_global_mouse_position() / CELL
+
+
+## N キー:光の音を 消す / 戻す
+func _toggle_glow_music() -> void:
+	var muted: bool = GlowMusicScript.toggle_mute()
+	if viewer.on:
+		viewer.caption_only("光の音:" + ("オフ" if muted else "オン"))
+	else:
+		popup("光の音:オフ" if muted else "光の音:オン", _mouse_cell(), Color(1.0, 1.2, 1.5))
+
+
+## 画面に 見えている 範囲(セル)
+func _view_cells() -> Rect2:
+	var half := get_viewport_rect().size * 0.5 / cam.zoom.x / CELL
+	return Rect2(cam.position / CELL - half, half * 2.0)
 
 
 # ---------------- 表示 ----------------

@@ -48,7 +48,12 @@ layout(set = 0, binding = 17, std430) restrict readonly buffer Current { vec2 v[
 //   bit 0-9:水面(光が最初に液体に入る行)  10-19:光が止まる行(固体・粉)  20-29:最初のガラスの行(1023 = なし)
 // night:夜の暗さ(0 = 昼 / 1 = 夜)、dusk:朝焼け・夕焼けの強さ(0..1)。どちらも 0 なら いつもの絵(タイトル・ラボ)
 // hl:点滅させる物質の番号(0 = なし。生態系の帯などで えらんだ物を 画面で さがしやすくする)
-layout(set = 0, binding = 18, std430) restrict buffer Sun { float power; float night; float dusk; float hl; uint col[]; } sunb;
+// deep:水そうの 深さの光の 強さ(0 = なし。牧場だけ 1)。surf・bottom:水面と 底の 行、tl・tr:水そうの 左右の 列
+layout(set = 0, binding = 18, std430) restrict buffer Sun {
+	float power; float night; float dusk; float hl;
+	float deep; float surf; float bottom; float tl; float tr; float pad0; float pad1; float pad2;
+	uint col[];
+} sunb;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 size;
@@ -2192,6 +2197,37 @@ void pass_sun(int x) {
 	sunb.col[x] = min(ytop, 1022u) | (min(ystop, 1022u) << 10u) | (yglass << 20u);
 }
 
+// ---- 深さの光(牧場の 水そう) ----
+// 水面からの 深さ 0..1(水の上・水そうの外は -1)。列に 水面が 見つかれば その行、なければ 水そうの 水面
+float tank_depth(ivec2 p) {
+	if (sunb.deep <= 0.0) return -1.0;
+	float x = float(p.x);
+	if (x < sunb.tl || x >= sunb.tr) return -1.0;
+	float surf = sunb.surf;
+	uint sc = sunb.col[p.x];
+	int ytop = int(sc & 1023u);
+	int ystop = int((sc >> 10u) & 1023u);
+	if (ytop < ystop) surf = float(ytop);
+	if (float(p.y) < surf || p.y > int(sunb.bottom) + 1) return -1.0;
+	return clamp((float(p.y) - surf) / max(sunb.bottom - sunb.surf, 8.0), 0.0, 1.0);
+}
+
+// 水面で 曲がった 日の光が 底に 落とす 網目(セルごとに 決まるので ドットの 模様になる)
+float caustic_net(ivec2 p) {
+	vec2 q = vec2(p) * 0.12;
+	float t = pc.time * 0.5;
+	float a = sin(q.x + sin(q.y * 0.7 + t) * 1.7 + t * 0.9);
+	float b = sin(q.y * 0.9 - t * 0.7 + sin(q.x * 0.8 - t * 0.6) * 1.7);
+	return pow(1.0 - abs(a + b) * 0.5, 4.0);
+}
+
+// 水の中に 差しこむ 光の すじ(少し ななめ。ゆっくり ゆれる)
+float light_shaft(ivec2 p) {
+	float x = float(p.x) + float(p.y) * 0.3;
+	float s = sin(x * 0.043 + pc.time * 0.11) * sin(x * 0.019 - pc.time * 0.06 + 1.3);
+	return smoothstep(0.45, 1.0, s);
+}
+
 void pass_render(ivec2 p) {
 	uvec2 cell = dst.cells[idx(p)];
 	uint m = c_mat(cell);
@@ -2355,7 +2391,34 @@ void pass_render(ivec2 p) {
 		}
 		// 朝・昼・夕方・夜の明るさ(生き物は 少し 明るめに残す)。夜は まわりの光の照り返しを 少し足す
 		vec3 a2 = style == ST_SPRITE ? mix(amb, vec3(1.0), 0.45) : amb;
-		col = col * a2 + light * 0.35 * night + emit;
+		float lk = 0.35;
+		// 深さの光:深いほど 暗く 青く(夜は もっと 暗く、くらげの 光が 水そうを 照らす)。
+		// 昼は 水面の ゆらめきが 底・岩・水草・生き物の 上の面に 網目の光を 落とし、水の中には 光の すじ
+		float dd = tank_depth(p);
+		if (dd >= 0.0) {
+			float k = clamp(sunb.deep, 0.0, 1.0);
+			float dk2 = dd * k * (style == ST_SPRITE ? 0.5 : 1.0);
+			a2 *= mix(vec3(1.0), mix(vec3(0.6, 0.75, 0.95), vec3(0.22, 0.30, 0.5), night), dk2);
+			float day = (1.0 - night) * k;
+			if (day > 0.01) {
+				if (style == ST_LIQUID) {
+					col *= 1.0 - 0.25 * dd * k;
+					col += vec3(0.55, 0.75, 0.95) * light_shaft(p) * 0.09 * day * (1.0 - dd * 0.7);
+				} else {
+					// 上 5 セルの どこかが 水なら、光が とどく 面(近いほど 強く)
+					float reach = 0.0;
+					for (int k2 = 1; k2 <= 5; k2++) {
+						uint q = mat_at(p - gv * k2);
+						if (q == BOUNDARY) break;
+						if (beh(q) == BEH_LIQUID) { reach = 1.0 - float(k2 - 1) / 5.0; break; }
+						if (q != m) break;
+					}
+					if (reach > 0.0) col *= 1.0 + caustic_net(p) * 1.3 * reach * day * mix(1.0, 0.7, dd);
+				}
+			}
+			lk = mix(0.35, 0.6, k);
+		}
+		col = col * a2 + light * lk * night + emit;
 	}
 
 	// えらんだ物質を 点滅させる(まわり 1 セルも 少し光らせて、小さな つぶでも 見つけやすく)

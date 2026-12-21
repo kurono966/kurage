@@ -4,10 +4,12 @@ extends Node
 ## 使い方:シーンに add_child して play("名前")。同じ音が短い間に何度も鳴らないよう、音ごとに間隔をあける。
 ## M キーで全体の音を消す / 戻す(AudioServer の Master をミュート)。
 ## 音量はタイトル画面・ポーズ画面のスライダーで変えられ、user://settings.cfg に保存される。
+## 効果音は「Sfx」バスで 鳴らし、音量は そのバスに かける(光の音など ほかの音の 音量と 別に 決められる)。
 
 const RATE := 22050
 const VOICES := 12
 const SETTINGS_PATH := "user://settings.cfg"
+const BUS := "Sfx"
 ## はじめての起動時の音量(元の音が大きめなので半分から)
 const DEFAULT_VOLUME := 0.5
 
@@ -29,6 +31,7 @@ func _ready() -> void:
 		_build_all()
 	for i in VOICES:
 		var p := AudioStreamPlayer.new()
+		p.bus = BUS
 		p.volume_db = -4.0
 		add_child(p)
 		_players.append(p)
@@ -50,7 +53,7 @@ func play(name: String, pitch: float = 1.0, vol_db: float = 0.0, gap: float = 0.
 	p.play()
 
 
-## 効果音の音量(0〜1)。Master バスの音量として使い、user://settings.cfg に保存する。
+## 効果音の音量(0〜1)。Sfx バスの音量として使い、user://settings.cfg に保存する。
 static func get_volume() -> float:
 	_load_settings()
 	return _volume
@@ -77,17 +80,33 @@ static func _load_settings() -> void:
 
 
 static func _apply_volume() -> void:
-	var bus := AudioServer.get_bus_index("Master")
+	var bus := AudioServer.get_bus_index(BUS)
+	if bus < 0:
+		AudioServer.add_bus()
+		bus = AudioServer.bus_count - 1
+		AudioServer.set_bus_name(bus, BUS)
+		AudioServer.set_bus_send(bus, "Master")
 	AudioServer.set_bus_volume_db(bus, linear_to_db(_volume) if _volume > 0.001 else -80.0)
 
 
 ## 「効果音 [スライダー] 50%」の行を作る。sfx を渡すと、つまみを離したときに試し音を鳴らす。
 static func volume_slider(sfx: Sfx = null, font_size: int = 20, width: float = 320.0) -> HBoxContainer:
+	var release := Callable()
+	if sfx != null:
+		release = func() -> void:
+			if is_instance_valid(sfx):
+				sfx.play("click", 1.0, 0.0, 0.0)
+	return slider_row("効果音の音量", get_volume(), func(v: float) -> void: set_volume(v), release, font_size, width)
+
+
+## 「名前 [スライダー] 50%」の行。value は 0〜1。on_change(0〜1) は 動かすたび、on_release は つまみを 離した時
+static func slider_row(title: String, value: float, on_change: Callable, on_release: Callable = Callable(),
+		font_size: int = 20, width: float = 320.0) -> HBoxContainer:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", 12)
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
 	var name_l := Label.new()
-	name_l.text = "効果音の音量"
+	name_l.text = title
 	name_l.add_theme_font_size_override("font_size", font_size)
 	name_l.add_theme_color_override("font_color", Color(0.85, 0.87, 0.95))
 	row.add_child(name_l)
@@ -95,7 +114,7 @@ static func volume_slider(sfx: Sfx = null, font_size: int = 20, width: float = 3
 	s.min_value = 0.0
 	s.max_value = 100.0
 	s.step = 5.0
-	s.value = round(get_volume() * 100.0)
+	s.value = round(value * 100.0)
 	s.custom_minimum_size = Vector2(width, 28)
 	s.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	s.focus_mode = Control.FOCUS_NONE
@@ -118,10 +137,9 @@ static func volume_slider(sfx: Sfx = null, font_size: int = 20, width: float = 3
 	row.add_child(val_l)
 	s.value_changed.connect(func(v: float) -> void:
 		val_l.text = "%d%%" % int(v)
-		set_volume(v / 100.0))
-	s.drag_ended.connect(func(_changed: bool) -> void:
-		if sfx != null and is_instance_valid(sfx):
-			sfx.play("click", 1.0, 0.0, 0.0))
+		on_change.call(v / 100.0))
+	if on_release.is_valid():
+		s.drag_ended.connect(func(_changed: bool) -> void: on_release.call())
 	return row
 
 

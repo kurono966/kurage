@@ -175,7 +175,7 @@ var current: PackedFloat32Array = PackedFloat32Array()
 var current_active: bool = false
 var _current_was_on: bool = false
 var _cur_buf: RID
-## 日ざし(sand_sim.glsl の Sun):先頭 16 バイトに強さ、そのあと列ごとの光の届き方
+## 日ざし(sand_sim.glsl の Sun):先頭 48 バイトに強さ・空・深さの光、そのあと列ごとの光の届き方
 var _sun_buf: RID
 var _sun_sent: float = -1.0
 ## 日ざしの強さ:水面が1ステップに温まる度数(0 = なし。あつい日に 0.05〜0.1 くらい)
@@ -184,6 +184,13 @@ var sun_power: float = 0.0
 var night: float = 0.0
 var dusk: float = 0.0
 var _sky_sent := Vector2(-1.0, -1.0)
+## 深さの光(描画だけ。牧場が 入れる):強さ 0..1(0 = なし)、水面と 底の 行、水そうの 左右の 列
+var deep: float = 0.0
+var deep_surf: float = 0.0
+var deep_bottom: float = 0.0
+var deep_left: float = 0.0
+var deep_right: float = 0.0
+var _deep_sent := PackedFloat32Array()
 ## 画面で 点滅させる 物質の番号(0 = なし)
 var highlight_mat: int = 0
 var _hl_sent: int = -1
@@ -470,7 +477,7 @@ func _rt_init() -> void:
 	_blog_buf = _zero_buffer(32)
 	_sup_buf = _rd.storage_buffer_create(width * height * 4, _support_init())
 	_cur_buf = _zero_buffer(_current_size() * 8)
-	_sun_buf = _zero_buffer(16 + width * 4)
+	_sun_buf = _zero_buffer(48 + width * 4)
 	_body_mat = MaterialDB.id_of("body")
 
 	# _sets[k]: binding0 = _cells[k](現在), binding1 = _cells[1-k](次)
@@ -531,11 +538,16 @@ func _rt_frame(params: Dictionary) -> void:
 		_rd.buffer_clear(_cur_buf, 0, _current_size() * 8)
 	var sun: float = params["sun"]
 	var sky := Vector2(night, dusk)
-	if sun != _sun_sent or absf(sky.x - _sky_sent.x) > 0.002 or absf(sky.y - _sky_sent.y) > 0.002 or highlight_mat != _hl_sent:
+	var dp := PackedFloat32Array([deep, deep_surf, deep_bottom, deep_left, deep_right, 0.0, 0.0, 0.0])
+	if sun != _sun_sent or absf(sky.x - _sky_sent.x) > 0.002 or absf(sky.y - _sky_sent.y) > 0.002 or highlight_mat != _hl_sent \
+			or dp != _deep_sent:
 		_sun_sent = sun
 		_sky_sent = sky
 		_hl_sent = highlight_mat
-		var sb := PackedFloat32Array([sun, sky.x, sky.y, float(highlight_mat)]).to_byte_array()
+		_deep_sent = dp
+		var head := PackedFloat32Array([sun, sky.x, sky.y, float(highlight_mat)])
+		head.append_array(dp)
+		var sb := head.to_byte_array()
 		_rd.buffer_update(_sun_buf, 0, sb.size(), sb)
 	_rd.buffer_clear(_stat_buf, 0, MaterialDB.MAX_MATERIALS * 4)
 	# 物質の値の書きかえ(生態系が 確率を変える。set_material_value)
@@ -593,8 +605,8 @@ func _rt_frame(params: Dictionary) -> void:
 			or params["current_on"]
 
 	var steps: int = params["steps"]
-	# 日ざし:列ごとに光の届き方を調べる(1フレームに1回)
-	if sun > 0.0:
+	# 日ざし:列ごとに光の届き方を調べる(1フレームに1回。深さの光も 列ごとの 水面を 使う)
+	if sun > 0.0 or deep > 0.0:
 		_dispatch(cl, PASS_SUN, Vector2i.ZERO, frame, params, ceili(width / float(GROUP)), 1)
 	for s in steps:
 		var f: int = frame * 8 + s
