@@ -24,6 +24,7 @@ const CleanersScript := preload("res://scripts/creatures/cleaners.gd")
 const FarmSave := preload("res://scripts/farm/farm_save.gd")
 const RescueScript := preload("res://scripts/farm/rescue.gd")
 const ResearchScript := preload("res://scripts/farm/research.gd")
+const ViewerScript := preload("res://scripts/farm/viewer.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
 ## 世界の広さ(セル)。画面(480×270)より広く、カメラで拡大縮小・移動して見る。
@@ -213,6 +214,8 @@ var _tent_best_ever: float = 0.0
 var _fx: Node2D
 ## うごかすツール(範囲を えらんで 物質を うごかす)
 var mover: RefCounted
+## 鑑賞モード(H キー。表示を かくして カメラが 見どころを 追う)
+var viewer: Node
 var _strikes: Array[Dictionary] = []   # かみなりの予告 {x, t}
 ## 爆弾低気圧:落ちてくる爆弾 {pos, vel, landed(当たって火がついた), fuse(のこり秒), wet(水に入ってからの のこり秒。-1 = まだ)}
 var _bombs: Array[Dictionary] = []
@@ -326,6 +329,7 @@ func _ready() -> void:
 		c.born_day = day
 		population.on_born(c, day)
 		popup("赤ちゃん!(%s)" % ("男の子" if c.sex == Creature.Sex.MALE else "女の子"), c.pos, Color(1.5, 0.9, 1.3))
+		viewer.notify(c, "%s が うまれた(%s)" % [c.nickname, "男の子" if c.sex == Creature.Sex.MALE else "女の子"], 3)
 		if c.rare_look() != "":
 			popup("めずらしい! %sの赤ちゃん" % c.rare_look(), c.pos + Vector2(0, -12), Color(1.6, 1.4, 0.6))
 		_check_tent_record(c)
@@ -333,6 +337,7 @@ func _ready() -> void:
 	creatures.grew.connect(func(c: Creature) -> void:
 		sfx.play("grow", 1.0, 0.0, 0.3)
 		popup("おとなに なった", c.pos, Color(1.2, 1.2, 1.5))
+		viewer.notify(c, "%s が おとなに なった" % c.nickname, 1)
 		_research_give(ResearchScript.BONUS_GROW, c.pos))
 	creatures.emoted.connect(func(c: Creature, text: String) -> void:
 		if EMOTE_SFX.has(text):
@@ -343,15 +348,18 @@ func _ready() -> void:
 	creatures.reverted.connect(func(c: Creature) -> void:
 		sfx.play("died", 1.4, -6.0, 0.3)
 		popup("%s は ポリプに もどった…(%s)" % [c.nickname, c.polyp_why], c.pos, Color(0.8, 1.2, 1.5))
-		popup("思い出を わすれて やりなおす", c.pos + Vector2(0, -12), Color(0.9, 0.9, 1.2)))
+		popup("思い出を わすれて やりなおす", c.pos + Vector2(0, -12), Color(0.9, 0.9, 1.2))
+		viewer.notify(c, "%s は ポリプに もどった。思い出を わすれて やりなおす" % c.nickname, 3))
 	creatures.budded.connect(func(c: Creature) -> void:
 		sfx.play("born", 0.9, 0.0, 0.3)
-		popup("%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], c.pos, Color(1.2, 1.4, 1.6)))
+		popup("%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], c.pos, Color(1.2, 1.4, 1.6))
+		viewer.notify(c, "%s が また くらげに なった(%d回目の 一生)" % [c.nickname, c.polyp_n + 1], 3))
 	# けんか
 	creatures.quarrel_started.connect(func(a: Creature, b: Creature, why: String) -> void:
 		quarrels += 1
 		sfx.play("ouch", 0.8, -4.0, 0.3)
-		popup("けんか!(%s)" % why, (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.7, 0.7, 0.5)))
+		popup("けんか!(%s)" % why, (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.7, 0.7, 0.5))
+		viewer.notify(a, "%s と %s が けんか(%s)" % [a.nickname, b.nickname, why], 2, 2.0))
 	creatures.quarrel_hit.connect(func(a: Creature, b: Creature, at: Vector2, dmg: float) -> void:
 		sfx.play("whip", randf_range(1.2, 1.4), -6.0, 0.05)
 		var wave := Shockwave.new()
@@ -361,7 +369,8 @@ func _ready() -> void:
 	creatures.quarrel_ended.connect(_on_quarrel_ended)
 	creatures.made_up.connect(func(a: Creature, b: Creature) -> void:
 		sfx.play("ready", 1.2, -4.0, 0.3)
-		popup("なかなおり♡", (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.6, 0.9, 1.3)))
+		popup("なかなおり♡", (a.pos + b.pos) / 2.0 + Vector2(0, -14), Color(1.6, 0.9, 1.3))
+		viewer.caption_only("%s と %s が なかなおり" % [a.nickname, b.nickname]))
 
 	current = CurrentField.new(WORLD)
 	creatures.current_field = current
@@ -438,6 +447,8 @@ func _ready() -> void:
 	# うごかすツールの かげ(ドット)を くっきり
 	_fx.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	mover = MoverScript.new(self)
+	viewer = ViewerScript.new(self)
+	add_child(viewer)
 	_fx.draw.connect(_draw_fx)
 	add_child(_fx)
 
@@ -657,6 +668,7 @@ func _process(delta: float) -> void:
 	# カメラと操作は 速さを上げても ふつうの速さ(Engine.time_scale で のびた分を もどす)
 	var real_delta := delta / maxf(Engine.time_scale, 0.01)
 	_update_camera(real_delta)
+	viewer.update(real_delta)
 	var cell := _mouse_cell()
 	_update_input(real_delta, cell)
 	creatures.set_grab_target(cell)
@@ -672,7 +684,7 @@ func _process(delta: float) -> void:
 	if hud.dev_panel.visible:
 		hud.dev_panel.set_info(_dev_info())
 	creatures.hovered = creatures.creature_at(cell, 4.0) if tool == Tool.GRAB else null
-	creatures.inspected = creatures.creature_at(cell, 3.0) if not hud.mouse_over_ui() else null
+	creatures.inspected = creatures.creature_at(cell, 3.0) if not hud.mouse_over_ui() and not viewer.on else null
 	# マウスを乗せた生き物の上に、ステータスで チェックした項目も出す
 	creatures.inspect_lines = hud.creature_panel.creature_pin_lines(creatures.inspected) if creatures.inspected != null else PackedStringArray()
 	var sh: Dictionary = sharks.shark_at(cell) if creatures.inspected == null and not hud.mouse_over_ui() else {}
@@ -832,13 +844,16 @@ func _update_phase() -> void:
 	match ph:
 		"evening":
 			hud.toast("夕方になった", PHASE_COL[ph])
+			viewer.caption_only("夕方になった")
 		"night":
 			hud.toast("夜になった  くらげたちは ねむくなる", PHASE_COL[ph])
+			viewer.caption_only("夜になった  くらげたちは ねむくなる")
 			for c in creatures.creatures:
 				if c.state == Creature.State.SWIM and c.submerged > 0.8 and randf() < 0.5:
 					c.say("おやすみ…", 1.5)
 		"morning":
 			# 朝は 新しい日の はじまり(バナーは 日が かわった時に 出る)
+			viewer.caption_only("%d日目の 朝" % day)
 			for c in creatures.creatures:
 				if c.state == Creature.State.SWIM and randf() < 0.3:
 					c.say("おはよ〜", 1.5)
@@ -856,6 +871,7 @@ func _start_event() -> void:
 	_event_timer = 0.0
 	var e: Array = EVENTS[event_id]
 	hud.banner(e[0] + "!", e[1], e[2], 2.0)
+	viewer.notify(Vector2((tank_l + tank_r) * 0.5, (tank_top + floor_y) * 0.5 - 10.0), "%s!  %s" % [e[0], String(e[1]).get_slice("。", 0)], 3, 0.9, 10.0)
 	sfx.play("event")
 	match event_id:
 		"heat":
@@ -1848,6 +1864,7 @@ func _on_died(c: Creature) -> void:
 	elif c.cause == "old":
 		msg = "%s は 寿命を まっとうした(%.1f 日)" % [c.nickname, c.age_days()]
 	popup(msg, c.pos, Color(1.3, 1.2, 0.6))
+	viewer.notify(c.pos, "%s  %s" % [c.nickname, msg] if not msg.contains(c.nickname) else msg, 3, 2.0, 8.0)
 	population.on_died(c, day)
 	sfx.play("died", 1.0, 0.0, 0.3)
 	var wave := Shockwave.new()
@@ -1857,6 +1874,7 @@ func _on_died(c: Creature) -> void:
 
 
 func _game_over() -> void:
+	_set_viewing(false)
 	over = true
 	_painting = false
 	_erasing = false
@@ -2151,6 +2169,68 @@ static func load_best() -> Vector2i:
 	return Vector2i(cfg.get_value("farm", "days", 0), cfg.get_value("farm", "pop", 0))
 
 
+# ---------------- 鑑賞モード ----------------
+
+func _set_viewing(v: bool) -> void:
+	if v == viewer.on:
+		return
+	if v:
+		_select(null)
+		_set_highlight("")
+		_painting = false
+		_erasing = false
+		_shape_anchor = null
+		mover.cancel()
+		creatures.release()
+		sharks.release()
+		crabs.release()
+		cleaners.release()
+		hud.visible = false
+		current_view.show_arrows = false
+		viewer.enter()
+	else:
+		viewer.exit()
+		hud.visible = true
+	sfx.play("click")
+
+
+## 鑑賞モードの 操作:H・Esc で もどる、T・M・F11 は ふだんどおり。左クリックで その子を 追う、右クリックで 次の 見どころ。
+## ホイール・ドラッグ(左/中)で 自分で 見る(しばらく さわらないと 自動に もどる)
+func _viewing_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo:
+		match (event as InputEventKey).physical_keycode:
+			KEY_H, KEY_ESCAPE:
+				_set_viewing(false)
+			KEY_T:
+				_cycle_speed()
+			KEY_M:
+				Sfx.toggle_mute()
+			KEY_F11:
+				var fs := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN
+				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED if fs else DisplayServer.WINDOW_MODE_FULLSCREEN)
+			KEY_Z:
+				viewer.skip()
+		return
+	if not event is InputEventMouseButton:
+		return
+	var e := event as InputEventMouseButton
+	if e.pressed and (e.button_index == MOUSE_BUTTON_WHEEL_UP or e.button_index == MOUSE_BUTTON_WHEEL_DOWN):
+		zoom_at(cam.zoom.x * (ZOOM_STEP if e.button_index == MOUSE_BUTTON_WHEEL_UP else 1.0 / ZOOM_STEP), get_global_mouse_position())
+		viewer.manual()
+	elif e.button_index == MOUSE_BUTTON_LEFT or e.button_index == MOUSE_BUTTON_MIDDLE:
+		if e.pressed:
+			_pan_anchor = get_global_mouse_position()
+			_mid_click = get_viewport().get_mouse_position()
+		else:
+			_pan_anchor = null
+			# 動かさずに はなした = クリック:その子を 追う(何もない所なら 自動に もどる)
+			if _mid_click != null and (_mid_click as Vector2).distance_to(get_viewport().get_mouse_position()) <= MID_CLICK_SLOP and e.button_index == MOUSE_BUTTON_LEFT:
+				viewer.lock_on(creatures.creature_at(_mouse_cell(), 5.0))
+			_mid_click = null
+	elif e.button_index == MOUSE_BUTTON_RIGHT and e.pressed:
+		viewer.skip()
+
+
 # ---------------- 研究 ----------------
 
 func _lock_name(ok: bool, p: Dictionary) -> String:
@@ -2183,6 +2263,7 @@ func _research_finished(id: String) -> void:
 		return
 	var p := ResearchScript.project(id)
 	hud.refresh_locks()
+	viewer.caption_only("研究 完了:%s" % p["name"])
 	hud.banner("研究 完了!  %s" % p["name"], "使えるようになった:" + ResearchScript.unlock_names(p, hud.research_panel.label_of) + "   (K:次の研究を えらぶ)",
 			Color(0.7, 1.4, 1.0), 3.5)
 	sfx.play("grow", 1.3, -2.0)
@@ -2251,6 +2332,9 @@ func _cost_of(n: String) -> float:
 # ---------------- 入力 ----------------
 
 func _unhandled_input(event: InputEvent) -> void:
+	if viewer.on:
+		_viewing_input(event)
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		var key := (event as InputEventKey).physical_keycode
 		match key:
@@ -2270,6 +2354,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_K:
 				hud.research_panel.toggle()
 				sfx.play("click")
+			KEY_H:
+				if not (_paused or over):
+					_set_viewing(true)
 			KEY_O:
 				hud.eco_panel.toggle()
 				sfx.play("click")
@@ -2620,7 +2707,7 @@ func _on_shape_tested(count: int) -> void:
 
 
 func _update_input(delta: float, cell: Vector2) -> void:
-	var allow := not _paused and not over
+	var allow: bool = not _paused and not over and not viewer.on
 	_painting = _painting and allow and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
 	_erasing = _erasing and allow and tool == Tool.ERASE and (Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT) or
 			Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT))
@@ -2698,7 +2785,7 @@ func _update_current(dt: float, cell: Vector2) -> void:
 	else:
 		_current_prev = null
 	current.step(dt)
-	current_view.show_arrows = tool == Tool.CURRENT
+	current_view.show_arrows = tool == Tool.CURRENT and not viewer.on
 	sim.current = current.v
 	sim.current_active = current.is_active()
 
@@ -2911,7 +2998,9 @@ func zoom_at(z: float, pivot: Vector2) -> void:
 
 func _update_camera(delta: float) -> void:
 	if _pan_anchor != null:
-		if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE):
+		if viewer.on:
+			viewer.manual()
+		if Input.is_mouse_button_pressed(MOUSE_BUTTON_MIDDLE) or (viewer.on and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)):
 			# つかんだ所がマウスについてくるように動かす
 			cam.position += (_pan_anchor as Vector2) - get_global_mouse_position()
 		else:
@@ -2931,6 +3020,8 @@ func _update_camera(delta: float) -> void:
 		dir.y += 1.0
 	if dir != Vector2.ZERO:
 		cam.position += dir.normalized() * PAN_SPEED / cam.zoom.x * delta
+		if viewer.on:
+			viewer.manual()
 		# 自分で動かしたら追いかけるのをやめる
 		if _follow:
 			_follow = false
@@ -3071,6 +3162,9 @@ func _draw_fx() -> void:
 
 
 func popup(text: String, cell: Vector2, col: Color) -> void:
+	# 鑑賞モードでは 出さない(字幕が かわりに 出る)
+	if viewer != null and viewer.on:
+		return
 	var l := Label.new()
 	l.text = text
 	l.add_theme_font_size_override("font_size", 22)
@@ -3101,7 +3195,7 @@ func _update_shake(delta: float) -> void:
 func _update_cursor() -> void:
 	var mouse := get_global_mouse_position()
 	var cur := brush_cursor as BrushCursor
-	cur.visible = not hud.mouse_over_ui() and not over
+	cur.visible = not hud.mouse_over_ui() and not over and not viewer.on
 	cur.position = mouse
 	cur.kind = BrushCursor.Kind.BRUSH
 	cur.erase = _erasing or tool == Tool.ERASE or (_shape_anchor != null and _shape_erase)
