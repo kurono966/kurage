@@ -434,6 +434,9 @@ void pass_brush(ivec2 p) {
 	// 気体の上には何でも、液体の上には液体以外を置ける(水の中にエサや砂を置けるように)
 	bool can_place = cm == 0u || (beh(cm) == BEH_GAS && beh(m) != BEH_GAS)
 			|| (beh(cm) == BEH_LIQUID && beh(m) != BEH_LIQUID && beh(m) != BEH_GAS);
+	// flags bit8: 粉・石つぶも 上書きする(かべを なおす時。くずれた がれきや 砂が つまっていても 置ける)
+	if ((pc.brush_flags & 256) != 0 && cm != BOUNDARY && (beh(cm) == BEH_POWDER || beh(cm) == BEH_HEAVY) && beh(m) == BEH_STATIC)
+		can_place = true;
 	if (!can_place) return;
 	if ((pc.brush_flags & 1) == 0 && rnd(p, 11u) > mp(m, F_MISC).x) return;
 	// flags bit6: 液体の中に置く時は、その液体を 上へ おしのける(上書きして 消さない。くらげが出す マリンスノーなど)。

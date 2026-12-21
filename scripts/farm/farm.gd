@@ -55,7 +55,7 @@ const LIGHTNING_DAMAGE := 600
 ## 避雷針:まわりより高く突き出た金属は、先端から 45° の円すいの中に落ちるかみなりを引き寄せる(左右は最大この距離まで)
 const ROD_REACH := 80.0
 
-enum Tool { MATERIAL, ERASE, GRAB, INSPECT, CURRENT, MOVE }
+enum Tool { MATERIAL, ERASE, GRAB, INSPECT, CURRENT, MOVE, REPAIR }
 
 ## [物質名, 1セルあたりのインク]
 const MATERIALS := [
@@ -96,6 +96,15 @@ const CURRENT_RADIUS := 16.0    # ブラシの太さ × 3 を足す(ふつうの
 const CURRENT_DRAG_MIN := 1.5   # これより ゆっくりのマウスの動きは 向きを変えない(手ぶれ)
 const CURRENT_GRIP := 30.0      # 押した所の流れが ねらいの速さに 近づく速さ(1 秒あたり)
 const INK_LOCK_TIME := 1.0     # インクが 0 になったら、この秒数は置くのも消すのもできない
+## なおすツール:もどした かべ 1 セルの インク(金属を 置くより 安い)
+const REPAIR_COST := 0.5
+## こさめ:出来事の ない 日の この時刻に、水が はじめの 量の DRIZZLE_LOW より 少なければ DRIZZLE_CHANCE で ふる。
+## DRIZZLE_LEN 秒 または はじめの 量の DRIZZLE_STOP まで もどったら やむ
+const DRIZZLE_START := 30.0
+const DRIZZLE_LEN := 20.0
+const DRIZZLE_LOW := 0.95
+const DRIZZLE_STOP := 0.98
+const DRIZZLE_CHANCE := 0.75
 ## 置く音の高さ(物質ごと)
 const PLACE_PITCH := { "food": 1.3, "plankton": 1.5, "water": 0.85, "alcohol": 1.1, "leaf": 1.4, "plant": 1.25, "sand": 1.0, "wood": 0.9, "stone": 0.7,
 		"ice": 1.5, "metal": 1.8, "glass": 1.65, "mesh": 1.7, "lava": 0.6, "bedrock": 0.55, "fire": 0.75, "oil": 0.8 }
@@ -259,8 +268,20 @@ var _diag_alerted: Dictionary = {}     ## しんだんの id → 知らせた �
 var _love_low: bool = false            ## ときめきの ブレーキが 強く きいている(観察ノートに 書いた)
 var _love_changed: float = -999.0      ## さいごに _love_low が かわった 時(ゲームの 秒)
 var _game_time: float = 0.0
-## 水もれ・地震で あいた 穴 [[セル, 大きさ]](ふさがれたか しんだんで しらべる)
+## 水もれ・地震で あいた 穴 [[セル, 大きさ, あいた 時(ゲームの 秒)]](ふさがれたか しんだんで しらべる)
 var holes: Array = []
+## なおすツール:押している間、カーソルの まわりの もとの かべを 金属で もどす
+var _repairing: bool = false
+## こさめ:はじめの 水の 量(へっていれば、出来事の ない 日に こさめで 少し もどる)・のこり時間・ふった 日・ふる前の 水
+var _water_full: float = 0.0
+var _drizzle_left: float = 0.0
+var _drizzle_t: float = 0.0
+var _drizzle_day: int = -1
+var _drizzle_from: int = 0
+## 穴の 印(_update_holes が 0.25 秒ごとに しらべる)・ロードの すぐ後は「なおった」を 出さない
+var _open_holes: Array = []
+var _holes_t: float = 0.0
+var _holes_quiet_t: float = 0.0
 ## 発見「光の 合唱」・「夜の 水そう」を 見はる 時間
 var _find_t: float = 0.0
 var _night_watch_t: float = 0.0
@@ -272,7 +293,7 @@ var _hand_anchor := Vector2.ZERO
 var _hand_still_t: float = 0.0
 var _hand_feed_t: float = 0.0
 ## 道具の番号 → 研究の 名前
-const TOOL_KEYS := { Tool.ERASE: "erase", Tool.GRAB: "grab", Tool.INSPECT: "inspect", Tool.CURRENT: "current", Tool.MOVE: "move" }
+const TOOL_KEYS := { Tool.ERASE: "erase", Tool.GRAB: "grab", Tool.INSPECT: "inspect", Tool.CURRENT: "current", Tool.MOVE: "move", Tool.REPAIR: "repair" }
 var _power_bat: Dictionary = {}   # パネルで ひらいている装置(蓄電池・発電機・ヒーター)
 ## くらげ 集団の記録(世代・突然変異・日ごとの形質。進化の表示 G キー)
 var population = PopulationScript.new()
@@ -616,6 +637,12 @@ func _new_game(seed: int = -1) -> void:
 	diagnosis.reset()
 	_diag_alerted.clear()
 	holes.clear()
+	_repairing = false
+	_open_holes.clear()
+	_holes_quiet_t = 2.0
+	_water_full = 0.0
+	_drizzle_left = 0.0
+	_drizzle_day = -1
 	_love_low = false
 	_love_changed = -999.0
 	_find_t = 0.0
@@ -793,6 +820,8 @@ func _process(delta: float) -> void:
 	if dt > 0.0:
 		_check_fallen()
 		_update_day(dt)
+		_update_drizzle(dt)
+		_update_holes(dt)
 		_update_ink(dt)
 		_update_research(dt)
 		_update_food(dt)
@@ -1010,7 +1039,7 @@ func _make_hole(size: float, text: String) -> void:
 	sim.stamp(FallingSandSim.BRUSH_ERASE, FallingSandSim.SHAPE_RECT, Vector2(x - 1, y), Vector2(x + 4, y + size), 1, 0,
 			FallingSandSim.STAMP_SOLID)
 	popup(text, Vector2(x + 1.5, y - 4), Color(0.6, 0.9, 1.8))
-	holes.append([Vector2(x + 1.5, y + size * 0.5), size])
+	holes.append([Vector2(x + 1.5, y + size * 0.5), size, _game_time])
 	if holes.size() > 12:
 		holes.pop_front()
 
@@ -1598,6 +1627,63 @@ func _update_power(dt: float) -> void:
 		_refresh_power_panel()
 
 
+## こさめ:出来事の ない 日に、水そうの 水が はじめより へっていれば ときどき ふる(水が 少し もどる)。
+## 雨つぶは 空から ふる 水なので、屋根が あると 入らない。はじめの 量の DRIZZLE_STOP まで もどると やむ
+func _update_drizzle(dt: float) -> void:
+	if _water_full <= 0.0:
+		# はじめの 水の 量(水が おちついてから はかる。古い セーブは ロードした 時の 量)
+		if day > 1 or day_t >= 2.0:
+			_water_full = float(tank_water())
+		return
+	if _drizzle_left > 0.0:
+		_drizzle_left -= dt
+		if float(tank_water()) >= _water_full * DRIZZLE_STOP:
+			_drizzle_left = minf(_drizzle_left, 2.0)
+		_tick_drizzle(dt)
+		if _drizzle_left <= 0.0:
+			_end_drizzle()
+		return
+	if day < 2 or _drizzle_day == day or day_t < DRIZZLE_START or day_t > DRIZZLE_START + 10.0:
+		return
+	if event_active or event_id != "" or weather.event_on(day) != "":
+		return
+	# 水が つめたい 間は ふらない(氷は 水に 数えないので、とけると 多すぎに なる)
+	if eco.water_temp < 3.0:
+		return
+	_drizzle_day = day
+	_drizzle_from = tank_water()
+	if float(_drizzle_from) >= _water_full * DRIZZLE_LOW or rng.randf() >= DRIZZLE_CHANCE:
+		return
+	_drizzle_left = DRIZZLE_LEN
+	_drizzle_t = 0.0
+	var at := Vector2((tank_l + tank_r) * 0.5, tank_top - 14.0)
+	popup("こさめが ふってきた(水が 少し もどる)", at, Color(0.7, 0.9, 1.6))
+	viewer.caption_only("こさめが ふってきた")
+
+
+func _tick_drizzle(dt: float) -> void:
+	_drizzle_t -= dt
+	if _drizzle_t > 0.0:
+		return
+	# 始めと 終わりは まばら
+	var t := DRIZZLE_LEN - _drizzle_left
+	var ramp := clampf(minf(t, _drizzle_left) / 3.0, 0.25, 1.0)
+	_drizzle_t = 0.07 / ramp
+	var x := rng.randf_range(tank_l - 30.0, tank_r - 10.0)
+	var y := sky_y() + rng.randf_range(0.0, 6.0)
+	sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_ROUND, Vector2(x, y), Vector2(x + 40.0, y), 0.5,
+			MaterialDB.id_of("water"), 0)
+
+
+func _end_drizzle() -> void:
+	_drizzle_left = 0.0
+	var gain := roundi(float(tank_water() - _drizzle_from) / maxf(_water_full, 1.0) * 100.0)
+	if gain >= 1:
+		journal.add(day, "event", "こさめが ふって、水そうの 水が もどった(+%d%%)" % gain)
+	else:
+		journal.add(day, "event", "こさめが ふったが、水そうには ほとんど 入らなかった(屋根や 穴は ない?)")
+
+
 ## 大雨:水そうのまわりの広い範囲に、空から雨つぶ(水)をふらせる。始めと終わりは小雨。
 ## 空中の水は横に散らばらずに まっすぐ落ち、風があれば流されて斜めにふる
 func _tick_rain(s: float) -> void:
@@ -2118,6 +2204,87 @@ func _look_at(cell: Vector2) -> void:
 	popup("ここ", cell + Vector2(0, -6), Color(1.6, 1.2, 0.6))
 
 
+## 穴の 印:0.25 秒ごとに ふさがれていない 穴を しらべる(ふさがった 穴は ここで 一覧から 消える)
+func _update_holes(dt: float) -> void:
+	_holes_quiet_t = maxf(_holes_quiet_t - dt, 0.0)
+	_holes_t -= dt
+	if _holes_t > 0.0:
+		return
+	_holes_t = 0.25
+	_open_holes = open_holes() if not holes.is_empty() else []
+	# 発見「かべの ひび」:穴が あいて 3 秒 たっても あいていたら(出来事の バナーと かさならないように)
+	if not _open_holes.is_empty() and not research.is_found("crack"):
+		for h in holes:
+			if (h as Array).size() <= 2 or _game_time - float(h[2]) >= 3.0:
+				_discover("crack", h[0])
+				break
+
+
+## 穴の 印(ドット):かべの 外がわに 点めつする しずくと、もれて 落ちる 水の つぶ。くずれていれば その上に 「かべが くずれた」
+const DROP_ICON := [Vector2i(0, -3), Vector2i(-1, -2), Vector2i(0, -2), Vector2i(1, -2), Vector2i(-2, -1), Vector2i(-1, -1), Vector2i(0, -1),
+		Vector2i(1, -1), Vector2i(2, -1), Vector2i(-2, 0), Vector2i(-1, 0), Vector2i(0, 0), Vector2i(1, 0), Vector2i(2, 0),
+		Vector2i(-1, 1), Vector2i(0, 1), Vector2i(1, 1)]
+func _draw_holes() -> void:
+	if _open_holes.is_empty() or viewer.on:
+		return
+	var tm := Time.get_ticks_msec() / 1000.0
+	var font := ThemeDB.fallback_font
+	for h in _open_holes:
+		var p: Vector2 = h["pos"]
+		var broken: bool = h["broken"]
+		var left := p.x < (tank_l + tank_r) * 0.5
+		var ox := (tank_l - 9.0) if left else (tank_r + 8.0)
+		var c := (Vector2(ox, p.y)).floor()
+		var blink := 0.55 + 0.45 * sin(tm * 6.0)
+		var col := Color(1.6, 0.85, 0.45, blink) if broken else Color(0.55, 0.9, 1.7, blink)
+		for q in DROP_ICON:
+			_fx.draw_rect(Rect2((c + Vector2(q)) * CELL, Vector2(CELL, CELL)), col)
+		# もれて 落ちる つぶ(かべの 外がわを 下へ)
+		for k in 3:
+			var f := fmod(tm * 0.9 + k / 3.0, 1.0)
+			var d := (Vector2(c.x + (2.0 if left else -2.0), c.y + 3.0 + f * 12.0)).floor()
+			_fx.draw_rect(Rect2(d * CELL, Vector2(CELL, CELL)), Color(0.55, 0.9, 1.7, 0.8 * (1.0 - f)))
+		var t := "かべが くずれた" if broken else "水もれ"
+		var tw := font.get_string_size(t, HORIZONTAL_ALIGNMENT_LEFT, -1, 15).x
+		var tp := (c + Vector2(0, -6)) * CELL - Vector2(tw * 0.5, 0)
+		if left:
+			tp.x = minf(tp.x, (tank_l - 5.0) * CELL - tw)
+		else:
+			tp.x = maxf(tp.x, (tank_r + 5.0) * CELL)
+		_fx.draw_string_outline(font, tp, t, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, 5, Color(0, 0, 0, 0.85))
+		_fx.draw_string(font, tp, t, HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color(col, 1.0))
+
+
+## なおすツールを えらんでいる 間:もとの かべの 形を 点線で 見せ、カーソルの まわりで もどる 所を うすく ぬる
+func _draw_repair_ghost() -> void:
+	if tool != Tool.REPAIR or viewer.on or over:
+		return
+	var line := Color(0.55, 1.2, 1.5, 0.55)
+	for w in _wall_spans():
+		var xa := float(w[0]) - 1.0
+		var xb := float(w[1])
+		var y := tank_top - 1.0
+		while y < floor_y:
+			_fx.draw_rect(Rect2(Vector2(xa, y) * CELL, Vector2(CELL, CELL)), line)
+			_fx.draw_rect(Rect2(Vector2(xb, y) * CELL, Vector2(CELL, CELL)), line)
+			y += 2.0
+		for x in range(int(xa), int(xb) + 1, 2):
+			_fx.draw_rect(Rect2(Vector2(x, tank_top - 1.0) * CELL, Vector2(CELL, CELL)), line)
+	if hud.mouse_over_ui():
+		return
+	var cell := _mouse_cell()
+	var r := repair_radius()
+	for w in _wall_spans():
+		if cell.x < float(w[0]) - 1.0 - r or cell.x > float(w[1]) + r:
+			continue
+		var y0 := maxf(tank_top, floorf(cell.y - r)) - 1.0
+		var y1 := minf(floor_y - 1.0, ceilf(cell.y + r))
+		if y1 < y0:
+			continue
+		_fx.draw_rect(Rect2(Vector2(float(w[0]) - 1.0, y0) * CELL, Vector2(float(w[1]) - float(w[0]) + 2.0, y1 - y0 + 1.0) * CELL),
+				Color(0.6, 1.3, 1.6, 0.22 if can_use_ink() else 0.08))
+
+
 ## 水そうの 中の 液体の セル数(しんだん用。もれて 外へ 出た 水は 数えない)
 func tank_water() -> int:
 	var occ = creatures.occ
@@ -2130,17 +2297,28 @@ func tank_water() -> int:
 	return n
 
 
-## まだ ふさがれていない 穴(なければ null)。{ "pos": セル, "broken": 穴から 上の かべが くずれ落ちたか }
+## まだ ふさがれていない 穴の うち、いちばん 新しい 物(なければ null)。{ "pos": セル, "broken": 穴から 上の かべが くずれ落ちたか }
+func open_hole() -> Variant:
+	var hs := open_holes()
+	return hs[0] if not hs.is_empty() else null
+
+
+## まだ ふさがれていない 穴(新しい 順)。
 ## 穴の 下の かべと くらべる。水面の すぐ下の かべ(固い 物。つくりなおした かべが 少し ずれていても よい)が 半分 なければ
 ## くずれている。穴の ブロックが 半分 あいていれば あいている。つまった 砂・がれきは いまは ふさいでいる ものと 数えるが、
 ## また 流れ出すので、一覧から 消すのは 固い 物で ふさがった 時だけ
-func open_hole() -> Variant:
+func open_holes() -> Array:
+	var out := []
 	var occ = creatures.occ
 	var hard := func(c: Vector2) -> int:
 		var r: int = occ.raw(occ.block_of(c))
 		return OccMap.solid(r) + OccMap.hard(r)
 	for k in range(holes.size() - 1, -1, -1):
 		var p: Vector2 = holes[k][0]
+		# あけた すぐ後は まだ 世界に とどいていない(かべが 見えるので「ふさがった」と まちがえない)
+		if (holes[k] as Array).size() > 2 and _game_time - float(holes[k][2]) < 1.0:
+			out.append({ "pos": p, "broken": false })
+			continue
 		# 下の かべ(床の 近くなら 壊れない 床も かべと 数える)
 		var half := mini(hard.call(p + Vector2(0, 10)), 16) * 0.5
 		var top_y := minf(p.y - 10.0, water_top + 4.0)
@@ -2149,14 +2327,27 @@ func open_hole() -> Variant:
 			wall_up = maxi(wall_up, hard.call(Vector2(p.x + dx, top_y)))
 		var ra: int = occ.raw(occ.block_of(p + Vector2(0, -10)))
 		if wall_up < half or OccMap.solid(ra) + OccMap.hard(ra) + OccMap.powder(ra) < half:
-			return { "pos": p, "broken": true }
+			out.append({ "pos": p, "broken": true })
+			continue
 		var rh: int = occ.raw(occ.block_of(p))
 		var here: int = hard.call(p)
 		if here + OccMap.powder(rh) < half:
-			return { "pos": p, "broken": false }
+			out.append({ "pos": p, "broken": false })
+			continue
 		if here >= half:
 			holes.remove_at(k)
-	return null
+			_on_hole_fixed(p)
+	return out
+
+
+## 穴が 固い 物で ふさがった(なおすツール・木や 石で)。ロードの すぐ後は だまって 消す
+func _on_hole_fixed(p: Vector2) -> void:
+	if _holes_quiet_t > 0.0:
+		return
+	popup("かべが なおった!", p + Vector2(0, -6), Color(0.7, 1.6, 1.0))
+	sfx.play("ready", 1.3, -6.0, 0.2)
+	if holes.is_empty():
+		journal.add(day, "event", "水そうの かべの 穴を ぜんぶ ふさいだ")
 
 
 ## 墓碑の「さいご」
@@ -2263,7 +2454,7 @@ func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 			"research": research.to_dict(),
 			"memorial": memorial.to_dict(),
 			"journal": journal.to_array(),
-			"weather": weather.to_dict(), "holes": holes.duplicate(true), "love_low": _love_low,
+			"weather": weather.to_dict(), "holes": holes.duplicate(true), "love_low": _love_low, "water_full": _water_full,
 		},
 	}
 	sim.request_cells(_on_cells_for_save.bind(snap))
@@ -2376,6 +2567,15 @@ func load_game(slot: String) -> bool:
 	weather.from_dict(b.get("weather", {}), weather_default())
 	weather.plan(day, EVENTS, rng)
 	holes = (b.get("holes", []) as Array).duplicate(true)
+	# あいた 時は 前の 遊びの 時計なので 使わない
+	for h in holes:
+		if (h as Array).size() > 2:
+			h[2] = -999.0
+	_open_holes.clear()
+	_holes_quiet_t = 2.0
+	_repairing = false
+	_water_full = float(b.get("water_full", 0.0))
+	_drizzle_left = 0.0
 	_love_low = bool(b.get("love_low", false))
 	_love_changed = -999.0
 	diagnosis.reset()
@@ -2688,7 +2888,7 @@ func _on_brush_counted(placed: int, erased: int) -> void:
 	var before := ink
 	ink = clampf(ink - placed * _paint_cost + erased * ERASE_REFUND, 0.0, ink_max())
 	if placed > 0:
-		sfx.play("place", PLACE_PITCH.get(material_name, 1.0) * randf_range(0.93, 1.07), -3.0, 0.07)
+		sfx.play("place", PLACE_PITCH.get("metal" if tool == Tool.REPAIR else material_name, 1.0) * randf_range(0.93, 1.07), -3.0, 0.07)
 	if erased > 0:
 		sfx.play("erase", randf_range(0.9, 1.1), -3.0, 0.08)
 	# 使い切ったら少しのあいだ置けない(インクが少し戻ってもすぐにはできない。消すのはいつでもできる)
@@ -2775,6 +2975,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				_set_tool(Tool.GRAB)
 			KEY_R:
 				_set_tool(Tool.INSPECT)
+			KEY_B:
+				_set_tool(Tool.REPAIR)
 			KEY_V:
 				# うごかす。もう一度 押すと 形(円・四角・なげなわ)を かえる
 				if tool == Tool.MOVE:
@@ -2902,6 +3104,10 @@ func _unhandled_input(event: InputEvent) -> void:
 				# 水流ツール:押している間 _update_current が流れを起こす
 				_current_prev = null
 				_current_dir = Vector2.ZERO
+				return
+			if tool == Tool.REPAIR:
+				# なおすツール:押している間 _update_input が かべを もどす
+				_repairing = mb.pressed and not hud.mouse_over_ui()
 				return
 			if tool == Tool.INSPECT:
 				if mb.pressed:
@@ -3123,6 +3329,17 @@ func _update_input(delta: float, cell: Vector2) -> void:
 		var btn := MOUSE_BUTTON_RIGHT if _shape_erase and tool != Tool.ERASE else MOUSE_BUTTON_LEFT
 		if not Input.is_mouse_button_pressed(btn) and not Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
 			_commit_shape()
+	# なおすツール:押している間、もとの かべを もどす(インクが いる)
+	_repairing = _repairing and allow and tool == Tool.REPAIR and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	if _repairing:
+		if can_use_ink():
+			_paint_cost = REPAIR_COST
+			_repair_at(cell)
+		else:
+			_ink_warn -= delta
+			if _ink_warn <= 0.0:
+				_ink_warn = 0.6
+				_no_ink(cell)
 	var mode := FallingSandSim.BRUSH_NONE
 	var want := _erasing or (_painting and tool == Tool.MATERIAL)
 	if _erasing:
@@ -3154,6 +3371,32 @@ func _update_input(delta: float, cell: Vector2) -> void:
 			creatures.hand_fed(cell)
 	else:
 		_hand_feed_t = 0.0
+
+
+## 水そうの 左右の かべ(はじめに 金属で つくった 所)。[x0, x1] は stamp の 角(x0 - 1 .. x1 の 列)。
+## 上は tank_top - 1 から、下は 壊れない 床の 上(floor_y - 1)まで
+func _wall_spans() -> Array:
+	return [[tank_l - 3.0, tank_l], [tank_r, tank_r + 3.0]]
+
+
+func repair_radius() -> float:
+	return maxf(sim.brush_radius, 2.0) + 1.0
+
+
+## なおすツール:カーソルの まわりに ある もとの かべを 金属で もどす。つまった がれき・砂・水も 上書きする。
+## もとの かべの 外には 何も 置かない。もどした セルの 数だけ インクを 払う(brush_counted)
+func _repair_at(cell: Vector2) -> void:
+	var r := repair_radius()
+	var metal := MaterialDB.id_of("metal")
+	var flags := FallingSandSim.STAMP_SOLID | FallingSandSim.STAMP_KEEP_WALLS | FallingSandSim.STAMP_COUNT | FallingSandSim.STAMP_REPLACE_LOOSE
+	for w in _wall_spans():
+		if cell.x < float(w[0]) - 1.0 - r or cell.x > float(w[1]) + r:
+			continue
+		var y0 := maxf(tank_top, floorf(cell.y - r))
+		var y1 := minf(floor_y - 1.0, ceilf(cell.y + r))
+		if y1 < y0:
+			continue
+		sim.stamp(FallingSandSim.BRUSH_PAINT, FallingSandSim.SHAPE_RECT, Vector2(w[0], y0), Vector2(w[1], y1), 1, metal, flags)
 
 
 ## なつき:水の中で とまっている カーソルが「手」(置く・消す・つかむ 間と、鑑賞モード・パネルの上では 手に ならない)
@@ -3575,6 +3818,8 @@ func sky_y() -> float:
 ## 風のすじ、かみなりの予告線、落ちた瞬間の光、気絶したくらげの「あぶない」表示
 func _draw_fx() -> void:
 	_draw_current_arrow()
+	_draw_repair_ghost()
+	_draw_holes()
 	var ghost: String = material_name if tool == Tool.MATERIAL and not hud.mouse_over_ui() and not (_paused or over) else ""
 	power.draw(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ink >= PowerScript.cost_of(ghost))
 	toys.draw_ghost(_fx, CELL, ghost, _mouse_cell(), can_use_ink() and ToysScript.is_toy(ghost) and ink >= ToysScript.cost_of(ghost))
@@ -3681,7 +3926,8 @@ func _update_cursor() -> void:
 	cur.kind = BrushCursor.Kind.BRUSH
 	cur.erase = _erasing or tool == Tool.ERASE or (_shape_anchor != null and _shape_erase)
 	var move_r: float = mover.radius if mover.is_quick() and mover.state == MoverScript.St.IDLE else 1.5
-	cur.radius = (move_r if tool == Tool.MOVE else 1.5 if tool == Tool.GRAB or tool == Tool.INSPECT else (current_radius() if tool == Tool.CURRENT else sim.brush_radius)) * CELL
+	cur.radius = (move_r if tool == Tool.MOVE else 1.5 if tool == Tool.GRAB or tool == Tool.INSPECT else (current_radius() if tool == Tool.CURRENT
+			else repair_radius() if tool == Tool.REPAIR else sim.brush_radius)) * CELL
 	cur.wind_dir = Vector2.ZERO
 	cur.anchor = null
 	if _shape_anchor != null:

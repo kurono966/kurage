@@ -106,17 +106,21 @@ func _water(f: Node, w: float, cs: Array, out: Array) -> void:
 		if bool(hole["broken"]):
 			out.append(_issue("leak", DANGER, 7.0, "かべが くずれている", side,
 					["%sの かべに 穴が あいて、そこから 上の かべが ささえを なくして くずれ落ちた。水が そこまで へる" % side],
-					[["くずれた ところに かべを つくりなおす(木・石・ガラスなど。下の かべに つなげる)", "wood"], ["水を 足す", "water"]], hp))
+					[["なおすツール(B)で くずれた かべを なぞって もとに もどす", "tool:repair"],
+					["くずれた ところに かべを つくりなおす(木・石・ガラスなど。下の かべに つなげる)", "wood"], ["水を 足す", "water"]], hp))
 		else:
 			out.append(_issue("leak", CAUTION, 6.5, "かべに 穴が あいている", side,
 					["%sの かべの 穴から 水が もれている" % side],
-					[["穴を 木・石・ガラスで ふさぐ", "wood"], ["水を 足す", "water"]], hp))
+					[["なおすツール(B)で 穴を ふさぐ", "tool:repair"], ["穴を 木・石・ガラスで ふさぐ", "wood"], ["水を 足す", "water"]], hp))
 	# 水が へっている(水そうの 中の 水。もれて 外へ 出た 分は 数えない)
 	if _water_ref > 500.0 and w < _water_ref * 0.85:
 		var r := w / _water_ref
 		var why := ["かべの 穴から もれている" if hole != null else "もれたり、あふれたり、暑さや 溶岩で 蒸発したり して へった"]
+		var fix := [["水を 足す", "water"]]
+		if hole == null:
+			fix.append(["出来事の ない 日には こさめで 少し もどる(屋根が あると 入らない)", ""])
 		out.append(_issue("water", DANGER if r < 0.7 else CAUTION, 6.0 + (1.0 - r) * 10.0,
-				"水が へっている", "%d%%" % roundi(r * 100.0), why, [["水を 足す", "water"]]))
+				"水が へっている", "%d%%" % roundi(r * 100.0), why, fix))
 
 
 func _predators(f: Node, out: Array) -> void:

@@ -119,9 +119,11 @@ func _add_issue(i: Dictionary) -> void:
 		var text := "・" + String(fx[0])
 		var item := String(fx[1])
 		var ok := true
-		if item != "" and research != null and not research.item_unlocked(item):
+		# "tool:なまえ" は 道具(なおすツールなど)
+		var is_tool := item.begins_with("tool:")
+		if item != "" and research != null and not (research.tool_unlocked(item.substr(5)) if is_tool else research.item_unlocked(item)):
 			ok = false
-			var p: Dictionary = research.project_for_item(item)
+			var p: Dictionary = research.project_for_tool(item.substr(5)) if is_tool else research.project_for_item(item)
 			text += "(研究「%s」で つかえる)" % p.get("name", "?")
 		_box.add_child(_label(text, 15, Color(0.75, 0.95, 0.8) if ok else DIM, true))
 

@@ -37,7 +37,7 @@ const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
 const ACCENT := Color(1.0, 0.62, 0.85)
 const WARN := Color(1.0, 0.75, 0.35)
-const TOOLS := [["消す", "+0.2  [E]"], ["つかむ", "[F]"], ["しらべる", "[R]"], ["水流", "[C]"], ["うごかす", "円 [V]"]]
+const TOOLS := [["消す", "+0.2 [E]"], ["つかむ", "[F]"], ["しらべる", "[R]"], ["水流", "[C]"], ["うごかす", "円 [V]"], ["なおす", "かべ [B]"]]
 
 var panel: PanelContainer
 var _day_label: Label
@@ -184,7 +184,7 @@ func build(materials: Array, categories: Array) -> void:
 		var items: Array = cat["items"]
 		var b := _swatch_button("", Color.WHITE)
 		# 分類が多い時は せまくする(上の帯が 画面の幅 1920 に おさまるように)
-		b.custom_minimum_size = Vector2(122 if categories.size() <= 5 else (94 if categories.size() <= 7 else (84 if categories.size() <= 8 else 74)), 64)
+		b.custom_minimum_size = Vector2(122 if categories.size() <= 5 else (94 if categories.size() <= 7 else (84 if categories.size() <= 8 else 70)), 64)
 		if categories.size() > 5:
 			b.add_theme_font_size_override("font_size", 15 if categories.size() <= 7 else 13)
 			b.clip_text = true
@@ -232,7 +232,7 @@ func build(materials: Array, categories: Array) -> void:
 	for i in TOOLS.size():
 		var b := _swatch_button("%s\n%s" % [TOOLS[i][0], TOOLS[i][1]], Color(0.8, 0.8, 0.9))
 		# 分類・ツールが 多い時は せまく(上の帯が 画面の幅 1920 に おさまるように)
-		b.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 66, 64)
+		b.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 60, 64)
 		if categories.size() > 7:
 			b.add_theme_font_size_override("font_size", 13)
 		var id := i + 1
@@ -242,7 +242,7 @@ func build(materials: Array, categories: Array) -> void:
 	mats.add_child(VSeparator.new())
 	_speed_btn = _swatch_button("速さ\n×1  [T]", Color(1.0, 0.85, 0.4))
 	_speed_btn.toggle_mode = false
-	_speed_btn.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 66, 64)
+	_speed_btn.custom_minimum_size = Vector2(78 if categories.size() <= 7 else 60, 64)
 	if categories.size() > 7:
 		_speed_btn.add_theme_font_size_override("font_size", 13)
 	_speed_btn.tooltip_text = "時間の速さ(×1〜×4)"
@@ -461,7 +461,11 @@ func _refresh_category(ci: int) -> void:
 	b.add_theme_stylebox_override("hover_pressed", on)
 	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	# 分類が 8 つ以上だと ボタンが せまいので 文字も 小さく。長い名前(水流ポンプ 180 など)は ボタンに 入るまで 小さく
-	var fs := 15 if _cat_count <= 7 else 13
+	_fit_font(b, 15 if _cat_count <= 7 else 13)
+
+
+## ボタンの 文字が 入りきるまで 小さくする(11 まで)
+func _fit_font(b: Button, fs: int) -> void:
 	var fnt: Font = b.get_theme_font("font")
 	var sb: StyleBox = b.get_theme_stylebox("normal")
 	var room: float = maxf(b.custom_minimum_size.x, b.size.x) - sb.get_margin(SIDE_LEFT) - sb.get_margin(SIDE_RIGHT)
@@ -503,6 +507,8 @@ func refresh_locks() -> void:
 		var lock: String = tool_lock.call(i + 1)
 		_tool_buttons[i].disabled = lock != ""
 		_tool_buttons[i].text = "%s\n%s" % [TOOLS[i][0], TOOLS[i][1] if lock == "" else "🔒 研究"]
+		if _cat_count > 7:
+			_fit_font(_tool_buttons[i], 13)
 		_tool_buttons[i].tooltip_text = "" if lock == "" else "研究「%s」で 使えるようになる [K]" % lock
 
 
@@ -543,6 +549,8 @@ func _input(event: InputEvent) -> void:
 func set_tool_sub(id: int, sub: String) -> void:
 	if id >= 1 and id <= _tool_buttons.size():
 		_tool_buttons[id - 1].text = "%s\n%s" % [TOOLS[id - 1][0], sub]
+		if _cat_count > 7:
+			_fit_font(_tool_buttons[id - 1], 13)
 
 
 func select_tool(id: int) -> void:

@@ -26,6 +26,8 @@ const PROJECTS := [
 		"desc": "水そうづくりの 基本。石つぶ・木・落ち葉" },
 	{ "id": "toys", "name": "あそび道具", "tier": 1, "cost": 70.0, "needs": [], "items": ["toy_ball", "toy_tunnel"], "tools": [],
 		"desc": "くらげが あそぶ ボールと わっか" },
+	{ "id": "tend", "name": "水そうの 手入れ", "tier": 1, "cost": 60.0, "needs": [], "items": [], "tools": ["repair"],
+		"desc": "なおすツール(B)で、こわれた 水そうの かべを もとの 形に もどす(がれきや 砂が つまっていても よい)" },
 	{ "id": "flow", "name": "水の流れ", "tier": 2, "cost": 100.0, "needs": ["stone_wood"], "items": [], "tools": ["current"],
 		"desc": "水流ツールで 水を 押して 流れを つくる" },
 	{ "id": "cleaners", "name": "そうじ役", "tier": 2, "cost": 120.0, "needs": ["micro"], "items": ["shrimp", "clam"], "tools": [],
@@ -108,6 +110,9 @@ const DISCOVERIES := [
 	{ "id": "storm", "name": "あらしを こえて", "how": "event", "bonus": 25.0, "boost": { "build": 40.0, "flow": 30.0 },
 		"hint": "天気などの 出来事を、みんなで のりこえよう",
 		"text": "水そうの 外の 天気は 中にも ひびく。そなえが あれば こわくない" },
+	{ "id": "crack", "name": "かべの ひび", "how": "event", "bonus": 10.0, "boost": { "tend": 40.0 },
+		"hint": "水もれや 地震で 水そうの かべに 穴が あくと…",
+		"text": "水そうの かべも こわれる。穴が あくと、その 上の かべは ささえを なくして くずれ落ちる" },
 	{ "id": "night_watch", "name": "夜の 水そう", "how": "event", "bonus": 15.0, "boost": {},
 		"hint": "夜に 鑑賞モード(H)で しばらく 水そうを ながめてみよう",
 		"text": "夜の 水そうを てらすのは くらげの 光だけ。光の 音が 水の中に ひびく" },
@@ -127,7 +132,7 @@ const DISCOVERIES := [
 		"hint": "赤ちゃんの 赤ちゃんの 赤ちゃん…",
 		"text": "3 代目の くらげが うまれた。家族の 色や 光が 受けつがれていく" },
 ]
-const TOOL_NAMES := { "erase": "消す", "grab": "つかむ", "inspect": "しらべる", "current": "水流ツール", "move": "うごかすツール" }
+const TOOL_NAMES := { "erase": "消す", "grab": "つかむ", "inspect": "しらべる", "current": "水流ツール", "move": "うごかすツール", "repair": "なおすツール" }
 
 var done: Dictionary = {}         ## 終わった 研究の id → true
 var progress: Dictionary = {}     ## 研究の id → たまった ひらめき(とちゅうで かえても のこる)
