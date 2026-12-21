@@ -256,6 +256,8 @@ var weather = WeatherScript.new()
 var diagnosis = DiagnosisScript.new()
 var _diag_t: float = 0.0
 var _diag_alerted: Dictionary = {}     ## しんだんの id → 知らせた 時(ゲームの 秒)
+var _love_low: bool = false            ## ときめきの ブレーキが 強く きいている(観察ノートに 書いた)
+var _love_changed: float = -999.0      ## さいごに _love_low が かわった 時(ゲームの 秒)
 var _game_time: float = 0.0
 ## 水もれ・地震で あいた 穴 [[セル, 大きさ]](ふさがれたか しんだんで しらべる)
 var holes: Array = []
@@ -614,6 +616,8 @@ func _new_game(seed: int = -1) -> void:
 	diagnosis.reset()
 	_diag_alerted.clear()
 	holes.clear()
+	_love_low = false
+	_love_changed = -999.0
 	_find_t = 0.0
 	_night_watch_t = 0.0
 	research.dev = hud.dev_panel.visible
@@ -1342,12 +1346,17 @@ func _breed_text() -> Array:
 	var st: Dictionary = rescue.status()
 	match st["kind"]:
 		"grow":
-			return [base + "   %sの おとなが いない(赤ちゃんが 育つのを まっている)" % RescueScript.sex_marks(st["sexes"]), true]
+			return [base + "   %sの おとなが いない(赤ちゃんが 育つのを まっている)" % RescueScript.sex_marks(st["sexes"]), true, false]
 		"wait":
-			return [base + "   ⚠ %sの おとなが いない … 海から 流れつくまで %s" % [RescueScript.sex_marks(st["sexes"]), _mmss(st["left"])], true]
+			return [base + "   ⚠ %sの おとなが いない … 海から 流れつくまで %s" % [RescueScript.sex_marks(st["sexes"]), _mmss(st["left"])], true, false]
 		"cool":
-			return [base + "   ⚠ %sの おとなが いない … 次に 流れつけるまで %s" % [RescueScript.sex_marks(st["sexes"]), _mmss(st["left"])], true]
-	return [base, false]
+			return [base + "   ⚠ %sの おとなが いない … 次に 流れつけるまで %s" % [RescueScript.sex_marks(st["sexes"]), _mmss(st["left"])], true, false]
+	# ときめきの ブレーキ(増えすぎ・酸素・エサ)
+	if eco.love < 0.9 and not eco.love_why(creatures.creatures.size()).is_empty():
+		var w: Array = eco.love_why(creatures.creatures.size())[0]
+		var word := "とまっている" if eco.love < 0.05 else "ゆっくり"
+		return [base + "   ♡ ときめき %s:%s" % [word, w[1]], false, true]
+	return [base, false, false]
 
 
 static func _mmss(t: float) -> String:
@@ -2047,6 +2056,7 @@ func _update_diagnosis(dt: float) -> void:
 	# 水の にごり(見ただけで わかるように):よごれ と 植物プランクトンの ふえすぎ
 	sim.murk = clampf((0.65 - eco.cleanliness()) / 0.65, 0.0, 1.0)
 	sim.bloom = clampf((float(eco.phyto) / maxf(eco.PHYTO_CAP_FRAC * eco.water, 1.0) - 0.6) / 0.4, 0.0, 1.0)
+	_update_love_note()
 	for i in diagnosis.issues:
 		if int(i["level"]) < 2:
 			continue
@@ -2061,6 +2071,36 @@ func _update_diagnosis(dt: float) -> void:
 			continue
 		hud.banner("⚠ %s" % i["title"], "%s   [I] しんだん" % why, Color(1.6, 0.75, 0.6), 3.0)
 		sfx.play("warn", 0.8)
+
+
+## ときめきの ブレーキが 強く きき始めた・ゆるんだ 時に 観察ノートと 小さな おしらせ(1 分は くりかえさない)
+func _update_love_note() -> void:
+	var n := creatures.creatures.size()
+	if _game_time - _love_changed < 60.0:
+		return
+	if not _love_low and eco.love < 0.4 and n >= 4:
+		var why: Array = eco.love_why(n)
+		if why.is_empty():
+			return
+		_love_low = true
+		_love_changed = _game_time
+		var text := ""
+		match String(why[0][0]):
+			"crowd":
+				text = "くらげが %d匹に ふえて、水そうが きゅうくつに なった(目安 %d匹)" % [n, eco.room()]
+			"oxygen":
+				text = "水の 酸素が へって、くるしくて 恋どころでは なくなった"
+			_:
+				text = "エサが たりなくて、みんな おなかを すかせている"
+		journal.add(day, "life", "%s。ときめきが ゆっくりに なり、赤ちゃんが できにくい" % text)
+		if not viewer.on:
+			hud.toast("♡ ときめきが ゆっくりに なった … %s" % why[0][1], Color(1.0, 0.68, 0.85))
+	elif _love_low and eco.love > 0.8:
+		_love_low = false
+		_love_changed = _game_time
+		journal.add(day, "life", "水そうに よゆうが もどって、ときめきが もとに もどった")
+		if not viewer.on:
+			hud.toast("♡ ときめきが もとに もどった", Color(1.0, 0.68, 0.85))
 
 
 func _toggle_diagnosis() -> void:
@@ -2223,7 +2263,7 @@ func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 			"research": research.to_dict(),
 			"memorial": memorial.to_dict(),
 			"journal": journal.to_array(),
-			"weather": weather.to_dict(), "holes": holes.duplicate(true),
+			"weather": weather.to_dict(), "holes": holes.duplicate(true), "love_low": _love_low,
 		},
 	}
 	sim.request_cells(_on_cells_for_save.bind(snap))
@@ -2336,6 +2376,8 @@ func load_game(slot: String) -> bool:
 	weather.from_dict(b.get("weather", {}), weather_default())
 	weather.plan(day, EVENTS, rng)
 	holes = (b.get("holes", []) as Array).duplicate(true)
+	_love_low = bool(b.get("love_low", false))
+	_love_changed = -999.0
 	diagnosis.reset()
 	_diag_alerted.clear()
 	# 研究の きろくが ない 古いセーブは ぜんぶ 解放済み
@@ -3517,7 +3559,7 @@ func _update_hud() -> void:
 		if c.sex == Creature.Sex.MALE:
 			males += 1
 	var bt: Array = _breed_text()
-	hud.set_breed(bt[0], bt[1])
+	hud.set_breed(bt[0], bt[1], bt[2])
 	hud.set_status({ "day": day, "pop": creatures.creatures.size(), "babies": babies, "happy": creatures.happy_count(),
 			"males": males, "females": creatures.creatures.size() - males,
 			"ink": ink, "ink_max": ink_max(), "ink_rate": ink_rate(), "ink_lock": _ink_lock,

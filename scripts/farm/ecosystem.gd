@@ -35,6 +35,7 @@ const O2_PER_DECOMP := 60.0     # 分解 1 セルで使う酸素(水 1 セルあ
 const O2_PER_JELLY := 0.15      # くらげ 1 匹が 1 秒に使う酸素(同じ単位)
 const O2_PHOTO := 0.02          # 植物プランクトン・水草 1 セルが 1 秒に出す酸素(同じ単位。日ざしがあると 3 倍)
 const O2_LOW := 0.3             # これより少ないと 酸素不足
+const WATER_PER_JELLY := 3000.0 # 水 これだけで くらげ 1 匹が くらしやすい(水そうの 目安の 数 = 水のセル数 ÷ これ)
 # --- 救済(従来の 受け身の供給) ---
 const RESCUE := true            # 生態系が くずれても、ときどき どこかから流れつく
 const RESCUE_INTERVAL := 25.0
@@ -71,6 +72,10 @@ var daylight: float = 1.0
 var history: Dictionary = {}
 ## 酸素の 出入りの うちわけ(しんだん用。air:水面から とける / photo:植物が つくる / decomp:分解で つかう / jelly:くらげが つかう)
 var budget: Dictionary = {}
+## ときめきの ブレーキ(増えすぎの ブレーキ):くらげの ときめきが たまる 速さの 倍率(0..1。水そうの みんなに 同じ)。
+## 水そうが きゅうくつ・酸素が すくない・エサが たりない と 小さくなり、赤ちゃんが できにくくなる
+var love: float = 1.0
+var love_parts: Dictionary = { "crowd": 1.0, "oxygen": 1.0, "food": 1.0 }
 
 var _tick_t: float = 0.0
 var _hist_t: float = 0.0
@@ -211,9 +216,67 @@ func _tick(dt: float, sim: FallingSandSim, creatures: Array, air_stones: float) 
 	# 水草のそばからも 植物プランクトンが湧く(栄養塩があって 混んでいない時だけ)
 	sim.world_flags = FallingSandSim.WORLD_PLANT_PLANKTON if nutrient >= 5.0 and crowd > 0.2 else 0
 	var clean := cleanliness()
+	_love_n = creatures.size()
+	_update_love(creatures)
+	var why := love_why_text()
 	for c in creatures:
 		c.env_oxygen = oxygen
 		c.env_clean = clean
+		c.love_brake = love
+		c.love_why = why
+
+
+## 水そうの 目安の 数(この水の 量で くらしやすい くらげの 数)
+func room() -> int:
+	return maxi(3, roundi(water / WATER_PER_JELLY))
+
+
+## ときめきの ブレーキを きめる。
+## きゅうくつ:目安の 半分までは そのまま、目安で 2 割、目安の 1.1 倍で とまる / 酸素:50% から だんだん、20% 以下で とまる /
+## エサ:おとなの おなかの 平均が 0.5 より すくないと ゆっくり(2 割 まで)
+func _update_love(creatures: Array) -> void:
+	var r := creatures.size() / float(room())
+	var m_c := clampf(1.0 - (r - 0.5) / 0.6, 0.0, 1.0)
+	var m_o := clampf((oxygen - 0.2) / 0.3, 0.0, 1.0)
+	var fs := 0.0
+	var k := 0
+	for c in creatures:
+		if c.lifecycle and not c.baby and not c.polyp:
+			fs += c.food
+			k += 1
+	var m_f := clampf((fs / k - 0.2) / 0.3, 0.2, 1.0) if k > 0 else 1.0
+	love_parts = { "crowd": m_c, "oxygen": m_o, "food": m_f }
+	love = m_c * m_o * m_f
+
+
+## ときめきを おそくしている わけ(きいている 順)[[キー, 文], ...]。ブレーキが ほとんど なければ 空
+func love_why(n: int) -> Array:
+	var out := []
+	for k in ["crowd", "oxygen", "food"]:
+		var m: float = love_parts[k]
+		if m < 0.9:
+			out.append([k, m])
+	out.sort_custom(func(a: Array, b: Array) -> bool: return a[1] < b[1])
+	var res := []
+	for e in out:
+		match e[0]:
+			"crowd":
+				res.append(["crowd", "水そうが きゅうくつ(%d匹 / 目安 %d匹)" % [n, room()]])
+			"oxygen":
+				res.append(["oxygen", "水の 酸素が すくない"])
+			"food":
+				res.append(["food", "エサが たりない"])
+	return res
+
+
+func love_why_text() -> String:
+	var parts := []
+	for e in love_why(_love_n):
+		parts.append(e[1])
+	return "・".join(parts)
+
+
+var _love_n: int = 0
 
 
 ## 0(たっぷり)〜1(とても足りない)

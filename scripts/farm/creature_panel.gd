@@ -198,10 +198,17 @@ func _breed_text(c: Creature) -> String:
 	if c.sex == Creature.Sex.MALE:
 		if not c.is_happy() or c.food <= 0.6:
 			return "こいもよう:しあわせで おなかいっぱいだと ときめきが たまる"
-		return "こいもよう:ときめき %d%%(いっぱいになると ハートを飛ばす♡)" % roundi(c._breed_t / Creature.SPAWN_TIME * 100.0)
+		var pct := roundi(c._breed_t / (Creature.SPAWN_TIME * c.ph_breed) * 100.0)
+		if c.love_brake < 0.05:
+			return "こいもよう:ときめき %d%% … とまっている。わけ:%s" % [pct, c.love_why]
+		if c.love_brake < 0.9:
+			return "こいもよう:ときめき %d%% … ゆっくり。わけ:%s" % [pct, c.love_why]
+		return "こいもよう:ときめき %d%%(いっぱいになると ハートを飛ばす♡)" % pct
 	if c.brooding:
 		return "こいもよう:たまごを だいじに抱っこ中(あと %d秒で うまれる)" % ceili(Creature.BROOD_TIME - c._brood_t)
 	if c.is_fertile():
+		if c.love_brake < 0.5:
+			return "こいもよう:ハート受けとりOK♡ … でも 男の子の ときめきが %s。わけ:%s" % ["とまっている" if c.love_brake < 0.05 else "ゆっくり", c.love_why]
 		return "こいもよう:ハート受けとりOK♡(男の子のハートにふれると たまごができる)"
 	return "こいもよう:元気で おなかが すいていなければ ハートを受けとれる"
 

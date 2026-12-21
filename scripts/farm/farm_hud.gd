@@ -557,14 +557,15 @@ func flash_ink() -> void:
 
 
 ## 繁殖の帯の文字。warn:繁殖できない(おだやかな だいだい色)
-func set_breed(text: String, warn: bool) -> void:
+## warn:おとなが いない(だいだい)/ love:ときめきの ブレーキが きいている(うすい ピンク)
+func set_breed(text: String, warn: bool, love: bool = false) -> void:
 	if _breed_label == null:
 		return
 	if _breed_label.text != text:
 		_breed_label.text = text
 		# 文字の大きさが決まってから 帯を ちぢめる・のばす
 		breed_strip.reset_size.call_deferred()
-	_breed_label.add_theme_color_override("font_color", Color(1.0, 0.72, 0.45) if warn else TEXT_DIM)
+	_breed_label.add_theme_color_override("font_color", Color(1.0, 0.72, 0.45) if warn else (Color(1.0, 0.68, 0.85) if love else TEXT_DIM))
 
 
 ## 小さな おしらせ(上の帯の下、まん中に ふわっと出て 消える。朝・夕方・夜 など)

@@ -125,6 +125,9 @@ var snow_store: float = 0.0
 var env_oxygen: float = 1.0
 ## 水の きれいさ 0..1(ecosystem.gd が入れる。マリンスノーが 少ないほど きれい。きもちに ひびく)
 var env_clean: float = 1.0
+## ときめきの ブレーキ(牧場の 生態系が 0.5 秒ごとに 入れる。水そうが きゅうくつ・酸素が すくない・エサが たりない と 小さい)と その わけ
+var love_brake: float = 1.0
+var love_why: String = ""
 const SNOW_PER_EATEN := 0.7      # 食べたセル 1 つあたり(残りは体になる)
 const SNOW_BASAL := 0.06         # 1 秒あたり(ふつうの大きさ。大きいほど多い)
 var _breed_t: float = 0.0
@@ -1521,7 +1524,7 @@ func _update_life(dt: float) -> void:
 	# 繁殖:雄は元気でおなかいっぱいの状態が続くと水に精子を出す(さみしがりは仲間が近いと早い)
 	if sex == Sex.MALE and not baby and is_happy() and food > 0.6 and submerged > 0.5:
 		var near := personality == Trait.SOCIAL and friend != null and friend.pos.distance_to(pos) < 30.0
-		_breed_t += dt * (1.35 if near else 1.0) * mood_love()
+		_breed_t += dt * (1.35 if near else 1.0) * mood_love() * love_brake
 		if _breed_t >= SPAWN_TIME * ph_breed:
 			_breed_t = 0.0
 			wants_spawn = true

@@ -199,6 +199,15 @@ func _dirty(f: Node, eco, out: Array) -> void:
 
 
 func _crowd(eco, cs: Array, out: Array) -> void:
+	# 水そうの 目安より 多い:ときめきが ゆっくりに なって 赤ちゃんが できにくい。多いほど 酸素が へりやすい
+	var room: int = eco.room() if eco.has_method("room") else 999
+	if cs.size() > room:
+		var why := ["水 %d セルで くらしやすいのは %d匹くらい。ときめきが ゆっくりに なって、赤ちゃんが できにくい" % [eco.water, room],
+				"多いと ふん(マリンスノー)が ふえて、分解で 酸素が へりやすい"]
+		out.append(_issue("full", CAUTION, 2.5 + (cs.size() - room) * 0.2, "くらげが 多い", "%d匹 / 目安 %d匹" % [cs.size(), room], why,
+				[["水そうを 広げて 水を ふやす(目安が ふえる)", "water"], ["水草・エアポンプで 酸素を ふやす", "plant"],
+				["そうじ役で マリンスノーを へらす", "shrimp"]]))
+		return
 	if cs.size() < 8:
 		return
 	var crowded := 0
