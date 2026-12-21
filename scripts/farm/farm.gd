@@ -23,6 +23,7 @@ const ToysScript := preload("res://scripts/farm/toys.gd")
 const CleanersScript := preload("res://scripts/creatures/cleaners.gd")
 const FarmSave := preload("res://scripts/farm/farm_save.gd")
 const RescueScript := preload("res://scripts/farm/rescue.gd")
+const ResearchScript := preload("res://scripts/farm/research.gd")
 const CELL := SimView.CELL_SCALE
 const SAVE_PATH := "user://farm.cfg"
 ## 世界の広さ(セル)。画面(480×270)より広く、カメラで拡大縮小・移動して見る。
@@ -233,6 +234,10 @@ var power = PowerScript.new()
 var toys = ToysScript.new()
 ## 雌雄の偏り・絶滅に対する 繁殖の救済。rescue.gd
 var rescue = RescueScript.new()
+## 研究(はじめは 最低限の物だけ。研究で 使える物が ふえる)
+var research = ResearchScript.new()
+## 道具の番号 → 研究の 名前
+const TOOL_KEYS := { Tool.ERASE: "erase", Tool.GRAB: "grab", Tool.INSPECT: "inspect", Tool.CURRENT: "current", Tool.MOVE: "move" }
 var _power_bat: Dictionary = {}   # パネルで ひらいている装置(蓄電池・発電機・ヒーター)
 ## くらげ 集団の記録(世代・突然変異・日ごとの形質。進化の表示 G キー)
 var population = PopulationScript.new()
@@ -323,10 +328,12 @@ func _ready() -> void:
 		popup("赤ちゃん!(%s)" % ("男の子" if c.sex == Creature.Sex.MALE else "女の子"), c.pos, Color(1.5, 0.9, 1.3))
 		if c.rare_look() != "":
 			popup("めずらしい! %sの赤ちゃん" % c.rare_look(), c.pos + Vector2(0, -12), Color(1.6, 1.4, 0.6))
-		_check_tent_record(c))
+		_check_tent_record(c)
+		_research_give(ResearchScript.BONUS_BORN, c.pos + Vector2(0, -22)))
 	creatures.grew.connect(func(c: Creature) -> void:
 		sfx.play("grow", 1.0, 0.0, 0.3)
-		popup("おとなに なった", c.pos, Color(1.2, 1.2, 1.5)))
+		popup("おとなに なった", c.pos, Color(1.2, 1.2, 1.5))
+		_research_give(ResearchScript.BONUS_GROW, c.pos))
 	creatures.emoted.connect(func(c: Creature, text: String) -> void:
 		if EMOTE_SFX.has(text):
 			# 赤ちゃんは少し高い声
@@ -439,6 +446,13 @@ func _ready() -> void:
 		var d: Dictionary = MaterialDB.all()[MaterialDB.id_of(m[0])]
 		mats.append({ "name": m[0], "label": d["label"], "cost": m[1], "color": d["color_a"], "unit": "" if PowerScript.is_device(m[0]) or ToysScript.is_toy(m[0]) or CleanersScript.is_cleaner(m[0]) else "/1" })
 	hud.build(mats, CATEGORIES)
+	hud.item_lock = func(n: String) -> String: return _lock_name(research.item_unlocked(n), ResearchScript.project_for_item(n))
+	hud.tool_lock = func(id: int) -> String:
+		var t: String = TOOL_KEYS.get(id, "")
+		return _lock_name(research.tool_unlocked(t), ResearchScript.project_for_tool(t))
+	hud.research_panel.research = research
+	hud.research_panel.label_of = func(n: String) -> String: return MaterialDB.all()[MaterialDB.id_of(n)]["label"]
+	hud.research_panel.chosen.connect(_on_research_chosen)
 	hud.eco_panel.eco = eco
 	hud.eco_panel.highlight_requested.connect(_on_highlight)
 	hud.evo_panel.population = population
@@ -461,6 +475,9 @@ func _ready() -> void:
 		hud.creature_panel._follow_btn.button_pressed = true)
 	hud.material_selected.connect(func(n: String) -> void:
 		sfx.play("click")
+		if not research.item_unlocked(n):
+			_locked_popup(ResearchScript.project_for_item(n))
+			return
 		material_name = n
 		_set_tool(Tool.MATERIAL))
 	hud.tool_selected.connect(_on_tool_button)
@@ -502,6 +519,11 @@ func _new_game(seed: int = -1) -> void:
 	_set_highlight("")
 	over = false
 	_dev_used = hud.dev_panel.visible
+	research.reset()
+	research.dev = hud.dev_panel.visible
+	hud.refresh_locks()
+	if TOOL_KEYS.has(tool) and not research.tool_unlocked(TOOL_KEYS[tool]):
+		_set_tool(Tool.MATERIAL)
 	day = 1
 	day_t = 0.0
 	ink = INK_START
@@ -588,7 +610,13 @@ func _check_tent_record(c: Creature) -> void:
 		var cfg := ConfigFile.new()
 		cfg.load(SAVE_PATH)
 		cfg.set_value("farm", "tent", _tent_best_ever)
-		cfg.save(SAVE_PATH)
+		if _records_writable():
+			cfg.save(SAVE_PATH)
+
+
+## 最高記録(farm.cfg)を 書いてよいか。テスト(-s で スクリプトから 動かしている時)は 遊んでいる人の 記録を よごさない
+func _records_writable() -> bool:
+	return FarmSave.dir_override == "" and FarmSave.base_dir() != ""
 
 
 func _build_tank() -> Dictionary:
@@ -658,6 +686,7 @@ func _process(delta: float) -> void:
 		_check_fallen()
 		_update_day(dt)
 		_update_ink(dt)
+		_update_research(dt)
 		_update_food(dt)
 		eco.update(dt, sim, creatures.creatures, _air_stones.size() + _pump_boost * 2.0, rng,
 				Rect2(tank_l, water_top, tank_r - tank_l, floor_y - water_top))
@@ -1845,7 +1874,8 @@ func _game_over() -> void:
 		best_pop = maxi(best_pop, max_pop)
 		cfg.set_value("farm", "days", best_days)
 		cfg.set_value("farm", "pop", best_pop)
-		cfg.save(SAVE_PATH)
+		if _records_writable():
+			cfg.save(SAVE_PATH)
 	hud.show_over(day, max_pop, born_count, best_days, best_pop, record, _dev_used)
 
 
@@ -1900,6 +1930,7 @@ func _start_save(slot: String, quiet: bool, done: Callable) -> void:
 			"cleaners": FarmSave.plain(cleaners.cleaners),
 			"eco": { "nutrient": eco.nutrient, "microbes": eco.microbes, "oxygen": eco.oxygen, "history": eco.history.duplicate(true) },
 			"pop": population.to_dict(), "rescue": rescue.to_dict(), "current": current.v.duplicate(),
+			"research": research.to_dict(),
 		},
 	}
 	sim.request_cells(_on_cells_for_save.bind(snap))
@@ -2007,6 +2038,12 @@ func load_game(slot: String) -> bool:
 	eco.history = (e.get("history", {}) as Dictionary).duplicate(true)
 	population.from_dict(b.get("pop", {}))
 	rescue.from_dict(b.get("rescue", {}))
+	# 研究の きろくが ない 古いセーブは ぜんぶ 解放済み
+	if b.has("research"):
+		research.from_dict(b["research"])
+	else:
+		research.unlock_all()
+	hud.refresh_locks()
 	var cv: PackedFloat32Array = b.get("current", PackedFloat32Array())
 	if cv.size() == current.v.size():
 		current.v = cv
@@ -2114,6 +2151,51 @@ static func load_best() -> Vector2i:
 	return Vector2i(cfg.get_value("farm", "days", 0), cfg.get_value("farm", "pop", 0))
 
 
+# ---------------- 研究 ----------------
+
+func _lock_name(ok: bool, p: Dictionary) -> String:
+	return "" if ok or p.is_empty() else String(p["name"])
+
+
+func _locked_popup(p: Dictionary) -> void:
+	var name: String = p.get("name", "?")
+	popup("🔒 研究「%s」で 使えるようになる [K]" % name, _mouse_cell(), Color(1.4, 1.1, 0.6))
+	sfx.play("click", 0.7, -6.0)
+
+
+func _update_research(dt: float) -> void:
+	# 開発者モード(F1)の間は ぜんぶ 使える
+	if research.dev != hud.dev_panel.visible:
+		research.dev = hud.dev_panel.visible
+		hud.refresh_locks()
+	hud.research_panel.hide_strip = hud.jelly_list.visible
+	_research_finished(research.tick(dt, creatures.happy_weight()))
+
+
+## ボーナスの ひらめき(赤ちゃん・おとなに なった)
+func _research_give(amount: float, at: Vector2) -> void:
+	popup("ひらめき +%d" % roundi(amount), at, Color(1.0, 1.3, 1.6, 0.85))
+	_research_finished(research.give(amount))
+
+
+func _research_finished(id: String) -> void:
+	if id == "":
+		return
+	var p := ResearchScript.project(id)
+	hud.refresh_locks()
+	hud.banner("研究 完了!  %s" % p["name"], "使えるようになった:" + ResearchScript.unlock_names(p, hud.research_panel.label_of) + "   (K:次の研究を えらぶ)",
+			Color(0.7, 1.4, 1.0), 3.5)
+	sfx.play("grow", 1.3, -2.0)
+
+
+func _on_research_chosen(id: String) -> void:
+	if research.choose(id):
+		sfx.play("click")
+		# たくわえだけで 終わることも ある
+		if research.is_done(id):
+			_research_finished(id)
+
+
 # ---------------- インク ----------------
 
 ## インクの最大値:基本 + くらげの最多数が INK_GROW_FROM をこえた分 × INK_GROW
@@ -2185,6 +2267,9 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_L:
 				hud.jelly_list.toggle()
 				sfx.play("click")
+			KEY_K:
+				hud.research_panel.toggle()
+				sfx.play("click")
 			KEY_O:
 				hud.eco_panel.toggle()
 				sfx.play("click")
@@ -2221,8 +2306,14 @@ func _unhandled_input(event: InputEvent) -> void:
 			_:
 				# 数字キー:分類をえらぶ。いま その分類の物質を使っていれば、次の物質へ
 				if key >= KEY_1 and key <= KEY_9 and key - KEY_1 < CATEGORIES.size():
-					var items: Array = CATEGORIES[key - KEY_1]["items"]
+					# 研究で 使える物だけを 順に
+					var items: Array = (CATEGORIES[key - KEY_1]["items"] as Array).filter(func(n: String) -> bool: return research.item_unlocked(n))
+					if items.is_empty():
+						_locked_popup(ResearchScript.project_for_item(CATEGORIES[key - KEY_1]["items"][0]))
+						return
 					var cur := hud.category_choice(key - KEY_1)
+					if not items.has(cur):
+						cur = items[0]
 					if tool == Tool.MATERIAL and items.has(material_name):
 						cur = items[(items.find(material_name) + 1) % items.size()]
 					material_name = cur
@@ -2445,6 +2536,9 @@ func _spoit() -> void:
 			ok = true
 	if not ok:
 		popup("%s は 置けない" % d.get("label", "?"), _mouse_cell(), Color(1.2, 1.2, 1.4))
+		return
+	if not research.item_unlocked(n):
+		_locked_popup(ResearchScript.project_for_item(n))
 		return
 	material_name = n
 	hud.select_material(n)
@@ -2689,6 +2783,16 @@ func _no_ink(cell: Vector2) -> void:
 
 
 func _set_tool(t: int) -> void:
+	# 研究で まだ 使えない 道具
+	if TOOL_KEYS.has(t) and not research.tool_unlocked(TOOL_KEYS[t]):
+		_locked_popup(ResearchScript.project_for_tool(TOOL_KEYS[t]))
+		if tool == Tool.MATERIAL:
+			hud.select_material(material_name)
+		else:
+			hud.select_tool(tool)
+		return
+	if t == Tool.MATERIAL and not research.item_unlocked(material_name):
+		material_name = "food"
 	tool = t
 	if t != Tool.MOVE:
 		mover.cancel()

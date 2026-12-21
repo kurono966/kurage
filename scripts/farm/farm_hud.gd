@@ -23,6 +23,7 @@ const JellyList := preload("res://scripts/farm/jelly_list.gd")
 const EcoPanel := preload("res://scripts/farm/eco_panel.gd")
 const EvoPanel := preload("res://scripts/farm/evo_panel.gd")
 const PowerPanel := preload("res://scripts/farm/power_panel.gd")
+const ResearchPanel := preload("res://scripts/farm/research_panel.gd")
 const PANEL_BG := Color(0.04, 0.05, 0.08, 0.82)
 const TEXT_DIM := Color(0.66, 0.7, 0.8)
 const TEXT := Color(0.92, 0.94, 1.0)
@@ -75,6 +76,12 @@ var breed_strip: PanelContainer
 var _breed_label: Label
 ## 装置のパネル(power_panel.gd。装置を中クリック、蓄電池は左クリックでも)
 var power_panel: PanelContainer
+## 研究(research_panel.gd)
+var research_panel: Control
+## 研究で まだ 使えない 物質・道具:名前 → 解放する 研究の名前(使えるなら "")。KurageFarm が 入れる
+var item_lock: Callable = func(_n: String) -> String: return ""
+var tool_lock: Callable = func(_id: int) -> String: return ""
+var _rows: Dictionary = {}              # 物質の名前 → 枝の ボタン
 
 
 func _ready() -> void:
@@ -203,6 +210,7 @@ func build(materials: Array, categories: Array) -> void:
 				_close_drops()
 				material_selected.emit(n))
 			vb.add_child(row_b)
+			_rows[n] = row_b
 		_cat_drops.append(drop)
 	mats.add_child(VSeparator.new())
 	for i in TOOLS.size():
@@ -268,7 +276,7 @@ func build(materials: Array, categories: Array) -> void:
 	_banner_sub.modulate.a = 0.0
 	add_child(_banner_sub)
 
-	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  V:うごかす(もう一度で 円/四角/なげなわ)  1〜7:物質  R:しらべる  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
+	_hint = _label("左:置く  右:スポイト(消すツールなら その物質だけ消す)  中:つかむ / 何もない所はドラッグで移動  ホイール:拡大縮小  WASD:移動  Z:視点を戻す  Ctrl+ホイール:太さ  Shift/Ctrl+ドラッグ:直線/矩形  V:うごかす(もう一度で 円/四角/なげなわ)  1〜7:物質  R:しらべる  K:研究  L:くらげ一覧  O:生態系  G:進化  (装置を中クリック:蓄電池のコマンド・ヒーターのオンオフ・中継地点のつながりなど)  T:速さ  C:水流  M:音  F1:開発者モード  Esc:ポーズ", 15, Color(TEXT_DIM, 0.6))
 	# 長いので 折り返す(右下の シード・風の表示に かからない幅)。下の はしに そろえる
 	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_hint.custom_minimum_size = Vector2(1920 - 48 - 420, 0)
@@ -307,6 +315,8 @@ func build(materials: Array, categories: Array) -> void:
 	add_child(evo_panel)
 	power_panel = PowerPanel.new()
 	add_child(power_panel)
+	research_panel = ResearchPanel.new()
+	add_child(research_panel)
 	breed_strip = PanelContainer.new()
 	breed_strip.add_theme_stylebox_override("panel", _box(Color(0.04, 0.05, 0.08, 0.75), 6, 6))
 	breed_strip.position = Vector2(24, 112)
@@ -413,6 +423,10 @@ func _refresh_category(ci: int) -> void:
 	var more := " ▾" if _mat_cat.values().count(ci) > 1 else ""
 	b.text = "%s%s\n%s %s%s" % [_cat_labels[ci], more, SHORT_LABELS.get(_cat_choice[ci], m["label"]), _cost_text(m["cost"]), m.get("unit", "/1")]
 	var col: Color = m["color"]
+	# 中の物が ぜんぶ 研究で まだ 使えない:かぎ と うすい色
+	if category_locked(ci):
+		b.text = "%s%s\n🔒 研究" % [_cat_labels[ci], more]
+		col = Color(0.4, 0.42, 0.5)
 	b.add_theme_stylebox_override("normal", _swatch(col, Color(1, 1, 1, 0.05)))
 	b.add_theme_stylebox_override("hover", _swatch(col, Color(1, 1, 1, 0.12)))
 	var on := _swatch(col, Color(col, 0.32))
@@ -433,12 +447,48 @@ func _refresh_category(ci: int) -> void:
 	b.add_theme_font_size_override("font_size", fs)
 
 
+## 分類の中が ぜんぶ 研究で まだ 使えない
+func category_locked(ci: int) -> bool:
+	for n in _mat_cat:
+		if _mat_cat[n] == ci and item_lock.call(n) == "":
+			return false
+	return true
+
+
+## 研究で 使える物が かわった:枝の 行・分類の ボタン・道具の ボタンを かきなおす
+func refresh_locks() -> void:
+	for n in _rows:
+		var b: Button = _rows[n]
+		var m: Dictionary = _mat_info[n]
+		var lock: String = item_lock.call(n)
+		var branch := b.text.substr(0, 1)
+		b.text = "%s %s   %s%s" % [branch, m["label"], _cost_text(m["cost"]), m.get("unit", "/1")] if lock == "" \
+				else "%s 🔒 %s   (研究:%s)" % [branch, m["label"], lock]
+		b.disabled = lock != ""
+		b.tooltip_text = "" if lock == "" else "研究「%s」で 使えるようになる [K]" % lock
+	for ci in _cat_buttons.size():
+		# えらんでいる物が まだ 使えなければ、使える物に かえる
+		if item_lock.call(_cat_choice[ci]) != "":
+			for n in _mat_cat:
+				if _mat_cat[n] == ci and item_lock.call(n) == "":
+					_cat_choice[ci] = n
+					break
+		_refresh_category(ci)
+	for i in _tool_buttons.size():
+		var lock: String = tool_lock.call(i + 1)
+		_tool_buttons[i].disabled = lock != ""
+		_tool_buttons[i].text = "%s\n%s" % [TOOLS[i][0], TOOLS[i][1] if lock == "" else "🔒 研究"]
+		_tool_buttons[i].tooltip_text = "" if lock == "" else "研究「%s」で 使えるようになる [K]" % lock
+
+
 ## 分類のボタンを押した:その分類の物質を使い、中が2つ以上なら枝を開く(もう一度押すと閉じる)
+## 中が ぜんぶ まだ 使えない時は、枝だけ 開く(どの研究で 使えるようになるか 見える)
 func _on_category_pressed(ci: int) -> void:
 	var was_open := _cat_drops[ci].visible
 	_close_drops()
-	material_selected.emit(_cat_choice[ci])
-	if _mat_cat.values().count(ci) > 1 and not was_open:
+	if not category_locked(ci):
+		material_selected.emit(_cat_choice[ci])
+	if (_mat_cat.values().count(ci) > 1 or category_locked(ci)) and not was_open:
 		var b := _cat_buttons[ci]
 		var d := _cat_drops[ci]
 		d.visible = true
@@ -560,6 +610,8 @@ func is_point_over_ui(p: Vector2) -> bool:
 	if evo_panel != null and evo_panel.is_point_over(p):
 		return true
 	if power_panel != null and power_panel.is_point_over(p):
+		return true
+	if research_panel != null and research_panel.is_point_over(p):
 		return true
 	for d in _cat_drops:
 		if d.visible and d.get_global_rect().has_point(p):
