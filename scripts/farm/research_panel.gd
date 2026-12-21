@@ -13,7 +13,7 @@ const DONE_COL := Color(0.55, 0.95, 0.6)
 const CUR_COL := Color(1.0, 0.62, 0.85)
 const OPEN_COL := Color(0.6, 0.85, 1.0)
 const LOCK_COL := Color(0.45, 0.48, 0.56)
-const PANEL_SIZE := Vector2(1180, 760)
+const PANEL_SIZE := Vector2(1180, 800)
 const FIND_COL := Color(1.0, 0.85, 0.5)
 const TIER_NAMES := ["", "段階 1", "段階 2", "段階 3", "段階 4"]
 

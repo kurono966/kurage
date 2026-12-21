@@ -242,7 +242,8 @@ func _fill(r: Dictionary, sel: bool) -> void:
 	name_l.text = "%s %s" % [Creature.SEX_MARKS[c.sex], c.nickname]
 	name_l.add_theme_color_override("font_color", Color(0.6, 0.8, 1.0) if c.sex == Creature.Sex.MALE else Color(1.0, 0.65, 0.85))
 	var kind: String = "赤ちゃん" if c.baby else c.size_name()
-	(r["info"] as Label).text = "%s・%s%s" % [Creature.TRAIT_NAMES[c.personality], kind, "  ★" if c.rare_look() != "" else ""]
+	(r["info"] as Label).text = "%s・%s%s%s" % [Creature.TRAIT_NAMES[c.personality], kind, "  ★" if c.rare_look() != "" else "",
+			"  ♥" if c.trust >= Creature.TRUST_LIKE else ""]
 	var st: String = SHORT_STATES[c.state]
 	if c.state == Creature.State.SWIM and c.face() == "sad":
 		st = "しょんぼり"

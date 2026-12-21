@@ -144,6 +144,10 @@ func show_creature(c: Creature, day: int) -> void:
 		look += "  模様:%s" % CreatureArt.PATTERN_NAMES[c.pattern]
 	if c.rare_look() != "":
 		look += "  ★%s" % c.rare_look()
+	if c.trust >= Creature.TRUST_LIKE:
+		look += "  ♥ あなたに %s" % c.trust_name()
+	elif c.trust <= Creature.TRUST_FEAR:
+		look += "  手を こわがっている"
 	_sub.text += "\n" + look
 	var dl := c.drunk_label()
 	_state.text = "%s%s   %d℃   %s" % [STATE_NAMES[c.state], ("  (%s)" % dl) if dl != "" else "", roundi(c.temp), _happy_text(c)]
@@ -232,6 +236,11 @@ func _fill_creature_detail(c: Creature, day: int) -> void:
 		_line("そばの 仲間との 光の そろい %d%%(%d%% 以上で ここちいい。なかよし・家族とは そろいやすく、けんか相手とは ずれる)" % [
 			roundi(maxf(c.glow_sync, 0.0) * 100.0), roundi(Creature.GLOW_SYNC_FEEL * 100.0)], DIM, 14)
 	_line("光り方に 性格と きもちが 出る:げんきは はやく・のんびりは ゆっくり・こわがりは ちらちら。ごきげんだと あかるく、こわい時は ぴかぴか", DIM, 14)
+	_section("あなたの 手")
+	var tcol := Color(1.0, 0.65, 0.85) if c.trust >= Creature.TRUST_LIKE else (Color(0.65, 0.75, 1.0) if c.trust <= Creature.TRUST_FEAR else TEXT)
+	_line("なつき %d(%s)%s" % [roundi(c.trust), c.trust_name(), "  ♥ とまっている 手に よってくる" if c.trust >= Creature.TRUST_LIKE else ("  手から はなれる" if c.trust <= Creature.TRUST_FEAR else "")], tcol, 15)
+	_line("ふえる:手の そばに まいた エサを 食べる・こまっている時に つかんで 水に もどす。へる:用もなく つかむ・長く つかむ・なげる。%d 以上で なつく、%d 以下で こわがる" % [
+		roundi(Creature.TRUST_LIKE), roundi(Creature.TRUST_FEAR)], DIM, 14)
 	_section("思い出の場所")
 	var ms: Array = c.memory_summary()
 	if c.polyp:

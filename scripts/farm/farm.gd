@@ -253,6 +253,11 @@ var _find_t: float = 0.0
 var _night_watch_t: float = 0.0
 ## しらべるツールで 見ている 所の 温度(発見「冷えた 溶岩」)
 var _cursor_temp: float = 0.0
+## なつき:水の中で カーソルが これだけ とまっていると「手」に なる(くらげが 気づく)
+const HAND_STILL := 0.5
+var _hand_anchor := Vector2.ZERO
+var _hand_still_t: float = 0.0
+var _hand_feed_t: float = 0.0
 ## 道具の番号 → 研究の 名前
 const TOOL_KEYS := { Tool.ERASE: "erase", Tool.GRAB: "grab", Tool.INSPECT: "inspect", Tool.CURRENT: "current", Tool.MOVE: "move" }
 var _power_bat: Dictionary = {}   # パネルで ひらいている装置(蓄電池・発電機・ヒーター)
@@ -407,6 +412,7 @@ func _ready() -> void:
 		wave.position = at * CELL
 		add_child(wave))
 	creatures.quarrel_ended.connect(_on_quarrel_ended)
+	creatures.hand_event.connect(_on_hand_event)
 	creatures.made_up.connect(func(a: Creature, b: Creature) -> void:
 		a.note(day, "%s と なかなおり" % b.nickname)
 		b.note(day, "%s と なかなおり" % a.nickname)
@@ -734,6 +740,7 @@ func _process(delta: float) -> void:
 	glow_music.update(real_delta, creatures.creatures, _view_cells(), 1.0 - daylight(), viewer.on)
 	var cell := _mouse_cell()
 	_update_input(real_delta, cell)
+	_update_hand(real_delta, cell)
 	creatures.set_grab_target(cell)
 	sharks.set_grab_target(cell)
 	crabs.set_grab_target(cell)
@@ -2934,6 +2941,60 @@ func _update_input(delta: float, cell: Vector2) -> void:
 		sim.brush_material = _only_mat
 	sim.brush_pos = cell
 	sim.brush_mode = mode
+	# なつき:手で エサを まいた(近くの くらげが「手の エサ」と おぼえる)
+	if mode == FallingSandSim.BRUSH_PAINT and (material_name == "food" or material_name == "daphnia"):
+		_hand_feed_t -= delta
+		if _hand_feed_t <= 0.0:
+			_hand_feed_t = 0.3
+			creatures.hand_fed(cell)
+	else:
+		_hand_feed_t = 0.0
+
+
+## なつき:水の中で とまっている カーソルが「手」(置く・消す・つかむ 間と、鑑賞モード・パネルの上では 手に ならない)
+func _update_hand(delta: float, cell: Vector2) -> void:
+	if creatures.hand_pin != null:
+		creatures.hand = creatures.hand_pin
+		return
+	var vp := get_viewport()
+	var ok: bool = not viewer.on and not _paused and not over and not _painting and not _erasing and not creatures.is_grabbing() \
+			and vp.get_visible_rect().has_point(vp.get_mouse_position()) and not hud.mouse_over_ui() \
+			and Rect2(tank_l, water_top, tank_r - tank_l, floor_y - water_top).has_point(cell)
+	if not ok:
+		_hand_still_t = 0.0
+		_hand_anchor = cell
+		creatures.hand = null
+		return
+	if cell.distance_to(_hand_anchor) > 2.0:
+		_hand_anchor = cell
+		_hand_still_t = 0.0
+	else:
+		_hand_still_t += delta
+	creatures.hand = cell if _hand_still_t >= HAND_STILL else null
+
+
+## 手との できごと(一生の きろく・ノート・おしらせ)
+func _on_hand_event(c: Creature, kind: String) -> void:
+	match kind:
+		"fed_first":
+			c.note(day, "はじめて 手から ごはんを もらった")
+		"tamed":
+			c.note(day, "手に なついた")
+			popup("%s が なついた ♥" % c.nickname, c.pos + Vector2(0, -14), Color(1.7, 1.0, 1.3))
+			journal.add(day, "life", "%s が あなたの 手に なついた(とまっている 手に よってくる)" % c.nickname)
+			viewer.notify(c, "%s が あなたの 手に なついた" % c.nickname, 2)
+			sfx.play("ready", 1.3, -2.0, 0.3)
+			_discover("hand", c.pos)
+		"feared":
+			c.note(day, "手を こわがるように なった")
+			popup("%s は 手が こわくなった…" % c.nickname, c.pos + Vector2(0, -14), Color(0.9, 1.0, 1.5))
+			journal.add(day, "life", "%s が あなたの 手を こわがるように なった" % c.nickname)
+		"rescued":
+			c.note(day, "手に たすけられた")
+			popup("%s を たすけた(なつき ↑)" % c.nickname, c.pos + Vector2(0, -14), Color(1.0, 1.5, 1.1))
+			journal.add(day, "life", "%s を 手で たすけた" % c.nickname)
+		"thrown":
+			popup("なげられて びっくり(なつき ↓)", c.pos + Vector2(0, -12), Color(1.3, 1.1, 0.9))
 
 
 # ---------------- 水流 ----------------

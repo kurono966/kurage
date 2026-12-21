@@ -21,6 +21,10 @@ var occ: OccMap
 var debug_visible: bool = false
 ## つかむ道具でカーソルが乗っている生き物(枠を出す)
 var hovered: Creature = null
+## プレイヤーの 手(水の中で とまっている カーソルの セル。ない時は null。牧場が 毎フレーム 入れる)
+var hand: Variant = null
+## テスト・デモ用:ここに 入れると 手を この セルに 固定する(マウスを 動かさずに 試せる)
+var hand_pin: Variant = null
 ## マウスが乗っている生き物(名前・性格などを出す)
 var inspected: Creature = null
 ## マウスを乗せた くらげ の上に出す追加の行(ステータスで チェックした項目。KurageFarm が入れる)
@@ -49,6 +53,8 @@ signal quarrel_started(a: Creature, b: Creature, why: String)
 signal quarrel_hit(a: Creature, b: Creature, at: Vector2, dmg: float)
 signal quarrel_ended(a: Creature, b: Creature, how: String)
 signal made_up(a: Creature, b: Creature)
+## 手との できごと:fed_first(はじめて 手の エサ)/ tamed(なついた)/ feared(こわがるように なった)/ rescued(助けられた)/ thrown(なげられた)
+signal hand_event(c: Creature, kind: String)
 signal soothed(peacemaker: Creature, a: Creature)
 
 var _probe: PackedInt32Array = PackedInt32Array()
@@ -169,6 +175,16 @@ func release() -> void:
 	if _grabbed != null:
 		_grabbed.grabbed = false
 	_grabbed = null
+
+
+## 手が cell の あたりに エサを まいた:近くの くらげは「手の エサ」と おぼえる
+const HAND_FEED_RANGE := 45.0
+
+
+func hand_fed(cell: Vector2) -> void:
+	for c in creatures:
+		if not c.dead and not c.polyp and c.pos.distance_to(cell) < HAND_FEED_RANGE:
+			c.hand_fed()
 
 
 func set_grab_target(cell: Vector2) -> void:
@@ -687,6 +703,11 @@ func _process(delta: float) -> void:
 			if c.just_budded:
 				c.just_budded = false
 				budded.emit(c)
+			if not c.hand_events.is_empty() and not c.dead:
+				var evs: Array = c.hand_events.duplicate()
+				c.hand_events.clear()
+				for k in evs:
+					hand_event.emit(c, k)
 			if c.wants_spawn and not c.dead:
 				c.wants_spawn = false
 				_release_sperm(c)

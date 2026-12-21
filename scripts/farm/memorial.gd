@@ -63,7 +63,9 @@ static func epitaph(r: Dictionary) -> String:
 	var friends: Array = r.get("friends", [])
 	var kids := int(r.get("kids", 0))
 	var extra := ""
-	if kids >= 3:
+	if float(r.get("trust_peak", 0.0)) >= 40.0:
+		extra = "あなたの 手が だいすきだった"
+	elif kids >= 3:
 		extra = "たくさんの 子どもに かこまれた"
 	elif not friends.is_empty():
 		extra = "%s と いつも いっしょだった" % friends[0]
@@ -97,6 +99,10 @@ static func details(r: Dictionary) -> PackedStringArray:
 		out.append("すきだった 場所:%s" % _place_text(String(r["like"])))
 	if String(r.get("fear", "")) != "":
 		out.append("こわかった 場所:%s" % _place_text(String(r["fear"])))
+	if float(r.get("trust_peak", 0.0)) >= 40.0:
+		out.append("あなたの 手:なついていた")
+	elif float(r.get("trust", 0.0)) <= -30.0:
+		out.append("あなたの 手:こわがっていた")
 	out.append("さいご:%s" % r.get("how", ""))
 	return out
 

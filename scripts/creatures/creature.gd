@@ -522,6 +522,7 @@ func inherit(mother: Creature, f_genes: Dictionary, f_name: String, f_gen: int) 
 	look_seed = _rng.randi()
 	express()
 	life_t = 0.0
+	trust = mother.trust * TRUST_INHERIT
 
 
 ## 海から流れついた子(繁殖の救済):水そうの くらげたち pool の 遺伝子から、形質ごとに 2 匹を えらんで 1 つずつ受け継ぐ
@@ -904,6 +905,7 @@ func update(dt: float, pr: PackedInt32Array, gv: Vector2, ext: Vector2, world: N
 		return
 	_update_mood(dt, world)
 	_update_life(dt)
+	_update_hand(dt, world)
 	_update_memory(dt)
 	_update_glow(dt)
 	_decide(dt, gv, world)
@@ -918,7 +920,9 @@ func update(dt: float, pr: PackedInt32Array, gv: Vector2, ext: Vector2, world: N
 func _idle_calm() -> bool:
 	return state == State.SWIM and submerged > 0.8 and not grabbed and _foe_t <= 0.0 and not _was_hot \
 			and _danger_t <= 0.0 and burning_t <= 0.0 and drunk < 0.25 and hangover_t <= 0.0 \
-			and hp > 50.0 and food > 0.45 and hydration > 0.5 and whip_t <= 0.0 and rival == null and play_toy == 0
+			and hp > 50.0 and food > 0.45 and hydration > 0.5 and whip_t <= 0.0 and rival == null and play_toy == 0 \
+			and not (trust <= TRUST_FEAR and _hand_d < 40.0) \
+			and not (trust >= TRUST_LIKE and _hand_d < HAND_SEE and _hand_d > HAND_NEAR * 0.6)
 
 
 func _update_idle(dt: float, world: Node) -> void:
@@ -1172,9 +1176,18 @@ func mood_factors() -> Array:
 		out.append(["流れが たのしい", 10.0])
 	elif submerged > 0.5 and cur > 26.0 and p == Trait.CALM:
 		out.append(["流れが はやくて 落ちつかない", -8.0])
-	# つかまれている
+	# つかまれている(なついた子は 手の中で 安心)
 	if state == State.GRABBED:
-		out.append(["つかまれている", 6.0 if p == Trait.LIVELY else (-20.0 if p == Trait.TIMID else -8.0)])
+		if trust >= TRUST_LIKE:
+			out.append(["すきな 手に つかまれて 安心", 6.0])
+		else:
+			out.append(["つかまれている", 6.0 if p == Trait.LIVELY else (-20.0 if p == Trait.TIMID else -8.0)])
+	# なつき:手が そばに いる
+	elif _hand_d < HAND_NEAR and submerged > 0.5:
+		if trust >= TRUST_LIKE:
+			out.append(["すきな 手が そばに いる", 5.0 + 5.0 * (trust - TRUST_LIKE) / (100.0 - TRUST_LIKE)])
+		elif trust <= TRUST_FEAR:
+			out.append(["こわい 手が そばに いる", -6.0 * (1.5 if p == Trait.TIMID else 1.0)])
 	# おもちゃ
 	if toy_near and state == State.SWIM:
 		out.append(["おもちゃが そばにある", 8.0 if p == Trait.LIVELY else 3.0])
@@ -1489,6 +1502,8 @@ func _update_life(dt: float) -> void:
 	# おなか
 	food = maxf(food - dt / (80.0 if baby else 100.0) * _hunger_mult(), 0.0)
 	if eaten > 0 and state != State.FAINT:
+		if _hand_food_t > 0.0:
+			_ate_from_hand(eaten)
 		food = minf(food + eaten * (0.05 if personality == Trait.GLUTTON else 0.04) * ph_gain, 1.0)
 		if emote_t <= 0.2:
 			say("もぐもぐ", 0.8)
@@ -1645,6 +1660,17 @@ func _decide(dt: float, gv: Vector2, world: Node) -> void:
 					dir = tf.normalized() * 1.2 + dir * 0.5
 			# 思い出の場所:こわい所から はなれ、ひまな時は お気に入りへ 帰る
 			dir += _memory_dir()
+			# なつき:なついた子は 手の ほうへ、こわがる子は 手から はなれる(仲間・思い出の場所より 先。ごはん・あそびは あと で 上書き)
+			var hd := _hand_dir()
+			if hd != Vector2.ZERO:
+				dir = hd + dir * 0.35
+				if trust >= TRUST_LIKE and _hand_d < HAND_NEAR * 0.6:
+					# 手の そばでは ゆったり ただよう(行きすぎない)
+					_seek_pw = 0.5
+					_action_t *= 1.3
+				else:
+					# 手へ むかう・手から にげる 時は 少し せっせと 漕ぐ
+					_action_t *= 0.7
 			# おなかが空いていたらエサのほうへ(くいしんぼうは早めに探す)。
 			# 少し空いているだけでも、近く(SNACK_RANGE)に エサが あれば つまみに行く
 			var hungry := wants_food()
@@ -2118,7 +2144,168 @@ func life_snapshot() -> Dictionary:
 	return { "name": nickname, "sex": sex, "trait": personality, "gen": generation, "life": polyp_n + 1,
 		"start_day": life_start_day, "age": age_days(), "kids": children - _kids0, "father": father_name, "mother": mother_name,
 		"glow": glow_name(), "rhythm": glow_rhythm_name(), "rare": rare_look(), "size": size_name().get_slice("(", 0), "baby": baby, "origin": origin,
-		"friends": best_company(3), "fear": ms[2], "like": ms[3], "story": story.duplicate(true) }
+		"friends": best_company(3), "fear": ms[2], "like": ms[3], "story": story.duplicate(true),
+		"trust": trust, "trust_peak": trust_peak }
+
+
+# ---------------- なつき(プレイヤーの 手) ----------------
+# くらげは プレイヤーの「手」(水の中で とまっている カーソル)を おぼえる。
+#   - ふえる:手が そばに まいた エサを 食べる(おなかが 空いている ほど)・こまっている時に つかんで 水に もどしてもらう
+#   - へる:用もないのに つかまれる・長く つかまれる・なげられる(げんきな子は 気にしにくく、こわがりは 気にしやすい)
+#   - なついた子(TRUST_LIKE 以上)は とまっている 手の ほうへ よってきて、そばに いると ごきげん。つかまれても 安心
+#   - こわがる子(TRUST_FEAR 以下)は 手から はなれ、そばに 来ると きもちが 下がる
+#   - 少しずつ 0 へ もどる。赤ちゃんは ママの 気もちを 少し 受けつぐ。ポリプに もどると わすれる
+
+const TRUST_LIKE := 40.0          ## これ以上で「なついている」
+const TRUST_FEAR := -30.0         ## これ以下で「手を こわがる」
+const TRUST_FADE := 1500.0        ## 0 へ もどる 速さ(秒。e 分の 1 に なるまで)
+const TRUST_INHERIT := 0.3        ## 赤ちゃんが ママから 受けつぐ 割合
+const TRUST_BITE := 0.8           ## 手の エサ 1 つぶ(はらぺこだと 1.5 倍)
+const TRUST_MEAL_MAX := 10.0      ## 手の エサで いちどに ふえる 上限(MEAL_RECOVER 秒で もとに もどる。まきつづけても ふえすぎない)
+const MEAL_RECOVER := 30.0
+const TRUST_RESCUE := 15.0        ## こまっている時に 水へ もどしてもらった
+const TRUST_GRAB := -2.0          ## 用もないのに つかまれた
+const TRUST_HOLD := -1.2          ## 3 秒より 長く つかまれている(1 秒あたり)
+const TRUST_THROW := -8.0         ## なげられた
+const THROW_SPEED := 70.0         ## これより 速く はなされたら「なげられた」(セル/秒)
+const HAND_SEE := 110.0           ## なついた子が 手に 気づく きょり(セル)
+const HAND_NEAR := 30.0           ## 手が「そばに いる」きょり
+const HAND_FOOD_TIME := 12.0      ## 手が エサを まいてから、手の エサと おぼえている 秒
+
+var trust: float = 0.0            ## 手への 気もち(-100..100)
+var trust_peak: float = 0.0       ## この一生で いちばん なついた 値(墓碑)
+var hand_events: Array = []       ## くらげの世界へ 知らせる できごと(fed_first / tamed / feared / rescued / thrown)
+var _hand_p: Vector2 = Vector2.ZERO
+var _hand_d: float = INF          ## 手までの きょり(手が ない時は INF)
+var _hand_food_t: float = 0.0
+var _meal_gain: float = 0.0
+var _was_grabbed: bool = false
+var _grab_t: float = 0.0
+var _grab_rescue: bool = false
+var _rescue_check_t: float = 0.0
+var _rescue_cd: float = 0.0       ## 助けてもらった あと しばらくは もう ふえない(つかんで はなすの くりかえし で ふやせないように)
+var _tamed_noted: bool = false
+var _feared_noted: bool = false
+var _hand_fed_first: bool = false
+
+
+## なつきの 名前
+func trust_name() -> String:
+	if trust >= 75.0:
+		return "だいすき"
+	if trust >= TRUST_LIKE:
+		return "なついている"
+	if trust >= 12.0:
+		return "なれてきた"
+	if trust > -12.0:
+		return "ふつう"
+	if trust > TRUST_FEAR:
+		return "ちょっと にがて"
+	return "こわがっている"
+
+
+## 手が この近くに エサを まいた(くらげの世界が よぶ)
+func hand_fed() -> void:
+	_hand_food_t = HAND_FOOD_TIME
+
+
+func _add_trust(v: float) -> void:
+	var before := trust
+	trust = clampf(trust + v, -100.0, 100.0)
+	trust_peak = maxf(trust_peak, trust)
+	if trust >= TRUST_LIKE and before < TRUST_LIKE and not _tamed_noted:
+		_tamed_noted = true
+		hand_events.append("tamed")
+	elif trust <= TRUST_FEAR and before > TRUST_FEAR and not _feared_noted:
+		_feared_noted = true
+		hand_events.append("feared")
+
+
+func _ate_from_hand(n: int) -> void:
+	if _meal_gain >= TRUST_MEAL_MAX:
+		return
+	var g := minf(n * TRUST_BITE * (1.5 if food < 0.3 else 1.0), TRUST_MEAL_MAX - _meal_gain)
+	_meal_gain += g
+	if not _hand_fed_first:
+		_hand_fed_first = true
+		hand_events.append("fed_first")
+	_add_trust(g)
+	if emote_t <= 0.0 and _rng.randf() < 0.5:
+		say("ありがと!" if trust >= 12.0 else "…おいしい", 1.0)
+
+
+## こまっている(助けが ほしい)
+func _in_trouble() -> bool:
+	return state in [State.FLEE, State.LAND, State.FAINT, State.BURIED, State.FROZEN, State.SHOCKED] \
+			or _danger_t > 0.0 or burning_t > 0.0 or submerged < 0.35
+
+
+func _update_hand(dt: float, world: Node) -> void:
+	_hand_food_t = maxf(_hand_food_t - dt, 0.0)
+	_rescue_cd = maxf(_rescue_cd - dt, 0.0)
+	_meal_gain = maxf(_meal_gain - TRUST_MEAL_MAX / MEAL_RECOVER * dt, 0.0)
+	trust *= exp(-dt / TRUST_FADE)
+	# 手の 場所(水の中で とまっている カーソル。くらげの世界が 入れる)
+	var h: Variant = world.hand if world != null and "hand" in world else null
+	if h is Vector2:
+		_hand_p = h
+		_hand_d = pos.distance_to(_hand_p)
+	else:
+		_hand_d = INF
+	var k: float = { Trait.LIVELY: 0.3, Trait.TIMID: 1.5 }.get(personality, 1.0) * (0.5 if trust >= TRUST_LIKE else 1.0)
+	# つかまれた・はなされた
+	if grabbed and not _was_grabbed:
+		_grab_t = 0.0
+		_grab_rescue = _in_trouble()
+		if not _grab_rescue:
+			_add_trust(TRUST_GRAB * k)
+	elif grabbed:
+		_grab_t += dt
+		if not _grab_rescue and _grab_t > 3.0:
+			_add_trust(TRUST_HOLD * k * dt)
+	elif _was_grabbed:
+		if vel.length() > THROW_SPEED:
+			_add_trust(TRUST_THROW * k)
+			hand_events.append("thrown")
+			say("ひゃ〜っ" if personality != Trait.LIVELY else "わ〜い!", 1.0)
+		elif _grab_rescue and _rescue_cd <= 0.0:
+			_rescue_check_t = 1.5
+	_was_grabbed = grabbed
+	# 助けてもらえたか(はなされて 少ししたら 水の中で ぶじ)
+	if _rescue_check_t > 0.0:
+		_rescue_check_t -= dt
+		if _rescue_check_t <= 0.0 and not grabbed:
+			if submerged > 0.5 and burning_t <= 0.0 and temp < 40.0 and temp > 2.0:
+				_add_trust(TRUST_RESCUE)
+				_rescue_cd = 20.0
+				hand_events.append("rescued")
+				say("たすかった…ありがと", 1.4)
+	# 手の そばで ひとこと
+	if _hand_d < 20.0 and emote_t <= 0.0 and state == State.SWIM:
+		if trust >= TRUST_LIKE and _rng.randf() < dt * 0.12:
+			say(["♪", "なでて〜", "あ、手だ", "えへへ"][_rng.randi_range(0, 3)], 1.1)
+		elif trust <= TRUST_FEAR and _rng.randf() < dt * 0.15:
+			say(["こないで…", "こわい"][_rng.randi_range(0, 1)], 1.0)
+
+
+## 泳ぐ 向きに 足す ぶん
+func _hand_dir() -> Vector2:
+	if _hand_d == INF:
+		return Vector2.ZERO
+	var dn := (_hand_p - pos).normalized()
+	var k := 0.0
+	if trust >= TRUST_LIKE and _hand_d > half_size.x + 4.0 and _hand_d < HAND_SEE:
+		k = lerpf(1.6, 2.6, clampf((trust - TRUST_LIKE) / (100.0 - TRUST_LIKE), 0.0, 1.0))
+	elif trust <= TRUST_FEAR and _hand_d < 40.0:
+		dn = -dn
+		k = 2.2
+	else:
+		return Vector2.ZERO
+	# 水面の すぐ下では 上へは 行かない(手に よる時も にげる時も 水から とびださない)
+	if _liquid_above <= 1 and dn.y < 0.0:
+		dn.y = 0.0
+		dn.x = signf(dn.x) if dn.x != 0.0 else 1.0
+	return dn * k
 
 
 # ---------------- ポリプがえり ----------------
@@ -2155,6 +2342,11 @@ func become_polyp(why: String) -> void:
 	ended_life = life_snapshot()
 	story.clear()
 	company.clear()
+	trust = 0.0
+	trust_peak = 0.0
+	_tamed_noted = false
+	_feared_noted = false
+	_hand_fed_first = false
 	_kids0 = children
 	polyp = true
 	polyp_t = 0.0
@@ -2242,7 +2434,8 @@ func to_dict() -> Dictionary:
 		"look_seed": look_seed, "life_t": life_t, "born_day": born_day, "children": children,
 		"father": father_name, "mother": mother_name, "baby": baby, "grow": grow, "mutations": mutations.duplicate(true),
 		"origin": origin, "polyp_n": polyp_n, "memory": memory_list(),
-		"story": story.duplicate(true), "company": company.duplicate(), "life_start_day": life_start_day, "kids0": _kids0 }
+		"story": story.duplicate(true), "company": company.duplicate(), "life_start_day": life_start_day, "kids0": _kids0,
+		"trust": trust, "trust_peak": trust_peak, "hand_flags": [_tamed_noted, _feared_noted, _hand_fed_first] }
 
 
 ## セーブ・ロード用:to_dict(遺伝子・名前・家族)に くわえて いまの ようす(位置・おなか・元気・体温・卵 など)
@@ -2293,5 +2486,11 @@ func from_dict(d: Dictionary) -> void:
 	company = (d.get("company", {}) as Dictionary).duplicate()
 	life_start_day = int(d.get("life_start_day", born_day if born_day > 0 else 1))
 	_kids0 = int(d.get("kids0", 0))
+	trust = float(d.get("trust", 0.0))
+	trust_peak = float(d.get("trust_peak", maxf(trust, 0.0)))
+	var hf: Array = d.get("hand_flags", [])
+	_tamed_noted = hf.size() > 0 and bool(hf[0])
+	_feared_noted = hf.size() > 1 and bool(hf[1])
+	_hand_fed_first = hf.size() > 2 and bool(hf[2])
 	express()
 	life_t = float(d.get("life_t", life_max * 0.2))
