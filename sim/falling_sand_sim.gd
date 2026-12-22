@@ -436,12 +436,24 @@ func _process(delta: float) -> void:
 	if apply_brush:
 		_stroke_from = brush_pos
 	RenderingServer.call_on_render_thread(_rt_frame.bind(params))
+	_keep_gpu_moving(delta)
 	if not _shown:
 		_shown = true
 		texture_ready.emit()
 
 
 var _shown: bool = false
+var _last_drawn: int = -1
+
+
+## 最小化中は Godot が 描画を やめることが ある。描画が 止まると GPU への 命令が たまるだけで、
+## 占有・probe などの 結果が 何秒も 届かず、いきものが 古い 情報の まま 動いてしまう。
+## 前の フレームが 描かれていなければ、画面には 出さずに GPU だけ 進める
+func _keep_gpu_moving(delta: float) -> void:
+	var drawn := Engine.get_frames_drawn()
+	if drawn == _last_drawn:
+		RenderingServer.force_draw(false, delta)
+	_last_drawn = drawn
 
 
 # ---------------- render thread ----------------
